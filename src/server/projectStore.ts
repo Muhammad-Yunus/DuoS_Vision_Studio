@@ -1,0 +1,396 @@
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import {
+  ProjectBundle,
+  ProjectMetadata,
+  StudioEdge,
+  StudioNode,
+} from '../shared/types.ts';
+import { DEFAULT_PRESET } from '../shared/presets.ts';
+import { calculateIonBudget, computePinAllocations } from '../shared/drc.ts';
+import { generateProjectFiles } from '../shared/codegen.ts';
+import { deleteProjectIndex, upsertProjectIndex } from './db.ts';
+
+export const PROJECTS_ROOT = path.resolve(process.cwd(), 'projects');
+export const DEFAULT_PROJECT_SLUG = 'ov5647-ai-rtsp-pwm';
+const ALLOWED_MODEL_EXT = new Set(['.cvimodel', '.onnx', '.pt']);
+const MAX_MODEL_BYTES = 64 * 1024 * 1024; // 64 MB cap
+
+if (!fs.existsSync(PROJECTS_ROOT)) {
+  fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
+}
+
+export function sanitizeSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned || 'duos-project';
+}
+
+export function resolveProjectDir(slug: string): string {
+  const safeSlug = sanitizeSlug(slug);
+  const target = path.resolve(PROJECTS_ROOT, safeSlug);
+  if (!target.startsWith(PROJECTS_ROOT + path.sep)) {
+    throw new Error('Invalid project path');
+  }
+  return target;
+}
+
+export function resolveSafeProjectFile(slug: string, relPath: string): string {
+  const projectDir = resolveProjectDir(slug);
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('..') || normalized.includes('\0')) {
+    throw new Error(`Invalid relative file path: ${relPath}`);
+  }
+  const full = path.resolve(projectDir, normalized);
+  if (!full.startsWith(projectDir + path.sep)) {
+    throw new Error('Path traversal rejected');
+  }
+  return full;
+}
+
+function writeFileAtomic(filePath: string, content: string | Buffer): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content);
+  fs.renameSync(tmpPath, filePath);
+}
+
+function readJsonStrict<T>(filePath: string, label: string): T {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing required file ${label} (${path.basename(filePath)})`);
+  }
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+  } catch (err) {
+    throw new Error(`Corrupted JSON in ${label}: ${(err as Error).message}`);
+  }
+}
+
+function ensureDirs(projectDir: string): void {
+  const subdirs = [
+    'src/big_core',
+    'src/little_core',
+    'src/mcu_8051',
+    'models',
+    'build',
+  ];
+  for (const sub of subdirs) {
+    fs.mkdirSync(path.join(projectDir, sub), { recursive: true });
+  }
+}
+
+function collectSourceFiles(projectDir: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const srcRoot = path.join(projectDir, 'src');
+  if (!fs.existsSync(srcRoot)) return files;
+
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.isFile()) {
+        const rel = path.relative(projectDir, abs).replace(/\\/g, '/');
+        files[rel] = fs.readFileSync(abs, 'utf8');
+      }
+    }
+  };
+  walk(srcRoot);
+  return files;
+}
+
+function readRealModels(projectDir: string): ProjectBundle['models'] {
+  const modelsDir = path.join(projectDir, 'models');
+  if (!fs.existsSync(modelsDir)) return [];
+
+  const metaPath = path.join(modelsDir, 'models.json');
+  const metaList: Array<{
+    name: string;
+    inputSize?: string;
+    quantization?: string;
+    uploadedAt?: string;
+    sha256?: string;
+  }> = fs.existsSync(metaPath)
+    ? (() => {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })()
+    : [];
+
+  const metaByName = new Map(metaList.map((m) => [m.name, m]));
+  const result: ProjectBundle['models'] = [];
+
+  for (const entry of fs.readdirSync(modelsDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const ext = path.extname(entry.name).toLowerCase();
+    if (!ALLOWED_MODEL_EXT.has(ext)) continue;
+    const abs = path.join(modelsDir, entry.name);
+    const stat = fs.statSync(abs);
+    const meta = metaByName.get(entry.name);
+    result.push({
+      name: entry.name,
+      sizeBytes: stat.size,
+      inputSize: meta?.inputSize ?? '640x640',
+      quantization: meta?.quantization ?? 'INT8',
+      uploadedAt: meta?.uploadedAt ?? stat.mtime.toISOString(),
+      sha256: meta?.sha256,
+      existsOnDisk: true,
+    });
+  }
+  return result;
+}
+
+export function writeProjectBundleToDisk(bundle: ProjectBundle): ProjectBundle {
+  const slug = sanitizeSlug(bundle.project.slug);
+  const dir = resolveProjectDir(slug);
+  ensureDirs(dir);
+
+  const now = new Date().toISOString();
+  const projectMeta: ProjectMetadata = {
+    ...bundle.project,
+    slug,
+    updatedAt: now,
+  };
+
+  const nodes = Array.isArray(bundle.graph.nodes) ? bundle.graph.nodes : [];
+  const edges = Array.isArray(bundle.graph.edges) ? bundle.graph.edges : [];
+  const pinAllocations = computePinAllocations(nodes);
+  const resources = calculateIonBudget(nodes);
+
+  const generated = generateProjectFiles(projectMeta.name, nodes, edges);
+  const filesToWrite = { ...generated, ...(bundle.files ?? {}) };
+
+  writeFileAtomic(path.join(dir, 'project.json'), JSON.stringify(projectMeta, null, 2));
+  writeFileAtomic(
+    path.join(dir, 'graph.json'),
+    JSON.stringify(
+      {
+        nodes,
+        edges,
+        viewport: bundle.graph.viewport ?? { x: 0, y: 0, zoom: 0.85 },
+      },
+      null,
+      2
+    )
+  );
+  writeFileAtomic(
+    path.join(dir, 'pinmux.json'),
+    JSON.stringify({ allocations: pinAllocations }, null, 2)
+  );
+  writeFileAtomic(path.join(dir, 'resources.json'), JSON.stringify(resources, null, 2));
+
+  for (const [relPath, content] of Object.entries(filesToWrite)) {
+    const filePath = resolveSafeProjectFile(slug, relPath);
+    if (typeof content !== 'string') continue;
+    writeFileAtomic(filePath, content);
+  }
+
+  upsertProjectIndex({
+    slug: projectMeta.slug,
+    name: projectMeta.name,
+    description: projectMeta.description,
+    folderPath: `./projects/${slug}`,
+    targetOs: projectMeta.targetOs,
+    board: projectMeta.board,
+    activeMode: projectMeta.activeMode,
+    boardIp: projectMeta.boardIp,
+    updatedAt: now,
+  });
+
+  return readProjectBundle(slug);
+}
+
+export function readProjectBundle(slug: string): ProjectBundle {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  const project = readJsonStrict<ProjectMetadata>(path.join(dir, 'project.json'), 'project.json');
+  const graph = readJsonStrict<{
+    nodes: StudioNode[];
+    edges: StudioEdge[];
+    viewport?: { x: number; y: number; zoom: number };
+  }>(path.join(dir, 'graph.json'), 'graph.json');
+  const pinmux = readJsonStrict<ProjectBundle['pinmux']>(path.join(dir, 'pinmux.json'), 'pinmux.json');
+  const resources = readJsonStrict<ProjectBundle['resources']>(
+    path.join(dir, 'resources.json'),
+    'resources.json'
+  );
+
+  const files = collectSourceFiles(dir);
+  const models = readRealModels(dir);
+
+  return { project, graph, pinmux, resources, files, models };
+}
+
+export function projectExists(slug: string): boolean {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  return fs.existsSync(path.join(dir, 'project.json'));
+}
+
+export function deleteProject(slug: string): void {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  if (!fs.existsSync(dir)) {
+    throw new Error(`Project "${safeSlug}" not found.`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  deleteProjectIndex(safeSlug);
+}
+
+export function writeSingleProjectFile(
+  slug: string,
+  relPath: string,
+  content: string
+): void {
+  const filePath = resolveSafeProjectFile(slug, relPath);
+  writeFileAtomic(filePath, content);
+}
+
+export function saveProjectModelBinary(
+  slug: string,
+  payload: {
+    name: string;
+    contentBase64: string;
+    inputSize: string;
+    quantization: string;
+  }
+): ProjectBundle['models'] {
+  const dir = resolveProjectDir(slug);
+  const modelsDir = path.join(dir, 'models');
+  fs.mkdirSync(modelsDir, { recursive: true });
+
+  const safeName = path.basename(String(payload.name)).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const ext = path.extname(safeName).toLowerCase();
+  if (!ALLOWED_MODEL_EXT.has(ext)) {
+    throw new Error(`Unsupported model extension "${ext}". Allowed: .cvimodel, .onnx, .pt`);
+  }
+  if (!payload.contentBase64 || typeof payload.contentBase64 !== 'string') {
+    throw new Error('Model binary payload is required (no empty/fake metadata entries allowed).');
+  }
+
+  const buffer = Buffer.from(payload.contentBase64, 'base64');
+  if (buffer.length === 0) {
+    throw new Error('Uploaded model file is empty (0 bytes).');
+  }
+  if (buffer.length > MAX_MODEL_BYTES) {
+    throw new Error(`Model file exceeds ${MAX_MODEL_BYTES / (1024 * 1024)} MB limit.`);
+  }
+
+  const targetPath = resolveSafeProjectFile(slug, `models/${safeName}`);
+  writeFileAtomic(targetPath, buffer);
+
+  const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const metaPath = path.join(modelsDir, 'models.json');
+  const list: Array<{
+    name: string;
+    inputSize: string;
+    quantization: string;
+    uploadedAt: string;
+    sha256: string;
+  }> = fs.existsSync(metaPath)
+    ? (() => {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      })()
+    : [];
+
+  const nextItem = {
+    name: safeName,
+    inputSize: String(payload.inputSize || '640x640'),
+    quantization: String(payload.quantization || 'INT8'),
+    uploadedAt: new Date().toISOString(),
+    sha256,
+  };
+  const idx = list.findIndex((m) => m.name === safeName);
+  if (idx >= 0) {
+    list[idx] = nextItem;
+  } else {
+    list.unshift(nextItem);
+  }
+  writeFileAtomic(metaPath, JSON.stringify(list, null, 2));
+
+  return readRealModels(dir);
+}
+
+export function deleteProjectModel(slug: string, name: string): ProjectBundle['models'] {
+  const dir = resolveProjectDir(slug);
+  const safeName = path.basename(String(name)).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const targetPath = resolveSafeProjectFile(slug, `models/${safeName}`);
+  if (fs.existsSync(targetPath)) {
+    fs.unlinkSync(targetPath);
+  }
+  const metaPath = path.join(dir, 'models', 'models.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      const list = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      if (Array.isArray(list)) {
+        const filtered = list.filter((m) => m.name !== safeName);
+        writeFileAtomic(metaPath, JSON.stringify(filtered, null, 2));
+      }
+    } catch {
+      // Ignore corrupt metadata during deletion; file itself is already removed
+    }
+  }
+  return readRealModels(dir);
+}
+
+export function ensureDefaultProject(): ProjectBundle {
+  const dir = resolveProjectDir(DEFAULT_PROJECT_SLUG);
+  if (fs.existsSync(path.join(dir, 'project.json'))) {
+    const bundle = readProjectBundle(DEFAULT_PROJECT_SLUG);
+    upsertProjectIndex({
+      slug: bundle.project.slug,
+      name: bundle.project.name,
+      description: bundle.project.description,
+      folderPath: `./projects/${bundle.project.slug}`,
+      targetOs: bundle.project.targetOs,
+      board: bundle.project.board,
+      activeMode: bundle.project.activeMode,
+      boardIp: bundle.project.boardIp,
+      updatedAt: bundle.project.updatedAt,
+    });
+    return bundle;
+  }
+
+  const now = new Date().toISOString();
+  const nodes = DEFAULT_PRESET.nodes;
+  const edges = DEFAULT_PRESET.edges;
+  return writeProjectBundleToDisk({
+    project: {
+      slug: DEFAULT_PROJECT_SLUG,
+      name: DEFAULT_PRESET.name,
+      description: DEFAULT_PRESET.description,
+      targetOs: 'Buildroot SDK V2',
+      board: 'Milk-V Duo S (SG2000)',
+      soc: 'SG2000',
+      activeMode: 'big_core',
+      boardIp: '192.168.42.1',
+      sshUser: 'root',
+      sshPort: 22,
+      baudRate: 115200,
+      updatedAt: now,
+    },
+    graph: {
+      nodes,
+      edges,
+      viewport: { x: 0, y: 0, zoom: 0.85 },
+    },
+    pinmux: { allocations: computePinAllocations(nodes) },
+    resources: calculateIonBudget(nodes),
+    files: generateProjectFiles(DEFAULT_PRESET.name, nodes, edges),
+    models: [],
+  });
+}

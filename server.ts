@@ -1,0 +1,344 @@
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import dotenv from 'dotenv';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer as createViteServer } from 'vite';
+import {
+  deleteProject,
+  deleteProjectModel,
+  ensureDefaultProject,
+  projectExists,
+  readProjectBundle,
+  sanitizeSlug,
+  saveProjectModelBinary,
+  writeProjectBundleToDisk,
+  writeSingleProjectFile,
+} from './src/server/projectStore.ts';
+import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
+import {
+  detectToolchains,
+  getCachedToolchains,
+  probeRtspEndpoint,
+  runProjectBuild,
+  runRealDeploy,
+} from './src/server/toolchain.ts';
+import { askEmbeddedAssistant } from './src/server/gemini.ts';
+import { ConsoleEntry, ProjectBundle } from './src/shared/types.ts';
+import { STUDIO_PRESETS } from './src/shared/presets.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT ?? 3000);
+
+function logServer(level: 'INFO' | 'WARN' | 'ERROR', msg: string) {
+  const ts = new Date().toISOString();
+  const fn = level === 'ERROR' ? console.error : level === 'WARN' ? console.warn : console.log;
+  fn(`[${ts}] [${level}] ${msg}`);
+}
+
+async function startServer() {
+  ensureDefaultProject();
+  const initialToolchains = await detectToolchains(true);
+  logServer(
+    'INFO',
+    `Toolchains detected: bigCoreGcc=${initialToolchains.bigCoreGcc}, littleCoreGcc=${initialToolchains.littleCoreGcc}, sdcc=${initialToolchains.sdcc}, ssh=${initialToolchains.ssh}, scp=${initialToolchains.scp}, ffprobe=${initialToolchains.ffprobe}`
+  );
+
+  const app = express();
+  app.disable('x-powered-by');
+  // 96 MB allows full 64 MB binary model payloads after ~33% Base64 expansion
+  app.use(express.json({ limit: '96mb' }));
+
+  // Lightweight structured API request logger
+  app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+    const start = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - start;
+      logServer(res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO', `${req.method} ${req.path} ${res.statusCode} (${ms}ms)`);
+    });
+    next();
+  });
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  const clients = new Set<WebSocket>();
+  wss.on('connection', (ws) => {
+    clients.add(ws);
+    ws.send(
+      JSON.stringify({
+        type: 'connected',
+        payload: {
+          toolchains: getCachedToolchains(),
+          timestamp: new Date().toISOString(),
+        },
+      })
+    );
+    ws.on('error', (err) => {
+      logServer('WARN', `WebSocket client error: ${err.message}`);
+    });
+    ws.on('close', () => clients.delete(ws));
+  });
+  wss.on('error', (err) => {
+    logServer('ERROR', `WebSocket server error: ${err.message}`);
+  });
+
+  const broadcast = (type: string, payload: unknown) => {
+    const msg = JSON.stringify({ type, payload });
+    for (const ws of clients) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(msg);
+      }
+    }
+  };
+
+  // REST API Routes
+  app.get('/api/health', async (_req, res) => {
+    const toolchains = getCachedToolchains();
+    res.json({
+      ok: true,
+      toolchains,
+      projects: listProjectsIndex().length,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
+  app.get('/api/toolchains', async (req, res) => {
+    const refresh = req.query.refresh === '1';
+    const toolchains = await detectToolchains(refresh);
+    broadcast('connected', { toolchains, timestamp: new Date().toISOString() });
+    res.json({ toolchains });
+  });
+
+  app.get('/api/presets', (_req, res) => {
+    res.json({ presets: STUDIO_PRESETS });
+  });
+
+  app.get('/api/projects', (_req, res) => {
+    res.json({ projects: listProjectsIndex() });
+  });
+
+  app.get('/api/projects/:slug', (req, res) => {
+    try {
+      const bundle = readProjectBundle(req.params.slug);
+      res.json(bundle);
+    } catch (err) {
+      res.status(404).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects', (req, res) => {
+    try {
+      const body = req.body as ProjectBundle & { createOnly?: boolean };
+      if (!body?.project?.slug || !body?.project?.name || !Array.isArray(body?.graph?.nodes)) {
+        res.status(400).json({ error: 'Invalid project payload: slug, name, and graph.nodes are required.' });
+        return;
+      }
+      const safeSlug = sanitizeSlug(body.project.slug);
+      if (body.createOnly && projectExists(safeSlug)) {
+        res.status(409).json({ error: `Project with slug "${safeSlug}" already exists. Choose a different name or slug.` });
+        return;
+      }
+      body.project.slug = safeSlug;
+      const saved = writeProjectBundleToDisk(body);
+      res.json(saved);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:slug', (req, res) => {
+    try {
+      deleteProject(req.params.slug);
+      res.json({ ok: true, slug: sanitizeSlug(req.params.slug) });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  app.put('/api/projects/:slug/file', (req, res) => {
+    try {
+      const { path: relPath, content } = req.body as { path?: string; content?: string };
+      if (!relPath || typeof content !== 'string') {
+        res.status(400).json({ error: 'Missing path or content' });
+        return;
+      }
+      writeSingleProjectFile(req.params.slug, relPath, content);
+      res.json({ ok: true, path: relPath });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/models', (req, res) => {
+    try {
+      const { name, contentBase64, inputSize, quantization } = req.body as {
+        name?: string;
+        contentBase64?: string;
+        inputSize?: string;
+        quantization?: string;
+      };
+      if (!name || !contentBase64) {
+        res.status(400).json({ error: 'Real model file (name and contentBase64) is required.' });
+        return;
+      }
+      const models = saveProjectModelBinary(req.params.slug, {
+        name,
+        contentBase64,
+        inputSize: String(inputSize || '640x640'),
+        quantization: String(quantization || 'INT8'),
+      });
+      res.json({ ok: true, models });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:slug/models/:name', (req, res) => {
+    try {
+      const models = deleteProjectModel(req.params.slug, req.params.name);
+      res.json({ ok: true, models });
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/builds', (req, res) => {
+    const slug = typeof req.query.slug === 'string' ? req.query.slug : undefined;
+    res.json({ builds: listRecentBuilds(slug) });
+  });
+
+  app.post('/api/build', async (req, res) => {
+    try {
+      const { slug, target } = req.body as {
+        slug?: string;
+        target?: 'big_core' | 'little_core' | 'mcu_8051' | 'all';
+      };
+      if (!slug) {
+        res.status(400).json({ error: 'Project slug is required' });
+        return;
+      }
+      const allowedTargets = new Set(['big_core', 'little_core', 'mcu_8051', 'all']);
+      const safeTarget = allowedTargets.has(target ?? '') ? (target as 'big_core' | 'little_core' | 'mcu_8051' | 'all') : 'big_core';
+      const result = await runProjectBuild(
+        slug,
+        safeTarget,
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      res.status(result.success ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/deploy', async (req, res) => {
+    try {
+      const { slug, boardIp } = req.body as { slug?: string; boardIp?: string };
+      if (!slug) {
+        res.status(400).json({ error: 'Project slug is required' });
+        return;
+      }
+      const result = await runRealDeploy(
+        slug,
+        boardIp || '',
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/stream/status', async (req, res) => {
+    try {
+      const ip = typeof req.query.ip === 'string' ? req.query.ip : '192.168.42.1';
+      const port = typeof req.query.port === 'string' ? Number(req.query.port) : 554;
+      const streamPath = typeof req.query.path === 'string' ? req.query.path : '/live';
+      const result = await probeRtspEndpoint(ip, Number.isFinite(port) ? port : 554, streamPath);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ reachable: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/ai-assistant', async (req, res) => {
+    try {
+      const { question, contextSummary } = req.body as {
+        question?: string;
+        contextSummary?: string;
+      };
+      if (!question?.trim()) {
+        res.status(400).json({ error: 'Question is required' });
+        return;
+      }
+      const reply = await askEmbeddedAssistant({
+        question: question.trim(),
+        contextSummary: contextSummary ?? '',
+      });
+      res.json({ reply });
+    } catch (err) {
+      const message = (err as Error).message || 'AI assistant request failed';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Unknown API route handler
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  // Vite dev middleware or static production serve
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Global Express error handler
+  app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    logServer('ERROR', `Unhandled Express error: ${err.message}`);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message || 'Internal server error' });
+    }
+  });
+
+  // Graceful shutdown
+  const shutdown = (sig: string) => {
+    logServer('INFO', `Received ${sig}, shutting down cleanly...`);
+    wss.close();
+    server.close(() => {
+      try {
+        closeDb();
+      } catch {
+        // already closed
+      }
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+  server.listen(PORT, '0.0.0.0', () => {
+    logServer('INFO', `DuoS Vision Studio running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  logServer('ERROR', `Failed to start server: ${(err as Error).message}`);
+  process.exit(1);
+});

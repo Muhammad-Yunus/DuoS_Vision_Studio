@@ -1,0 +1,129 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-milkv-50: #F0FDF4;
+  --color-milkv-100: #DCFCE7;
+  --color-milkv-200: #BBF7D0;
+  --color-milkv-500: #16A34A;
+  --color-milkv-600: #107C41;
+  --color-milkv-700: #0C5E31;
+  --color-milkv-800: #084724;
+  --color-milkv-900: #053319;
+}
+
+@layer base {
+  :root,
+  html,
+  body,
+  #root {
+    color-scheme: light;
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: #FFFFFF;
+    color: #0F172A;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp custom scrollbars for dense IDE panels */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #F1F5F9;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}
+
+/* React Flow sharp schematic overrides (force pure white light theme) */
+.react-flow {
+  color-scheme: light !important;
+  background-color: #FFFFFF !important;
+  --xy-background-color: #FFFFFF;
+  --xy-background-color-default: #FFFFFF;
+  --xy-edge-label-background-color-default: #FFFFFF;
+  --xy-minimap-background-color-default: #FFFFFF;
+  --xy-controls-button-background-color-default: #FFFFFF;
+}
+.react-flow__pane,
+.react-flow__renderer,
+.react-flow__background {
+  background-color: transparent !important;
+}
+.react-flow__node {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+.react-flow__node.selected > div {
+  outline: 2px solid #107C41;
+  outline-offset: 1px;
+}
+.react-flow__handle {
+  border-radius: 0 !important;
+  width: 9px !important;
+  height: 9px !important;
+  border: 1px solid #0F172A !important;
+}
+.react-flow__handle-left {
+  left: -5px !important;
+}
+.react-flow__handle-right {
+  right: -5px !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+.react-flow__minimap {
+  border-radius: 0 !important;
+  border: 1px solid #CBD5E1 !important;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08) !important;
+}
+
+/* Custom emerald range slider */
+input[type="range"].milkv-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 2px;
+  outline: none;
+}
+input[type="range"].milkv-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  border: 2px solid #107C41;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+}
+input[type="range"].milkv-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  border: 2px solid #107C41;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+}

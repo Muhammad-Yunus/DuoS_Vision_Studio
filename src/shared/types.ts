@@ -1,0 +1,310 @@
+export type CoreDomain = 'big_core' | 'little_core' | 'mcu_8051' | 'shared';
+
+export type EditorMode = 'big_core' | 'little_core' | 'mcu_8051';
+
+export type ViewMode = 'graph' | 'split' | 'code' | 'train_ml';
+
+export type SignalBusType =
+  | 'MIPI_RAW'
+  | 'VI_FRAME'
+  | 'ISP_YUV'
+  | 'VPSS_CHN'
+  | 'TPU_TENSOR'
+  | 'BBOX_DATA'
+  | 'BITSTREAM'
+  | 'IPC_MSG'
+  | 'HW_SIGNAL'
+  | 'IRQ';
+
+export type TransferMode = 'HW_BIND' | 'DMA_PULL' | 'IPC_QUEUE' | 'BUS_WIRE';
+
+export interface NodePort {
+  id: string;
+  label: string;
+  direction: 'input' | 'output';
+  busType: SignalBusType;
+  transferHint?: TransferMode;
+  description?: string;
+}
+
+export type NodeCategoryId =
+  | 'video_pipeline'
+  | 'tpu_ai'
+  | 'multicore_ipc'
+  | 'peripherals';
+
+export type SchematicSymbolId =
+  | 'camera'
+  | 'vi'
+  | 'isp'
+  | 'vpss'
+  | 'osd'
+  | 'venc'
+  | 'rtsp'
+  | 'tpu'
+  | 'yolo'
+  | 'nms'
+  | 'tracker'
+  | 'ipc'
+  | 'freertos'
+  | 'mcu8051'
+  | 'gpio'
+  | 'pwm'
+  | 'i2c'
+  | 'spi'
+  | 'uart'
+  | 'adc';
+
+export interface IpcField {
+  name: string;
+  type: 'uint8_t' | 'uint16_t' | 'uint32_t' | 'int32_t' | 'float' | 'bool';
+  comment?: string;
+}
+
+export interface NodeConfig {
+  // Common
+  description?: string;
+  // Video / ISP / VPSS / VENC / RTSP
+  sensor?: string;
+  resolution?: string;
+  fps?: number;
+  pixelFormat?: string;
+  lanes?: number;
+  enable3A?: boolean;
+  enable3DNR?: boolean;
+  enableDehaze?: boolean;
+  enableHDR?: boolean;
+  enableLDC?: boolean;
+  chn0Resolution?: string;
+  chn0Format?: string;
+  chn1Resolution?: string;
+  chn1Format?: string;
+  chn2Enabled?: boolean;
+  codec?: 'H.264' | 'H.265' | 'MJPEG';
+  bitrateKbps?: number;
+  gop?: number;
+  rtspPort?: number;
+  rtspPath?: string;
+  maxClients?: number;
+  drawBoxes?: boolean;
+  drawLabels?: boolean;
+  drawFps?: boolean;
+  // TPU / AI
+  modelPath?: string;
+  quantization?: 'INT8' | 'BF16' | 'FP16';
+  inputSize?: string;
+  confidence?: number;
+  iouThreshold?: number;
+  classes?: string;
+  trackerType?: 'ByteTrack' | 'SORT' | 'IOU';
+  // IPC / FreeRTOS / 8051
+  cmdId?: number;
+  channelName?: string;
+  structName?: string;
+  structFields?: IpcField[];
+  priority?: number;
+  stackSize?: number;
+  periodMs?: number;
+  loopHz?: number;
+  // Peripherals
+  pinId?: string;
+  pinFunc?: string;
+  pullMode?: 'NONE' | 'UP' | 'DOWN';
+  pwmFreqHz?: number;
+  pwmDutyPct?: number;
+  i2cBus?: string;
+  i2cAddr?: string;
+  spiBus?: string;
+  spiClockHz?: number;
+  uartDev?: string;
+  baudRate?: number;
+  adcChannel?: string;
+  sampleRateHz?: number;
+  [key: string]: unknown;
+}
+
+export interface StudioNodeData extends Record<string, unknown> {
+  typeId: string;
+  instanceName: string;
+  title: string;
+  category: NodeCategoryId;
+  domain: CoreDomain;
+  headerBg: string;
+  headerText: string;
+  borderColor?: string;
+  bodyTint: string;
+  symbol: SchematicSymbolId;
+  inputs: NodePort[];
+  outputs: NodePort[];
+  config: NodeConfig;
+  ionMb: number;
+  summaryLines?: string[];
+  isGhost?: boolean;
+}
+
+export interface StudioEdgeData extends Record<string, unknown> {
+  busType: SignalBusType;
+  transferMode: TransferMode;
+  label?: string;
+  hasWarning?: boolean;
+  hasError?: boolean;
+  drcMessage?: string;
+}
+
+export interface StudioNode {
+  id: string;
+  type: 'schematic';
+  position: { x: number; y: number };
+  data: StudioNodeData;
+}
+
+export interface StudioEdge {
+  id: string;
+  source: string;
+  sourceHandle: string;
+  target: string;
+  targetHandle: string;
+  type: 'manhattan';
+  data: StudioEdgeData;
+}
+
+export type PinCategory = 'gpio' | 'comm' | 'adc' | 'system' | 'power';
+
+export interface PinDefinition {
+  id: string; // e.g., 'J3-1'
+  header: 'J3' | 'J4';
+  pinNumber: number; // 1..26 for J3, 27..52 for J4
+  name: string;
+  defaultFunc: string;
+  category: PinCategory;
+  voltage?: string;
+  altFunctions: string[];
+  reserved?: boolean;
+  reservedReason?: string;
+  physicalCol: number; // Visual column on board photo overlay
+  physicalRow: 0 | 1; // 0 = outer edge, 1 = inner edge
+}
+
+export interface PinAllocation {
+  pinId: string;
+  nodeId: string;
+  instanceName: string;
+  func: string;
+  category: PinCategory;
+}
+
+export type DrcSeverity = 'error' | 'warning' | 'info';
+
+export interface DrcIssue {
+  id: string;
+  severity: DrcSeverity;
+  code: string;
+  message: string;
+  nodeId?: string;
+  edgeId?: string;
+  pinId?: string;
+}
+
+export interface IonBreakdownItem {
+  nodeId: string;
+  instanceName: string;
+  typeId: string;
+  mb: number;
+  detail: string;
+}
+
+export interface IonBudget {
+  usedMb: number;
+  totalMb: number;
+  percentage: number;
+  status: 'ok' | 'warning' | 'overflow';
+  breakdown: IonBreakdownItem[];
+}
+
+export interface ProjectMetadata {
+  slug: string;
+  name: string;
+  description: string;
+  targetOs: string;
+  board: string;
+  soc: string;
+  activeMode: EditorMode;
+  boardIp: string;
+  sshUser: string;
+  sshPort: number;
+  baudRate: number;
+  updatedAt: string;
+}
+
+export interface ProjectBundle {
+  project: ProjectMetadata;
+  graph: {
+    nodes: StudioNode[];
+    edges: StudioEdge[];
+    viewport?: { x: number; y: number; zoom: number };
+  };
+  pinmux: {
+    allocations: Record<string, PinAllocation[]>;
+  };
+  resources: IonBudget;
+  files: Record<string, string>;
+  models: Array<{
+    name: string;
+    sizeBytes: number;
+    inputSize: string;
+    quantization: string;
+    uploadedAt: string;
+    sha256?: string;
+    existsOnDisk?: boolean;
+  }>;
+}
+
+export interface ConsoleEntry {
+  id: string;
+  timestamp: string;
+  channel: 'build' | 'uart' | 'system';
+  level: 'INFO' | 'CMD' | 'OK' | 'WARN' | 'ERROR' | 'RX' | 'TX';
+  text: string;
+}
+
+export interface TelemetryData {
+  connected: boolean;
+  boardIp: string;
+  cpuBigCorePct: number;
+  tpuPct: number;
+  freertosPct: number;
+  fps: number;
+  inferenceMs: number;
+  tempC: number;
+  ionUsedMb: number;
+  ionTotalMb: number;
+  toolchains: {
+    bigCoreGcc: boolean;
+    littleCoreGcc: boolean;
+    sdcc: boolean;
+    ssh: boolean;
+    scp: boolean;
+    ffprobe: boolean;
+    execBackend?: 'native-linux' | 'wsl2' | 'native-win32';
+    wslDistro?: string;
+    sdkDir?: string;
+  };
+}
+
+export interface BuildResult {
+  success: boolean;
+  mode: 'real' | 'check_failed';
+  target: EditorMode | 'all';
+  artifacts: Array<{ name: string; path: string; sizeBytes: number }>;
+  durationMs: number;
+  logs: ConsoleEntry[];
+  error?: string;
+}
+
+export interface PresetDefinition {
+  id: string;
+  name: string;
+  description: string;
+  nodes: StudioNode[];
+  edges: StudioEdge[];
+}

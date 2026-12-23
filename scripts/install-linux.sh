@@ -1,0 +1,412 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# DuoS Vision Studio — Linux & WSL 2 Toolchain Installer
+# Target Hardware : Milk-V Duo S (Sophgo SG2000, Buildroot SDK V2)
+# Usage:
+#   ./scripts/install-linux.sh [options]
+# Options:
+#   --dry-run         Log planned actions without modifying the system
+#   --sdk-only        Install only build tools, SDCC, and Milk-V Duo SDK V2
+#                     (used by install-windows.ps1 inside WSL 2; skips Node/npm)
+#   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
+#   --sdk-dir <path>  Override SDK installation directory (default: ~/milkv-duo-sdk)
+#   --yes             Non-interactive mode for package manager commands
+#   --help            Show this help message
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LOG_DIR="${REPO_ROOT}/logs"
+mkdir -p "${LOG_DIR}"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="${LOG_DIR}/install-linux-${TIMESTAMP}.log"
+
+DRY_RUN=0
+SDK_ONLY=0
+SKIP_SDK=0
+AUTO_YES=0
+SDK_DIR="${MILKV_DUO_SDK:-${HOME}/milkv-duo-sdk}"
+HOST_TOOLS_DIR=""
+PKG_MGR=""
+SUDO=""
+APT_UPDATED=0
+
+# Mirror all stdout/stderr into timestamped trace log
+exec > >(tee -a "${LOG_FILE}") 2>&1
+
+log() {
+  local level="$1"
+  shift
+  printf '[%s] [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${level}" "$*"
+}
+
+on_error() {
+  local exit_code="$?"
+  local line_no="$1"
+  log "ERROR" "Failed at line ${line_no} (exit=${exit_code}): ${BASH_COMMAND}"
+  log "ERROR" "Full trace saved to: ${LOG_FILE}"
+  exit "${exit_code}"
+}
+trap 'on_error ${LINENO}' ERR
+
+usage() {
+  sed -n '2,15p' "${BASH_SOURCE[0]}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --sdk-only)
+      SDK_ONLY=1
+      shift
+      ;;
+    --skip-sdk)
+      SKIP_SDK=1
+      shift
+      ;;
+    --sdk-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        log "ERROR" "--sdk-dir requires a non-empty path."
+        exit 2
+      fi
+      SDK_DIR="$2"
+      shift 2
+      ;;
+    --yes|-y)
+      AUTO_YES=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      log "ERROR" "Unknown argument: $1"
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+# Reject empty or dangerous root SDK paths
+case "${SDK_DIR}" in
+  ""|"/"|"/usr"|"/bin"|"/etc"|"/var"|"/home")
+    log "ERROR" "Refusing unsafe --sdk-dir value: '${SDK_DIR}'"
+    exit 2
+    ;;
+esac
+
+if [[ "${SDK_DIR}" != /* ]]; then
+  SDK_DIR="$(cd "$(dirname "${SDK_DIR}")" 2>/dev/null || pwd)/$(basename "${SDK_DIR}")"
+fi
+
+HOST_TOOLS_DIR="$(dirname "${SDK_DIR}")/milkv-host-tools"
+
+run_cmd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "DRY-RUN" "$*"
+    return 0
+  fi
+  log "CMD" "$*"
+  "$@"
+}
+
+detect_wsl() {
+  if grep -qiE '(microsoft|wsl)' /proc/version 2>/dev/null; then
+    echo "1"
+  else
+    echo "0"
+  fi
+}
+
+IS_WSL="$(detect_wsl)"
+
+log "INFO" "================================================================="
+log "INFO" "DuoS Vision Studio — Linux/WSL Installer started"
+log "INFO" "Repo root  : ${REPO_ROOT}"
+log "INFO" "Log file   : ${LOG_FILE}"
+log "INFO" "SDK dir    : ${SDK_DIR}"
+log "INFO" "Host tools : ${HOST_TOOLS_DIR}"
+log "INFO" "WSL mode   : ${IS_WSL} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | dry-run=${DRY_RUN}"
+log "INFO" "================================================================="
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  log "ERROR" "This script supports Linux (or WSL 2) only. Detected OS: $(uname -s)"
+  exit 1
+fi
+
+ARCH="$(uname -m)"
+log "INFO" "Detected architecture: ${ARCH}"
+
+# Detect sudo availability if non-root
+if [[ "${EUID}" -ne 0 ]]; then
+  if command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+  else
+    log "WARN" "Not running as root and 'sudo' not found. Missing system packages must be installed manually."
+  fi
+fi
+
+# Detect system package manager
+if command -v apt-get >/dev/null 2>&1; then
+  PKG_MGR="apt"
+elif command -v dnf >/dev/null 2>&1; then
+  PKG_MGR="dnf"
+elif command -v pacman >/dev/null 2>&1; then
+  PKG_MGR="pacman"
+else
+  PKG_MGR="unknown"
+fi
+log "INFO" "Detected package manager: ${PKG_MGR}"
+
+install_pkg() {
+  local pkg="$1"
+  if [[ "${PKG_MGR}" == "apt" ]]; then
+    if [[ "${APT_UPDATED}" -eq 0 ]]; then
+      run_cmd ${SUDO} apt-get update
+      APT_UPDATED=1
+    fi
+    local yes_flag=()
+    [[ "${AUTO_YES}" -eq 1 ]] && yes_flag=(-y)
+    run_cmd ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install ${yes_flag[@]+"${yes_flag[@]}"} "${pkg}"
+  elif [[ "${PKG_MGR}" == "dnf" ]]; then
+    local yes_flag=()
+    [[ "${AUTO_YES}" -eq 1 ]] && yes_flag=(-y)
+    run_cmd ${SUDO} dnf install ${yes_flag[@]+"${yes_flag[@]}"} "${pkg}"
+  elif [[ "${PKG_MGR}" == "pacman" ]]; then
+    local yes_flag=(--needed)
+    [[ "${AUTO_YES}" -eq 1 ]] && yes_flag+=(--noconfirm)
+    run_cmd ${SUDO} pacman -S ${yes_flag[@]+"${yes_flag[@]}"} "${pkg}"
+  else
+    log "ERROR" "Unsupported package manager. Please install '${pkg}' manually."
+    exit 1
+  fi
+}
+
+ensure_cmd() {
+  local cmd="$1"
+  local pkg_apt="$2"
+  local pkg_dnf="${3:-$2}"
+  local pkg_pacman="${4:-$2}"
+  if command -v "${cmd}" >/dev/null 2>&1; then
+    log "OK" "Found existing '${cmd}' -> $(command -v "${cmd}")"
+    return 0
+  fi
+  log "INFO" "Missing '${cmd}' — installing package..."
+  case "${PKG_MGR}" in
+    apt)    install_pkg "${pkg_apt}" ;;
+    dnf)    install_pkg "${pkg_dnf}" ;;
+    pacman) install_pkg "${pkg_pacman}" ;;
+    *)
+      log "ERROR" "Please install '${cmd}' manually (no supported package manager detected)."
+      exit 1
+      ;;
+  esac
+  if [[ "${DRY_RUN}" -eq 0 ]] && command -v "${cmd}" >/dev/null 2>&1; then
+    log "OK" "Installed '${cmd}' -> $(command -v "${cmd}")"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 1. Core host build & utility dependencies
+# ------------------------------------------------------------------------------
+log "INFO" "Checking core dependencies..."
+ensure_cmd git git git git
+ensure_cmd curl curl curl curl
+ensure_cmd gcc build-essential gcc gcc
+ensure_cmd g++ build-essential gcc-c++ gcc
+ensure_cmd make build-essential make make
+ensure_cmd cmake cmake cmake cmake
+ensure_cmd python3 python3 python3 python
+ensure_cmd ssh openssh-client openssh-clients openssh
+ensure_cmd scp openssh-client openssh-clients openssh
+ensure_cmd ffprobe ffmpeg ffmpeg ffmpeg
+ensure_cmd sdcc sdcc sdcc sdcc
+
+# Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu
+if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
+  for lib_pkg in ninja-build pkg-config libssl-dev device-tree-compiler rsync cpio unzip xz-utils; do
+    if dpkg -s "${lib_pkg}" >/dev/null 2>&1; then
+      log "OK" "Package already installed: ${lib_pkg}"
+    else
+      log "INFO" "Installing SDK prerequisite package: ${lib_pkg}"
+      install_pkg "${lib_pkg}"
+    fi
+  done
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Node.js (>= 20) & npm (skipped when --sdk-only is passed from WSL 2)
+# ------------------------------------------------------------------------------
+if [[ "${SDK_ONLY}" -eq 0 ]]; then
+  need_node=0
+  if command -v node >/dev/null 2>&1; then
+    NODE_MAJOR="$(node -v | sed -E 's/^v([0-9]+).*/\1/')"
+    if [[ "${NODE_MAJOR}" -ge 20 ]]; then
+      log "OK" "Found existing Node.js $(node -v)"
+    else
+      log "WARN" "Node.js $(node -v) is older than v20. Please upgrade Node.js to >= 20."
+      need_node=1
+    fi
+  else
+    log "INFO" "Node.js not found."
+    need_node=1
+  fi
+
+  if [[ "${need_node}" -eq 1 ]]; then
+    if [[ "${PKG_MGR}" == "apt" ]]; then
+      log "INFO" "Installing distro nodejs/npm (ensure Node >= 20; use nvm/NodeSource if older)..."
+      install_pkg nodejs
+      install_pkg npm
+    elif [[ "${PKG_MGR}" == "dnf" ]]; then
+      install_pkg nodejs
+    elif [[ "${PKG_MGR}" == "pacman" ]]; then
+      install_pkg nodejs
+      install_pkg npm
+    else
+      log "ERROR" "Install Node.js >= 20 manually from https://nodejs.org/"
+      exit 1
+    fi
+  fi
+
+  if command -v npm >/dev/null 2>&1; then
+    log "OK" "Found npm $(npm -v)"
+    if [[ -f "${REPO_ROOT}/package.json" ]]; then
+      if [[ -d "${REPO_ROOT}/node_modules" ]]; then
+        log "OK" "node_modules already exists (skipping redundant install; run 'npm ci' to force refresh)."
+      elif [[ -f "${REPO_ROOT}/package-lock.json" ]]; then
+        run_cmd npm --prefix "${REPO_ROOT}" ci
+      else
+        run_cmd npm --prefix "${REPO_ROOT}" install
+      fi
+    fi
+  else
+    log "ERROR" "npm not available after Node.js check."
+    exit 1
+  fi
+else
+  log "INFO" "Skipping Node.js/npm inside Linux (--sdk-only mode; host runs Express natively)."
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Milk-V Duo Buildroot SDK V2 & Sophgo RISC-V host-tools
+# ------------------------------------------------------------------------------
+BIG_CORE_CC=""
+LITTLE_CORE_CC=""
+
+find_compiler() {
+  local name="$1"
+  if command -v "${name}" >/dev/null 2>&1; then
+    command -v "${name}"
+    return 0
+  fi
+  for candidate in \
+    "${HOST_TOOLS_DIR}/gcc/riscv64-linux-musl-x86_64/bin/${name}" \
+    "${HOST_TOOLS_DIR}/gcc/riscv64-elf-x86_64/bin/${name}" \
+    "${SDK_DIR}/host-tools/gcc/riscv64-linux-musl-x86_64/bin/${name}" \
+    "${SDK_DIR}/host-tools/gcc/riscv64-elf-x86_64/bin/${name}" \
+    "/opt/milkv/host-tools/gcc/riscv64-linux-musl-x86_64/bin/${name}" \
+    "/opt/milkv/host-tools/gcc/riscv64-elf-x86_64/bin/${name}"; do
+    if [[ -x "${candidate}" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ "${SKIP_SDK}" -eq 0 ]]; then
+  if [[ -d "${SDK_DIR}" && -d "${SDK_DIR}/middleware" ]]; then
+    log "OK" "Found existing Milk-V Duo SDK V2 at ${SDK_DIR}"
+  elif [[ -d "${SDK_DIR}" ]]; then
+    log "WARN" "Directory ${SDK_DIR} already exists without middleware/. Reusing path as-is (verify SDK layout)."
+  else
+    log "INFO" "Cloning Milk-V Duo Buildroot SDK V2 (shallow) into ${SDK_DIR}..."
+    run_cmd git clone --depth 1 https://github.com/milkv-duo/duo-buildroot-sdk-v2.git "${SDK_DIR}"
+  fi
+
+  BIG_CORE_CC="$(find_compiler riscv64-unknown-linux-musl-gcc || true)"
+  LITTLE_CORE_CC="$(find_compiler riscv64-unknown-elf-gcc || true)"
+
+  if [[ -n "${BIG_CORE_CC}" && -n "${LITTLE_CORE_CC}" ]]; then
+    log "OK" "Found existing RISC-V cross-compilers:"
+    log "OK" "  Big Core    : ${BIG_CORE_CC}"
+    log "OK" "  Little Core : ${LITTLE_CORE_CC}"
+  else
+    if [[ "${ARCH}" != "x86_64" ]]; then
+      log "WARN" "Sophgo prebuilt host-tools target x86_64 Linux (detected ${ARCH}). Install RISC-V toolchains manually."
+    else
+      if [[ -d "${HOST_TOOLS_DIR}/.git" ]]; then
+        log "OK" "Found existing host-tools repo at ${HOST_TOOLS_DIR}"
+      else
+        log "INFO" "Cloning Milk-V host-tools (RISC-V musl + elf toolchains) into ${HOST_TOOLS_DIR}..."
+        run_cmd git clone --depth 1 https://github.com/milkv-duo/host-tools.git "${HOST_TOOLS_DIR}"
+      fi
+      BIG_CORE_CC="$(find_compiler riscv64-unknown-linux-musl-gcc || true)"
+      LITTLE_CORE_CC="$(find_compiler riscv64-unknown-elf-gcc || true)"
+    fi
+  fi
+else
+  log "INFO" "Skipping Milk-V Duo SDK V2 & host-tools download (--skip-sdk)."
+  BIG_CORE_CC="$(find_compiler riscv64-unknown-linux-musl-gcc || true)"
+  LITTLE_CORE_CC="$(find_compiler riscv64-unknown-elf-gcc || true)"
+fi
+
+SDCC_BIN="$(command -v sdcc || true)"
+
+# ------------------------------------------------------------------------------
+# 4. Write non-secret environment configuration files
+# ------------------------------------------------------------------------------
+ENV_SH="${SCRIPT_DIR}/duos-env.sh"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  cat > "${ENV_SH}" <<EOF
+# Auto-generated by scripts/install-linux.sh on ${TIMESTAMP}
+# Source this file before native Linux builds: source scripts/duos-env.sh
+export MILKV_DUO_SDK="${SDK_DIR}"
+EOF
+  [[ -n "${BIG_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${BIG_CORE_CC}")" >> "${ENV_SH}"
+  [[ -n "${LITTLE_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${LITTLE_CORE_CC}")" >> "${ENV_SH}"
+  chmod 0644 "${ENV_SH}"
+  log "OK" "Wrote shell helper: ${ENV_SH}"
+
+  # Write .duos-env.json only on native Linux (on WSL 2, install-windows.ps1 writes the Windows host config)
+  if [[ "${SDK_ONLY}" -eq 0 ]]; then
+    python3 - "${REPO_ROOT}/.duos-env.json" "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" <<'PY'
+import json, sys
+out_path, sdk_dir, big_cc, little_cc, sdcc_bin = sys.argv[1:6]
+cfg = {
+    "execBackend": "native-linux",
+    "wslDistro": "",
+    "sdkDir": sdk_dir,
+    "bigCoreGcc": big_cc,
+    "littleCoreGcc": little_cc,
+    "sdcc": sdcc_bin,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+PY
+    log "OK" "Wrote runtime config: ${REPO_ROOT}/.duos-env.json"
+  fi
+else
+  log "DRY-RUN" "Would write ${ENV_SH} and ${REPO_ROOT}/.duos-env.json"
+fi
+
+# Emit machine-parseable summary line for install-windows.ps1
+printf 'DUOS_RESULT sdkDir=%s bigCoreGcc=%s littleCoreGcc=%s sdcc=%s\n' \
+  "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}"
+
+log "INFO" "================================================================="
+log "INFO" "Summary:"
+log "INFO" "  MILKV_DUO_SDK : ${SDK_DIR}"
+log "INFO" "  Big Core GCC  : ${BIG_CORE_CC:-MISSING}"
+log "INFO" "  Little Core   : ${LITTLE_CORE_CC:-MISSING}"
+log "INFO" "  SDCC (8051)   : ${SDCC_BIN:-MISSING}"
+log "INFO" "  SSH / SCP     : $(command -v ssh || echo MISSING) / $(command -v scp || echo MISSING)"
+log "INFO" "  ffprobe       : $(command -v ffprobe || echo MISSING)"
+log "INFO" "  Trace log     : ${LOG_FILE}"
+log "INFO" "================================================================="
+log "OK" "Linux/WSL setup completed."

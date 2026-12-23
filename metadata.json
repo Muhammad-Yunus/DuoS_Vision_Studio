@@ -1,0 +1,6 @@
+{
+  "name": "DuoS Vision Studio",
+  "description": "Visual Embedded IDE for Milk-V Duo S (Sophgo SG2000) running Buildroot SDK V2 with schematic node graph, live DRC, pinmux configurator, multi-core code generator, and live preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

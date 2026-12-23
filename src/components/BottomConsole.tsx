@@ -1,0 +1,411 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDownRegular,
+  ChevronUpRegular,
+  DeleteRegular,
+  ErrorCircleRegular,
+  InfoRegular,
+  PlugConnectedRegular,
+  PlugDisconnectedRegular,
+  WarningRegular,
+  WindowConsoleRegular,
+} from '@fluentui/react-icons';
+import { useStudioStore } from '../store/useStudioStore.ts';
+
+interface SerialPortLike {
+  open(options: { baudRate: number }): Promise<void>;
+  close(): Promise<void>;
+  readable: ReadableStream<Uint8Array> | null;
+  writable: WritableStream<Uint8Array> | null;
+}
+
+type SerialApi = {
+  requestPort(): Promise<SerialPortLike>;
+  addEventListener?(type: 'disconnect', listener: (ev: Event & { target?: unknown }) => void): void;
+  removeEventListener?(type: 'disconnect', listener: (ev: Event & { target?: unknown }) => void): void;
+};
+
+export function BottomConsole() {
+  const [command, setCommand] = useState('');
+  const [serialConnected, setSerialConnected] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const portRef = useRef<SerialPortLike | null>(null);
+  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+
+  const consoleTab = useStudioStore((s) => s.consoleTab);
+  const consoleCollapsed = useStudioStore((s) => s.consoleCollapsed);
+  const consoleLogs = useStudioStore((s) => s.consoleLogs);
+  const drcIssues = useStudioStore((s) => s.drcIssues);
+  const baudRate = useStudioStore((s) => s.baudRate);
+  const autoScroll = useStudioStore((s) => s.autoScroll);
+  const lineEnding = useStudioStore((s) => s.lineEnding);
+
+  const setConsoleTab = useStudioStore((s) => s.setConsoleTab);
+  const setConsoleCollapsed = useStudioStore((s) => s.setConsoleCollapsed);
+  const setBaudRate = useStudioStore((s) => s.setBaudRate);
+  const setAutoScroll = useStudioStore((s) => s.setAutoScroll);
+  const setLineEnding = useStudioStore((s) => s.setLineEnding);
+  const clearConsoleLogs = useStudioStore((s) => s.clearConsoleLogs);
+  const pushConsoleLog = useStudioStore((s) => s.pushConsoleLog);
+  const focusNode = useStudioStore((s) => s.focusNode);
+
+  const problemErrors = drcIssues.filter((i) => i.severity === 'error').length;
+  const visibleLogs = consoleLogs.filter((l) =>
+    consoleTab === 'uart' ? l.channel === 'uart' : l.channel !== 'uart'
+  );
+
+  const logUart = (level: 'INFO' | 'OK' | 'WARN' | 'ERROR' | 'RX' | 'TX', text: string) => {
+    pushConsoleLog({
+      id: `uart-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+      channel: 'uart',
+      level,
+      text,
+    });
+  };
+
+  useEffect(() => {
+    if (autoScroll && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [visibleLogs.length, autoScroll, consoleTab]);
+
+  useEffect(() => {
+    const serial = (navigator as unknown as { serial?: SerialApi }).serial;
+    const handleDisconnect = (ev: Event & { target?: unknown }) => {
+      if (portRef.current && (!ev.target || ev.target === (portRef.current as unknown))) {
+        void readerRef.current?.cancel().catch(() => {});
+        readerRef.current = null;
+        portRef.current = null;
+        setSerialConnected(false);
+        pushConsoleLog({
+          id: `uart-${Date.now()}-disc`,
+          timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+          channel: 'uart',
+          level: 'WARN',
+          text: 'USB-TTL serial device disconnected.',
+        });
+      }
+    };
+    serial?.addEventListener?.('disconnect', handleDisconnect);
+    return () => {
+      serial?.removeEventListener?.('disconnect', handleDisconnect);
+      void readerRef.current?.cancel().catch(() => {});
+      void portRef.current?.close().catch(() => {});
+    };
+  }, [pushConsoleLog]);
+
+  const connectSerial = async () => {
+    setConsoleTab('uart');
+    const serial = (navigator as unknown as { serial?: SerialApi }).serial;
+    if (!serial) {
+      logUart('ERROR', 'Web Serial API is not supported in this browser (use Chrome/Edge over HTTPS or localhost).');
+      return;
+    }
+    try {
+      const port = await serial.requestPort();
+      await port.open({ baudRate });
+      portRef.current = port;
+      setSerialConnected(true);
+      logUart('OK', `Serial port opened @ ${baudRate} baud.`);
+
+      if (port.readable) {
+        const reader = port.readable.getReader();
+        readerRef.current = reader;
+        const decoder = new TextDecoder();
+        (async () => {
+          try {
+            let lineBuf = '';
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              lineBuf += decoder.decode(value, { stream: true });
+              const lines = lineBuf.split(/\r?\n/);
+              lineBuf = lines.pop() ?? '';
+              for (const line of lines) {
+                logUart('RX', line);
+              }
+            }
+            if (lineBuf) logUart('RX', lineBuf);
+          } catch (err) {
+            logUart('WARN', `Serial read ended: ${(err as Error).message}`);
+          } finally {
+            reader.releaseLock();
+            readerRef.current = null;
+            setSerialConnected(false);
+          }
+        })();
+      }
+    } catch (err) {
+      logUart('ERROR', `Serial connect failed: ${(err as Error).message}`);
+      setSerialConnected(false);
+    }
+  };
+
+  const disconnectSerial = async () => {
+    try {
+      await readerRef.current?.cancel();
+      await portRef.current?.close();
+      portRef.current = null;
+      setSerialConnected(false);
+      logUart('INFO', 'Serial port closed.');
+    } catch (err) {
+      logUart('ERROR', `Serial close failed: ${(err as Error).message}`);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = command;
+    if (!raw.trim()) return;
+    setConsoleTab('uart');
+    setCommand('');
+
+    if (!serialConnected || !portRef.current?.writable) {
+      logUart('WARN', 'No UART serial port connected. Click "Connect Serial" to open a real device via Web Serial API.');
+      return;
+    }
+
+    const suffix =
+      lineEnding === 'NL & CR' ? '\r\n' : lineEnding === 'LF' ? '\n' : lineEnding === 'CR' ? '\r' : '';
+    const writer = portRef.current.writable.getWriter();
+    try {
+      const encoded = new TextEncoder().encode(raw + suffix);
+      await writer.write(encoded);
+      logUart('TX', raw);
+    } catch (err) {
+      logUart('ERROR', `Serial write failed: ${(err as Error).message}`);
+    } finally {
+      writer.releaseLock();
+    }
+  };
+
+  return (
+    <section
+      className={`shrink-0 bg-white border-t border-slate-200 flex flex-col transition-all duration-150 ${
+        consoleCollapsed ? 'h-9' : 'h-[164px]'
+      }`}
+    >
+      {/* Console Header Bar */}
+      <div className="h-9 shrink-0 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1 h-full">
+          <button
+            type="button"
+            onClick={() => setConsoleTab('build')}
+            className={`h-full px-2.5 text-[11.5px] font-medium flex items-center gap-1.5 border-b-2 whitespace-nowrap ${
+              consoleTab === 'build'
+                ? 'text-[#0F172A] border-[#107C41] font-semibold'
+                : 'text-slate-500 border-transparent hover:text-slate-900'
+            }`}
+          >
+            <WindowConsoleRegular className="w-3.5 h-3.5" />
+            <span>Build Log</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setConsoleTab('uart')}
+            className={`h-full px-2.5 text-[11.5px] font-medium flex items-center gap-1.5 border-b-2 whitespace-nowrap ${
+              consoleTab === 'uart'
+                ? 'text-[#0F172A] border-[#107C41] font-semibold'
+                : 'text-slate-500 border-transparent hover:text-slate-900'
+            }`}
+          >
+            <span className="font-mono text-[10px]">&gt;_</span>
+            <span>UART Terminal</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setConsoleTab('problems')}
+            className={`h-full px-2.5 text-[11.5px] font-medium flex items-center gap-1.5 border-b-2 whitespace-nowrap ${
+              consoleTab === 'problems'
+                ? 'text-[#0F172A] border-[#107C41] font-semibold'
+                : problemErrors > 0
+                  ? 'text-red-700 border-transparent'
+                  : 'text-slate-500 border-transparent hover:text-slate-900'
+            }`}
+          >
+            <WarningRegular className="w-3.5 h-3.5" />
+            <span className="tabular-nums">Problems [{problemErrors}]</span>
+          </button>
+        </div>
+
+        {/* Right Controls */}
+        <div className="flex items-center gap-2 shrink-0 text-[11px]">
+          <button
+            type="button"
+            onClick={() => void (serialConnected ? disconnectSerial() : connectSerial())}
+            className={`h-6 px-2 rounded border flex items-center gap-1 whitespace-nowrap ${
+              serialConnected
+                ? 'bg-[#DCFCE7] border-emerald-400 text-[#064E3B] font-semibold'
+                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {serialConnected ? (
+              <PlugDisconnectedRegular className="w-3 h-3" />
+            ) : (
+              <PlugConnectedRegular className="w-3 h-3" />
+            )}
+            <span>{serialConnected ? 'Disconnect' : 'Connect Serial'}</span>
+          </button>
+
+          <select
+            value={baudRate}
+            disabled={serialConnected}
+            onChange={(e) => setBaudRate(Number(e.target.value))}
+            aria-label="UART Baud Rate"
+            className="h-6 px-2 font-mono text-[10.5px] bg-white border border-slate-300 rounded text-slate-700 outline-none disabled:opacity-60"
+          >
+            <option value={9600}>9600 baud</option>
+            <option value={57600}>57600 baud</option>
+            <option value={115200}>115200 baud</option>
+            <option value={921600}>921600 baud</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={clearConsoleLogs}
+            className="h-6 px-2 bg-white border border-slate-300 rounded text-slate-700 hover:bg-slate-50 flex items-center gap-1"
+          >
+            <DeleteRegular className="w-3 h-3" />
+            <span>Clear</span>
+          </button>
+
+          <label className="hidden md:flex items-center gap-1.5 text-slate-700 cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={autoScroll}
+              onChange={(e) => setAutoScroll(e.target.checked)}
+              className="w-3.5 h-3.5 accent-[#107C41] rounded"
+            />
+            <span>Auto-scroll</span>
+          </label>
+
+          <button
+            type="button"
+            onClick={() => setConsoleCollapsed(!consoleCollapsed)}
+            title={consoleCollapsed ? 'Expand console' : 'Collapse console'}
+            className="p-1 text-slate-500 hover:text-slate-900"
+          >
+            {consoleCollapsed ? (
+              <ChevronUpRegular className="w-4 h-4" />
+            ) : (
+              <ChevronDownRegular className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {!consoleCollapsed && (
+        <>
+          <div
+            ref={scrollRef}
+            className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-[1.6] bg-white"
+          >
+            {consoleTab === 'problems' ? (
+              drcIssues.length === 0 ? (
+                <div className="text-[#107C41] py-1">
+                  [INFO] No DRC errors, pinmux conflicts, cycles, or ION overflows detected.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {drcIssues.map((iss) => (
+                    <button
+                      key={iss.id}
+                      type="button"
+                      onClick={() => iss.nodeId && focusNode(iss.nodeId)}
+                      className="w-full py-1 text-left flex items-start gap-2 hover:bg-[#F0FDF4] transition-colors"
+                    >
+                      {iss.severity === 'error' ? (
+                        <ErrorCircleRegular className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
+                      ) : iss.severity === 'warning' ? (
+                        <WarningRegular className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <InfoRegular className="w-3.5 h-3.5 text-sky-600 shrink-0 mt-0.5" />
+                      )}
+                      <span className="text-slate-500 shrink-0">[{iss.code}]</span>
+                      <span
+                        className={
+                          iss.severity === 'error'
+                            ? 'text-red-800'
+                            : iss.severity === 'warning'
+                              ? 'text-amber-800'
+                              : 'text-slate-700'
+                        }
+                      >
+                        {iss.message}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : visibleLogs.length === 0 ? (
+              <div className="text-slate-400 py-1">
+                {consoleTab === 'uart'
+                  ? 'UART disconnected. Click "Connect Serial" to attach a USB-to-TTL adapter via Web Serial API.'
+                  : 'No build logs yet. Click "Build" to run real toolchain checks and compilation.'}
+              </div>
+            ) : (
+              visibleLogs.map((entry) => {
+                const levelColor =
+                  entry.level === 'ERROR'
+                    ? 'text-red-600 font-semibold'
+                    : entry.level === 'WARN'
+                      ? 'text-amber-700 font-semibold'
+                      : entry.level === 'OK' || entry.level === 'INFO'
+                        ? 'text-[#107C41] font-semibold'
+                        : entry.level === 'TX'
+                          ? 'text-blue-700 font-semibold'
+                          : 'text-slate-500';
+                return (
+                  <div key={entry.id} className="whitespace-pre-wrap break-all">
+                    <span className="text-slate-400 mr-1.5">{entry.timestamp}</span>
+                    <span className={levelColor}>[{entry.level}]</span>{' '}
+                    <span className="text-slate-800">{entry.text}</span>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {consoleTab === 'uart' && (
+            <form
+              onSubmit={(e) => void handleSubmit(e)}
+              className="h-10 shrink-0 px-3 bg-white border-t border-slate-200 flex items-center gap-2"
+            >
+              <input
+                type="text"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder={
+                  serialConnected
+                    ? 'Send command over connected UART serial port...'
+                    : 'Connect Serial first to send UART commands...'
+                }
+                className="flex-1 h-7 px-2.5 text-[11.5px] font-mono bg-white border border-slate-300 rounded-md focus:border-[#107C41] outline-none"
+              />
+              <button
+                type="submit"
+                className="h-7 px-4 rounded-md bg-[#15803D] hover:bg-[#166534] text-white text-[11.5px] font-semibold whitespace-nowrap transition-colors"
+              >
+                Send
+              </button>
+              <select
+                value={lineEnding}
+                onChange={(e) =>
+                  setLineEnding(e.target.value as 'NL & CR' | 'LF' | 'CR' | 'NONE')
+                }
+                aria-label="Line Ending"
+                className="h-7 px-2 text-[11px] bg-white border border-slate-300 rounded-md text-slate-700 outline-none"
+              >
+                <option value="NL & CR">NL &amp; CR</option>
+                <option value="LF">LF</option>
+                <option value="CR">CR</option>
+                <option value="NONE">No line ending</option>
+              </select>
+            </form>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

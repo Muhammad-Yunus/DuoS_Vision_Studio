@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+logs/
+.duos-env.json
+scripts/duos-env.sh
+.DS_Store
+*.log
+.env*
+!.env.example
+public/assets/aistudio/

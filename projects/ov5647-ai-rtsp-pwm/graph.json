@@ -1,0 +1,721 @@
+{
+  "nodes": [
+    {
+      "id": "Cam_1",
+      "type": "schematic",
+      "position": {
+        "x": 20,
+        "y": 20
+      },
+      "data": {
+        "typeId": "ov5647_cam",
+        "instanceName": "Cam_1",
+        "title": "OV5647 Camera",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#DBEAFE",
+        "headerText": "#1E3A8A",
+        "borderColor": "#6366F1",
+        "bodyTint": "#F8FAFF",
+        "symbol": "camera",
+        "inputs": [],
+        "outputs": [
+          {
+            "id": "mipi_out",
+            "label": "Video Out",
+            "direction": "output",
+            "busType": "MIPI_RAW",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "sensor": "OV5647_MIPI_2M_30FPS_10BIT",
+          "resolution": "1920x1080",
+          "fps": 30,
+          "lanes": 2,
+          "pixelFormat": "RAW_BAYER_10BIT"
+        },
+        "ionMb": 12
+      }
+    },
+    {
+      "id": "VI_0",
+      "type": "schematic",
+      "position": {
+        "x": 272,
+        "y": 20
+      },
+      "data": {
+        "typeId": "vi_input",
+        "instanceName": "VI_0",
+        "title": "VI (Video Input)",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#DBEAFE",
+        "headerText": "#1E3A8A",
+        "borderColor": "#4F46E5",
+        "bodyTint": "#F8FAFF",
+        "symbol": "vi",
+        "inputs": [
+          {
+            "id": "mipi_in",
+            "label": "Video In",
+            "direction": "input",
+            "busType": "MIPI_RAW"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "vi_out",
+            "label": "Out",
+            "direction": "output",
+            "busType": "VI_FRAME",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "resolution": "1920x1080",
+          "fps": 30,
+          "pixelFormat": "RAW_BAYER_10BIT"
+        },
+        "ionMb": 28
+      }
+    },
+    {
+      "id": "ISP_0",
+      "type": "schematic",
+      "position": {
+        "x": 524,
+        "y": 20
+      },
+      "data": {
+        "typeId": "isp_proc",
+        "instanceName": "ISP_0",
+        "title": "ISP (Image Signal Proc)",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#DBEAFE",
+        "headerText": "#1E3A8A",
+        "borderColor": "#3B82F6",
+        "bodyTint": "#F8FBFF",
+        "symbol": "isp",
+        "inputs": [
+          {
+            "id": "vi_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "VI_FRAME"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "isp_out",
+            "label": "Out",
+            "direction": "output",
+            "busType": "ISP_YUV",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "resolution": "1920x1080",
+          "pixelFormat": "NV21",
+          "enable3A": true,
+          "enable3DNR": true,
+          "enableDehaze": false,
+          "enableHDR": false,
+          "enableLDC": false
+        },
+        "ionMb": 32
+      }
+    },
+    {
+      "id": "VPSS_0",
+      "type": "schematic",
+      "position": {
+        "x": 776,
+        "y": 20
+      },
+      "data": {
+        "typeId": "vpss_proc",
+        "instanceName": "VPSS_0",
+        "title": "VPSS (Video Processing)",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#DBEAFE",
+        "headerText": "#1E3A8A",
+        "borderColor": "#2563EB",
+        "bodyTint": "#F8FBFF",
+        "symbol": "vpss",
+        "inputs": [
+          {
+            "id": "isp_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "ISP_YUV"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "chn0_rgb",
+            "label": "chn0_rgb",
+            "direction": "output",
+            "busType": "VPSS_CHN",
+            "transferHint": "DMA_PULL"
+          },
+          {
+            "id": "chn1_nv21",
+            "label": "chn1_nv21",
+            "direction": "output",
+            "busType": "VPSS_CHN",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "chn0Resolution": "640x640",
+          "chn0Format": "RGB_888_PLANAR",
+          "chn1Resolution": "1920x1080",
+          "chn1Format": "NV21",
+          "chn2Enabled": false
+        },
+        "ionMb": 39
+      }
+    },
+    {
+      "id": "TPU_0",
+      "type": "schematic",
+      "position": {
+        "x": 272,
+        "y": 200
+      },
+      "data": {
+        "typeId": "tpu_model",
+        "instanceName": "TPU_0",
+        "title": "TPU Model (.cvimodel)",
+        "category": "tpu_ai",
+        "domain": "big_core",
+        "headerBg": "#EDE9FE",
+        "headerText": "#5B21B6",
+        "borderColor": "#7C3AED",
+        "bodyTint": "#FCFAFF",
+        "symbol": "tpu",
+        "inputs": [
+          {
+            "id": "img_in",
+            "label": "Img",
+            "direction": "input",
+            "busType": "VPSS_CHN",
+            "transferHint": "DMA_PULL"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "tensor_out",
+            "label": "Out",
+            "direction": "output",
+            "busType": "TPU_TENSOR",
+            "transferHint": "DMA_PULL"
+          }
+        ],
+        "config": {
+          "modelPath": "/mnt/data/models/yolov8n_int8.cvimodel",
+          "quantization": "INT8",
+          "inputSize": "640x640"
+        },
+        "ionMb": 24
+      }
+    },
+    {
+      "id": "NMS_0",
+      "type": "schematic",
+      "position": {
+        "x": 524,
+        "y": 200
+      },
+      "data": {
+        "typeId": "nms_postproc",
+        "instanceName": "NMS_0",
+        "title": "Postprocess / NMS",
+        "category": "tpu_ai",
+        "domain": "big_core",
+        "headerBg": "#FAE8FF",
+        "headerText": "#86198F",
+        "borderColor": "#C026D3",
+        "bodyTint": "#FEF8FF",
+        "symbol": "nms",
+        "inputs": [
+          {
+            "id": "tensor_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "TPU_TENSOR"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "boxes_out",
+            "label": "Boxes Out",
+            "direction": "output",
+            "busType": "BBOX_DATA"
+          },
+          {
+            "id": "target_out",
+            "label": "Target Data",
+            "direction": "output",
+            "busType": "IPC_MSG",
+            "transferHint": "IPC_QUEUE"
+          }
+        ],
+        "config": {
+          "confidence": 0.65,
+          "iouThreshold": 0.45,
+          "classes": "person, laptop, pcb, cup"
+        },
+        "ionMb": 0
+      }
+    },
+    {
+      "id": "OSD_0",
+      "type": "schematic",
+      "position": {
+        "x": 776,
+        "y": 200
+      },
+      "data": {
+        "typeId": "osd_overlay",
+        "instanceName": "OSD_0",
+        "title": "OSD / Draw Overlay",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#FCE7F3",
+        "headerText": "#831843",
+        "borderColor": "#DB2777",
+        "bodyTint": "#FFF7FB",
+        "symbol": "osd",
+        "inputs": [
+          {
+            "id": "video_in",
+            "label": "Video In",
+            "direction": "input",
+            "busType": "VPSS_CHN"
+          },
+          {
+            "id": "overlay_in",
+            "label": "Overlay In",
+            "direction": "input",
+            "busType": "BBOX_DATA"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "video_out",
+            "label": "Video Out",
+            "direction": "output",
+            "busType": "BITSTREAM",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "drawBoxes": true,
+          "drawLabels": true,
+          "drawFps": true,
+          "pixelFormat": "ARGB_1555"
+        },
+        "ionMb": 10
+      }
+    },
+    {
+      "id": "VENC_0",
+      "type": "schematic",
+      "position": {
+        "x": 524,
+        "y": 380
+      },
+      "data": {
+        "typeId": "venc_enc",
+        "instanceName": "VENC_0",
+        "title": "VENC (H.264/H.265/JPEG)",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#FFEDD5",
+        "headerText": "#7C2D12",
+        "borderColor": "#EA580C",
+        "bodyTint": "#FFFBF5",
+        "symbol": "venc",
+        "inputs": [
+          {
+            "id": "venc_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "BITSTREAM"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "h264_out",
+            "label": "H.264 Out",
+            "direction": "output",
+            "busType": "BITSTREAM",
+            "transferHint": "HW_BIND"
+          }
+        ],
+        "config": {
+          "codec": "H.264",
+          "resolution": "1920x1080",
+          "fps": 30,
+          "bitrateKbps": 2048,
+          "gop": 30
+        },
+        "ionMb": 28
+      }
+    },
+    {
+      "id": "RTSP_0",
+      "type": "schematic",
+      "position": {
+        "x": 776,
+        "y": 380
+      },
+      "data": {
+        "typeId": "rtsp_server",
+        "instanceName": "RTSP_0",
+        "title": "RTSP Server",
+        "category": "video_pipeline",
+        "domain": "big_core",
+        "headerBg": "#FFEDD5",
+        "headerText": "#7C2D12",
+        "borderColor": "#D97706",
+        "bodyTint": "#FFFDF7",
+        "symbol": "rtsp",
+        "inputs": [
+          {
+            "id": "stream_in",
+            "label": "Stream In",
+            "direction": "input",
+            "busType": "BITSTREAM"
+          }
+        ],
+        "outputs": [],
+        "config": {
+          "rtspPort": 554,
+          "rtspPath": "/live",
+          "maxClients": 4
+        },
+        "ionMb": 8
+      }
+    },
+    {
+      "id": "IPC_Bridge_0",
+      "type": "schematic",
+      "position": {
+        "x": 272,
+        "y": 560
+      },
+      "data": {
+        "typeId": "mailbox_ipc",
+        "instanceName": "IPC_Bridge_0",
+        "title": "Mailbox IPC Bridge",
+        "category": "multicore_ipc",
+        "domain": "shared",
+        "headerBg": "#FEF3C7",
+        "headerText": "#92400E",
+        "borderColor": "#F59E0B",
+        "bodyTint": "#FFFDF5",
+        "symbol": "ipc",
+        "inputs": [
+          {
+            "id": "ipc_in",
+            "label": "Msg In",
+            "direction": "input",
+            "busType": "IPC_MSG"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "ipc_out",
+            "label": "Mailbox Out",
+            "direction": "output",
+            "busType": "IPC_MSG",
+            "transferHint": "IPC_QUEUE"
+          }
+        ],
+        "config": {
+          "cmdId": 1,
+          "channelName": "CMDQU_DETECTION_TARGET",
+          "structName": "target_msg_t",
+          "structFields": [
+            {
+              "name": "target_id",
+              "type": "uint16_t",
+              "comment": "Tracked class ID"
+            },
+            {
+              "name": "x_center",
+              "type": "uint16_t",
+              "comment": "Normalized X (0..1000)"
+            },
+            {
+              "name": "y_center",
+              "type": "uint16_t",
+              "comment": "Normalized Y (0..1000)"
+            },
+            {
+              "name": "confidence",
+              "type": "uint8_t",
+              "comment": "Score percentage"
+            }
+          ]
+        },
+        "ionMb": 0
+      }
+    },
+    {
+      "id": "Task_LC_0",
+      "type": "schematic",
+      "position": {
+        "x": 524,
+        "y": 560
+      },
+      "data": {
+        "typeId": "freertos_task",
+        "instanceName": "Task_LC_0",
+        "title": "FreeRTOS Task",
+        "category": "multicore_ipc",
+        "domain": "little_core",
+        "headerBg": "#DCFCE7",
+        "headerText": "#14532D",
+        "borderColor": "#16A34A",
+        "bodyTint": "#F7FEF9",
+        "symbol": "freertos",
+        "inputs": [
+          {
+            "id": "cmd_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "IPC_MSG"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "hw_out",
+            "label": "Cmd Out",
+            "direction": "output",
+            "busType": "HW_SIGNAL",
+            "transferHint": "BUS_WIRE"
+          },
+          {
+            "id": "irq_out",
+            "label": "IRQ Out",
+            "direction": "output",
+            "busType": "IRQ",
+            "transferHint": "BUS_WIRE"
+          }
+        ],
+        "config": {
+          "priority": 3,
+          "stackSize": 4096,
+          "periodMs": 20
+        },
+        "ionMb": 0
+      }
+    },
+    {
+      "id": "PWM_0",
+      "type": "schematic",
+      "position": {
+        "x": 776,
+        "y": 560
+      },
+      "data": {
+        "typeId": "pwm_out",
+        "instanceName": "PWM_0",
+        "title": "PWM Output",
+        "category": "peripherals",
+        "domain": "shared",
+        "headerBg": "#DCFCE7",
+        "headerText": "#14532D",
+        "borderColor": "#16A34A",
+        "bodyTint": "#F7FEF9",
+        "symbol": "pwm",
+        "inputs": [
+          {
+            "id": "pwm_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "HW_SIGNAL"
+          }
+        ],
+        "outputs": [],
+        "config": {
+          "pinId": "J3-7",
+          "pinFunc": "PWM_4",
+          "pwmFreqHz": 50,
+          "pwmDutyPct": 7.5
+        },
+        "ionMb": 0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "e-cam-vi",
+      "source": "Cam_1",
+      "sourceHandle": "mipi_out",
+      "target": "VI_0",
+      "targetHandle": "mipi_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "MIPI_RAW",
+        "transferMode": "HW_BIND",
+        "label": "MIPI"
+      }
+    },
+    {
+      "id": "e-vi-isp",
+      "source": "VI_0",
+      "sourceHandle": "vi_out",
+      "target": "ISP_0",
+      "targetHandle": "vi_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "VI_FRAME",
+        "transferMode": "HW_BIND",
+        "label": "HW Bind"
+      }
+    },
+    {
+      "id": "e-isp-vpss",
+      "source": "ISP_0",
+      "sourceHandle": "isp_out",
+      "target": "VPSS_0",
+      "targetHandle": "isp_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "ISP_YUV",
+        "transferMode": "HW_BIND",
+        "label": "HW Bind"
+      }
+    },
+    {
+      "id": "e-vpss-tpu",
+      "source": "VPSS_0",
+      "sourceHandle": "chn0_rgb",
+      "target": "TPU_0",
+      "targetHandle": "img_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "VPSS_CHN",
+        "transferMode": "DMA_PULL",
+        "label": "DMA 640²"
+      }
+    },
+    {
+      "id": "e-vpss-osd",
+      "source": "VPSS_0",
+      "sourceHandle": "chn1_nv21",
+      "target": "OSD_0",
+      "targetHandle": "video_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "VPSS_CHN",
+        "transferMode": "HW_BIND",
+        "label": "NV21 1080p"
+      }
+    },
+    {
+      "id": "e-tpu-nms",
+      "source": "TPU_0",
+      "sourceHandle": "tensor_out",
+      "target": "NMS_0",
+      "targetHandle": "tensor_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "TPU_TENSOR",
+        "transferMode": "DMA_PULL",
+        "label": "Tensor"
+      }
+    },
+    {
+      "id": "e-nms-osd",
+      "source": "NMS_0",
+      "sourceHandle": "boxes_out",
+      "target": "OSD_0",
+      "targetHandle": "overlay_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "BBOX_DATA",
+        "transferMode": "DMA_PULL",
+        "label": "Boxes"
+      }
+    },
+    {
+      "id": "e-osd-venc",
+      "source": "OSD_0",
+      "sourceHandle": "video_out",
+      "target": "VENC_0",
+      "targetHandle": "venc_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "BITSTREAM",
+        "transferMode": "HW_BIND",
+        "label": "RGN Frame"
+      }
+    },
+    {
+      "id": "e-venc-rtsp",
+      "source": "VENC_0",
+      "sourceHandle": "h264_out",
+      "target": "RTSP_0",
+      "targetHandle": "stream_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "BITSTREAM",
+        "transferMode": "HW_BIND",
+        "label": "H.264"
+      }
+    },
+    {
+      "id": "e-nms-ipc",
+      "source": "NMS_0",
+      "sourceHandle": "target_out",
+      "target": "IPC_Bridge_0",
+      "targetHandle": "ipc_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "IPC_MSG",
+        "transferMode": "IPC_QUEUE",
+        "label": "Target"
+      }
+    },
+    {
+      "id": "e-ipc-task",
+      "source": "IPC_Bridge_0",
+      "sourceHandle": "ipc_out",
+      "target": "Task_LC_0",
+      "targetHandle": "cmd_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "IPC_MSG",
+        "transferMode": "IPC_QUEUE",
+        "label": "CMDQU"
+      }
+    },
+    {
+      "id": "e-task-pwm",
+      "source": "Task_LC_0",
+      "sourceHandle": "hw_out",
+      "target": "PWM_0",
+      "targetHandle": "pwm_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "HW_SIGNAL",
+        "transferMode": "BUS_WIRE",
+        "label": "PWM_4"
+      }
+    }
+  ],
+  "viewport": {
+    "x": 0,
+    "y": 0,
+    "zoom": 0.85
+  }
+}

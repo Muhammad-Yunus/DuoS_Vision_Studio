@@ -1,0 +1,744 @@
+import { execFile, spawn } from 'child_process';
+import fs from 'fs';
+import net from 'net';
+import path from 'path';
+import { promisify } from 'util';
+import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
+import { readProjectBundle, resolveProjectDir } from './projectStore.ts';
+import { recordBuild } from './db.ts';
+
+const execFileAsync = promisify(execFile);
+
+export type ExecBackend = 'native-linux' | 'wsl2' | 'native-win32';
+
+export interface ToolchainStatus {
+  bigCoreGcc: boolean;
+  littleCoreGcc: boolean;
+  sdcc: boolean;
+  ssh: boolean;
+  scp: boolean;
+  ffprobe: boolean;
+  execBackend: ExecBackend;
+  wslDistro: string;
+  sdkDir: string;
+  checkedAt: string;
+}
+
+interface DuosRuntimeEnv {
+  execBackend?: ExecBackend;
+  wslDistro?: string;
+  sdkDir?: string;
+  bigCoreGcc?: string;
+  littleCoreGcc?: string;
+  sdcc?: string;
+}
+
+const VALID_DISTRO_RE = /^[A-Za-z0-9._-]+$/;
+const VALID_POSIX_PATH_RE = /^\/[A-Za-z0-9._+\-/]+$/;
+const TOOLCHAIN_CACHE_TTL_MS = 60_000;
+let toolchainCache: { ts: number; data: ToolchainStatus } | null = null;
+
+function sanitizeDistro(raw: string | undefined): string {
+  const val = String(raw || '').trim();
+  return val && VALID_DISTRO_RE.test(val) ? val : '';
+}
+
+function sanitizePosixPath(raw: string | undefined): string {
+  const val = String(raw || '').trim();
+  if (!val || val.includes('..') || !VALID_POSIX_PATH_RE.test(val)) return '';
+  return val;
+}
+
+export function winPathToWsl(winPath: string): string {
+  const normalized = winPath.replace(/\\/g, '/');
+  const m = normalized.match(/^([A-Za-z]):\/(.*)$/);
+  if (!m) return normalized;
+  return `/mnt/${m[1].toLowerCase()}/${m[2]}`;
+}
+
+function readDuosEnvFile(): DuosRuntimeEnv {
+  try {
+    const envPath = path.join(process.cwd(), '.duos-env.json');
+    if (!fs.existsSync(envPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(envPath, 'utf8')) as DuosRuntimeEnv;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+interface ResolvedExecContext {
+  backend: ExecBackend;
+  wslDistro: string;
+  sdkDir: string;
+  bigCoreGcc: string;
+  littleCoreGcc: string;
+  sdcc: string;
+}
+
+async function resolveExecContext(): Promise<ResolvedExecContext> {
+  const fileEnv = readDuosEnvFile();
+  const sdkDir = process.env.MILKV_DUO_SDK?.trim() || fileEnv.sdkDir?.trim() || '';
+  const bigCoreGcc = sanitizePosixPath(fileEnv.bigCoreGcc) || 'riscv64-unknown-linux-musl-gcc';
+  const littleCoreGcc = sanitizePosixPath(fileEnv.littleCoreGcc) || 'riscv64-unknown-elf-gcc';
+  const sdcc = sanitizePosixPath(fileEnv.sdcc) || 'sdcc';
+
+  if (process.platform !== 'win32') {
+    return {
+      backend: 'native-linux',
+      wslDistro: '',
+      sdkDir,
+      bigCoreGcc,
+      littleCoreGcc,
+      sdcc,
+    };
+  }
+
+  let wslDistro = sanitizeDistro(process.env.DUOS_WSL_DISTRO || fileEnv.wslDistro);
+  if (!wslDistro && fileEnv.execBackend !== 'native-win32') {
+    try {
+      const { stdout } = await execFileAsync('wsl.exe', ['-l', '-q'], { timeout: 3000 });
+      const distros = stdout
+        .replace(/\0/g, '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && VALID_DISTRO_RE.test(s));
+      wslDistro = distros.find((d) => /^Ubuntu/i.test(d)) || distros[0] || '';
+    } catch {
+      wslDistro = '';
+    }
+  }
+
+  if (wslDistro) {
+    return {
+      backend: 'wsl2',
+      wslDistro,
+      sdkDir,
+      bigCoreGcc,
+      littleCoreGcc,
+      sdcc,
+    };
+  }
+
+  return {
+    backend: 'native-win32',
+    wslDistro: '',
+    sdkDir,
+    bigCoreGcc,
+    littleCoreGcc,
+    sdcc,
+  };
+}
+
+function wrapLinuxCommand(
+  ctx: ResolvedExecContext,
+  cmd: string,
+  args: string[]
+): { bin: string; args: string[] } {
+  if (ctx.backend === 'wsl2' && ctx.wslDistro) {
+    return {
+      bin: 'wsl.exe',
+      args: ['-d', ctx.wslDistro, '--', cmd, ...args],
+    };
+  }
+  return { bin: cmd, args };
+}
+
+function toTargetPath(ctx: ResolvedExecContext, filePath: string): string {
+  return ctx.backend === 'wsl2' ? winPathToWsl(filePath) : filePath;
+}
+
+async function hasHostCommandAsync(cmd: string): Promise<boolean> {
+  const probeBin = process.platform === 'win32' ? 'where.exe' : 'which';
+  try {
+    await execFileAsync(probeBin, [cmd], { timeout: 2000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function hasLinuxCommandAsync(ctx: ResolvedExecContext, cmdOrPath: string): Promise<boolean> {
+  if (ctx.backend === 'native-win32') return false;
+  const isAbsPath = cmdOrPath.startsWith('/');
+  const checkCmd = isAbsPath ? 'test' : 'which';
+  const checkArgs = isAbsPath ? ['-x', cmdOrPath] : [cmdOrPath];
+  const wrapped = wrapLinuxCommand(ctx, checkCmd, checkArgs);
+  try {
+    await execFileAsync(wrapped.bin, wrapped.args, { timeout: 4000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function detectToolchains(force = false): Promise<ToolchainStatus> {
+  if (!force && toolchainCache && Date.now() - toolchainCache.ts < TOOLCHAIN_CACHE_TTL_MS) {
+    return toolchainCache.data;
+  }
+  const ctx = await resolveExecContext();
+  const [bigCoreGcc, littleCoreGcc, sdcc, ssh, scp, ffprobe] = await Promise.all([
+    hasLinuxCommandAsync(ctx, ctx.bigCoreGcc),
+    hasLinuxCommandAsync(ctx, ctx.littleCoreGcc),
+    hasLinuxCommandAsync(ctx, ctx.sdcc),
+    hasHostCommandAsync('ssh'),
+    hasHostCommandAsync('scp'),
+    hasHostCommandAsync('ffprobe'),
+  ]);
+  const data: ToolchainStatus = {
+    bigCoreGcc,
+    littleCoreGcc,
+    sdcc,
+    ssh,
+    scp,
+    ffprobe,
+    execBackend: ctx.backend,
+    wslDistro: ctx.wslDistro,
+    sdkDir: ctx.sdkDir,
+    checkedAt: new Date().toISOString(),
+  };
+  toolchainCache = { ts: Date.now(), data };
+  return data;
+}
+
+export function getCachedToolchains(): ToolchainStatus {
+  return (
+    toolchainCache?.data ?? {
+      bigCoreGcc: false,
+      littleCoreGcc: false,
+      sdcc: false,
+      ssh: false,
+      scp: false,
+      ffprobe: false,
+      execBackend: process.platform === 'win32' ? 'native-win32' : 'native-linux',
+      wslDistro: '',
+      sdkDir: '',
+      checkedAt: new Date(0).toISOString(),
+    }
+  );
+}
+
+function makeLog(
+  channel: ConsoleEntry['channel'],
+  level: ConsoleEntry['level'],
+  text: string
+): ConsoleEntry {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+    channel,
+    level,
+    text,
+  };
+}
+
+function runSpawned(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  push: (level: ConsoleEntry['level'], text: string) => void,
+  timeoutMs = 30_000
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(cmd, args, { cwd, shell: false });
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error(`Command timed out after ${timeoutMs}ms: ${cmd}`));
+    }, timeoutMs);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        if (line.trim()) push('INFO', line);
+      }
+    });
+    proc.stderr.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        if (line.trim()) push('WARN', line);
+      }
+    });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      resolve(code ?? 1);
+    });
+  });
+}
+
+export function validateBoardTarget(
+  rawIp: string,
+  rawPort: number,
+  options: { allowPrivateLan: boolean }
+): { ok: true; ip: string; port: number } | { ok: false; error: string } {
+  const ip = String(rawIp || '').trim();
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { ok: false, error: `Invalid TCP port: ${rawPort}` };
+  }
+  const match = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) {
+    return { ok: false, error: `Invalid IPv4 address: "${ip}"` };
+  }
+  const octets = match.slice(1).map((n) => Number(n));
+  if (octets.some((n) => n < 0 || n > 255)) {
+    return { ok: false, error: `IPv4 octet out of range: "${ip}"` };
+  }
+  const [a, b] = octets;
+  // Always block loopback, unspecified, multicast, and cloud link-local metadata
+  if (a === 0 || a === 127 || (a === 169 && b === 254) || a >= 224) {
+    return { ok: false, error: `Blocked address range for target: "${ip}"` };
+  }
+  if (!options.allowPrivateLan) {
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return { ok: false, error: `Private LAN target blocked: "${ip}"` };
+    }
+  }
+  return { ok: true, ip, port };
+}
+
+export async function probeTcpPort(
+  ip: string,
+  port: number,
+  timeoutMs = 1500
+): Promise<{ reachable: boolean; latencyMs?: number; error?: string }> {
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (res: { reachable: boolean; latencyMs?: number; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(res);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => {
+      finish({ reachable: true, latencyMs: Date.now() - started });
+    });
+    socket.once('timeout', () => {
+      finish({ reachable: false, error: `Connection timed out (${timeoutMs}ms)` });
+    });
+    socket.once('error', (err: NodeJS.ErrnoException) => {
+      finish({ reachable: false, error: err.code || err.message });
+    });
+    socket.connect(port, ip);
+  });
+}
+
+export async function probeRtspEndpoint(rawIp: string, rawPort = 554, rawPath = '/live') {
+  const toolchains = await detectToolchains();
+  const safePath = '/' + String(rawPath || '/live').replace(/^\/+/, '').replace(/[^a-zA-Z0-9._\-/]/g, '');
+  const valid = validateBoardTarget(rawIp, rawPort, { allowPrivateLan: true });
+  const rtspUrl = `rtsp://${valid.ok ? valid.ip : rawIp}:${valid.ok ? valid.port : rawPort}${safePath}`;
+  if (!valid.ok) {
+    return {
+      reachable: false,
+      rtspUrl,
+      ffprobeAvailable: toolchains.ffprobe,
+      streamVerified: false,
+      error: valid.error,
+    };
+  }
+  const probe = await probeTcpPort(valid.ip, valid.port, 1500);
+  if (!probe.reachable || !toolchains.ffprobe) {
+    return {
+      reachable: probe.reachable,
+      latencyMs: probe.latencyMs,
+      rtspUrl,
+      ffprobeAvailable: toolchains.ffprobe,
+      streamVerified: false,
+      error: probe.error,
+    };
+  }
+
+  // TCP port is open and ffprobe is installed: verify actual RTSP stream metadata
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-rtsp_transport', 'tcp',
+        '-rw_timeout', '2500000',
+        '-show_entries', 'stream=codec_name,width,height',
+        '-of', 'json',
+        rtspUrl,
+      ],
+      { timeout: 4000 }
+    );
+    const parsed = JSON.parse(stdout || '{}') as {
+      streams?: Array<{ codec_name?: string; width?: number; height?: number }>;
+    };
+    const videoStream = (parsed.streams ?? []).find((s) => s.codec_name);
+    return {
+      reachable: true,
+      latencyMs: probe.latencyMs,
+      rtspUrl,
+      ffprobeAvailable: true,
+      streamVerified: Boolean(videoStream),
+      codec: videoStream?.codec_name,
+      resolution:
+        videoStream?.width && videoStream?.height
+          ? `${videoStream.width}x${videoStream.height}`
+          : undefined,
+    };
+  } catch (err) {
+    return {
+      reachable: true,
+      latencyMs: probe.latencyMs,
+      rtspUrl,
+      ffprobeAvailable: true,
+      streamVerified: false,
+      error: `TCP open, ffprobe check failed: ${(err as Error).message.split('\n')[0]}`,
+    };
+  }
+}
+
+export async function runProjectBuild(
+  slug: string,
+  target: EditorMode | 'all',
+  emitLog: (entry: ConsoleEntry) => void
+): Promise<BuildResult> {
+  const start = Date.now();
+  const logs: ConsoleEntry[] = [];
+  const push = (level: ConsoleEntry['level'], text: string) => {
+    const entry = makeLog('build', level, text);
+    logs.push(entry);
+    emitLog(entry);
+  };
+
+  readProjectBundle(slug); // validates project exists & JSON is intact
+  const projectDir = resolveProjectDir(slug);
+  const buildDir = path.join(projectDir, 'build');
+  fs.mkdirSync(buildDir, { recursive: true });
+
+  const ctx = await resolveExecContext();
+  const toolchains = await detectToolchains(true);
+  const artifacts: BuildResult['artifacts'] = [];
+  const targets: EditorMode[] =
+    target === 'all' ? ['big_core', 'little_core', 'mcu_8051'] : [target];
+
+  push(
+    'INFO',
+    `Starting real build for target=${target} in ./projects/${slug}/ (backend=${ctx.backend}${ctx.wslDistro ? `, distro=${ctx.wslDistro}` : ''})`
+  );
+
+  // Step 1: Validate pinmux shell script with real sh -n (native Linux or on-demand WSL 2)
+  const pinmuxSh = path.join(projectDir, 'src', 'big_core', 'pinmux_setup.sh');
+  if (fs.existsSync(pinmuxSh)) {
+    if (ctx.backend === 'native-win32') {
+      push('WARN', 'Skipping POSIX sh -n validation (no WSL 2 distro detected on Windows). Run scripts/install-windows.ps1 to enable.');
+    } else {
+      const shArgs = ['-n', toTargetPath(ctx, pinmuxSh)];
+      const wrappedSh = wrapLinuxCommand(ctx, 'sh', shArgs);
+      push('CMD', `${wrappedSh.bin} ${wrappedSh.args.join(' ')}`);
+      try {
+        const shCode = await runSpawned(wrappedSh.bin, wrappedSh.args, projectDir, push, 10_000);
+        if (shCode !== 0) {
+          throw new Error(`pinmux_setup.sh syntax check failed (exit ${shCode})`);
+        }
+        push('OK', 'pinmux_setup.sh passed POSIX sh syntax validation.');
+      } catch (err) {
+        const msg = (err as Error).message;
+        push('ERROR', msg);
+        const durationMs = Date.now() - start;
+        fs.writeFileSync(
+          path.join(buildDir, 'build.log'),
+          logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.text}`).join('\n'),
+          'utf8'
+        );
+        recordBuild({ projectSlug: slug, target, mode: 'check_failed', success: false, durationMs, artifactPath: '' });
+        return { success: false, mode: 'check_failed', target, artifacts, durationMs, logs, error: msg };
+      }
+    }
+  }
+
+  let buildError: string | undefined;
+
+  for (const t of targets) {
+    if (t === 'big_core') {
+      if (!toolchains.bigCoreGcc) {
+        buildError =
+          ctx.backend === 'native-win32'
+            ? 'Missing WSL 2 distro for Linux RISC-V toolchain. Run scripts/install-windows.ps1 to set up Milk-V Duo SDK V2 inside WSL 2.'
+            : 'Missing cross-compiler "riscv64-unknown-linux-musl-gcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows) and verify MILKV_DUO_SDK.';
+        push('ERROR', buildError);
+        break;
+      }
+      const sdkDir = ctx.sdkDir;
+      const srcFile = toTargetPath(ctx, path.join(projectDir, 'src', 'big_core', 'main.c'));
+      const outFileNative = path.join(buildDir, 'duos_vision_app.elf');
+      const outFile = toTargetPath(ctx, outFileNative);
+      const args = ['-O2', '-Wall', '-Wextra', '-march=rv64gc', srcFile, '-o', outFile];
+      if (sdkDir) {
+        const safeSdk = sanitizePosixPath(sdkDir);
+        if (safeSdk) {
+          args.push(
+            `-I${path.posix.join(safeSdk, 'middleware/v2/include')}`,
+            `-I${path.posix.join(safeSdk, 'middleware/v2/include/isp/cv181x')}`,
+            `-I${path.posix.join(safeSdk, 'tdl_sdk/include')}`,
+            `-L${path.posix.join(safeSdk, 'middleware/v2/lib')}`,
+            `-L${path.posix.join(safeSdk, 'tdl_sdk/lib')}`,
+            '-lcvi_sys',
+            '-lcvi_vb',
+            '-lcvi_vi',
+            '-lcvi_isp',
+            '-lcvi_vpss',
+            '-lcvi_venc',
+            '-lcvi_rgn',
+            '-lcvi_tdl',
+            '-lcviruntime',
+            '-lpthread',
+            '-lm'
+          );
+        } else {
+          push('WARN', `Ignoring non-POSIX SDK directory path: "${sdkDir}"`);
+        }
+      }
+      const wrapped = wrapLinuxCommand(ctx, ctx.bigCoreGcc, args);
+      push('CMD', `${wrapped.bin} ${wrapped.args.join(' ')}`);
+      try {
+        const code = await runSpawned(wrapped.bin, wrapped.args, projectDir, push, 60_000);
+        if (code !== 0) {
+          buildError = `riscv64-unknown-linux-musl-gcc failed with exit code ${code}`;
+          push('ERROR', buildError);
+          break;
+        }
+        const stat = fs.statSync(outFileNative);
+        artifacts.push({ name: 'duos_vision_app.elf', path: 'build/duos_vision_app.elf', sizeBytes: stat.size });
+        push('OK', `Built duos_vision_app.elf (${stat.size} bytes).`);
+      } catch (err) {
+        buildError = (err as Error).message;
+        push('ERROR', buildError);
+        break;
+      }
+    } else if (t === 'little_core') {
+      if (!toolchains.littleCoreGcc) {
+        buildError =
+          ctx.backend === 'native-win32'
+            ? 'Missing WSL 2 distro for RISC-V FreeRTOS toolchain. Run scripts/install-windows.ps1 first.'
+            : 'Missing cross-compiler "riscv64-unknown-elf-gcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows).';
+        push('ERROR', buildError);
+        break;
+      }
+      const srcFile = toTargetPath(ctx, path.join(projectDir, 'src', 'little_core', 'freertos_app.c'));
+      const outFileNative = path.join(buildDir, 'freertos_app.o');
+      const outFile = toTargetPath(ctx, outFileNative);
+      const args = ['-O2', '-Wall', '-c', srcFile, '-o', outFile];
+      const wrapped = wrapLinuxCommand(ctx, ctx.littleCoreGcc, args);
+      push('CMD', `${wrapped.bin} ${wrapped.args.join(' ')}`);
+      try {
+        const code = await runSpawned(wrapped.bin, wrapped.args, projectDir, push, 60_000);
+        if (code !== 0) {
+          buildError = `riscv64-unknown-elf-gcc failed with exit code ${code}`;
+          push('ERROR', buildError);
+          break;
+        }
+        const stat = fs.statSync(outFileNative);
+        artifacts.push({ name: 'freertos_app.o', path: 'build/freertos_app.o', sizeBytes: stat.size });
+        push('OK', `Built freertos_app.o (${stat.size} bytes).`);
+      } catch (err) {
+        buildError = (err as Error).message;
+        push('ERROR', buildError);
+        break;
+      }
+    } else if (t === 'mcu_8051') {
+      if (!toolchains.sdcc) {
+        buildError =
+          ctx.backend === 'native-win32'
+            ? 'Missing WSL 2 distro for SDCC compiler. Run scripts/install-windows.ps1 first.'
+            : 'Missing compiler "sdcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows).';
+        push('ERROR', buildError);
+        break;
+      }
+      const srcFile = toTargetPath(ctx, path.join(projectDir, 'src', 'mcu_8051', 'mcu8051_main.c'));
+      const outFileNative = path.join(buildDir, 'mcu8051_main.ihx');
+      const outFile = toTargetPath(ctx, outFileNative);
+      const args = ['-mmcs51', srcFile, '-o', outFile];
+      const wrapped = wrapLinuxCommand(ctx, ctx.sdcc, args);
+      push('CMD', `${wrapped.bin} ${wrapped.args.join(' ')}`);
+      try {
+        const code = await runSpawned(wrapped.bin, wrapped.args, projectDir, push, 60_000);
+        if (code !== 0) {
+          buildError = `sdcc failed with exit code ${code}`;
+          push('ERROR', buildError);
+          break;
+        }
+        const stat = fs.statSync(outFileNative);
+        artifacts.push({ name: 'mcu8051_main.ihx', path: 'build/mcu8051_main.ihx', sizeBytes: stat.size });
+        push('OK', `Built mcu8051_main.ihx (${stat.size} bytes).`);
+      } catch (err) {
+        buildError = (err as Error).message;
+        push('ERROR', buildError);
+        break;
+      }
+    }
+  }
+
+  fs.writeFileSync(
+    path.join(buildDir, 'build.log'),
+    logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.text}`).join('\n'),
+    'utf8'
+  );
+
+  const success = !buildError;
+  const durationMs = Date.now() - start;
+  recordBuild({
+    projectSlug: slug,
+    target,
+    mode: success ? 'real' : 'check_failed',
+    success,
+    durationMs,
+    artifactPath: artifacts[0]?.path ?? '',
+  });
+
+  return {
+    success,
+    mode: success ? 'real' : 'check_failed',
+    target,
+    artifacts,
+    durationMs,
+    logs,
+    error: buildError,
+  };
+}
+
+export async function runRealDeploy(
+  slug: string,
+  rawBoardIp: string,
+  emitLog: (entry: ConsoleEntry) => void
+): Promise<{ ok: boolean; error?: string; logs: ConsoleEntry[] }> {
+  const logs: ConsoleEntry[] = [];
+  const push = (level: ConsoleEntry['level'], text: string) => {
+    const entry = makeLog('build', level, text);
+    logs.push(entry);
+    emitLog(entry);
+  };
+
+  const bundle = readProjectBundle(slug);
+  const projectDir = resolveProjectDir(slug);
+  const sshUser = String(bundle.project.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '');
+  const sshPort = Number(bundle.project.sshPort || 22);
+
+  const target = validateBoardTarget(rawBoardIp || bundle.project.boardIp, sshPort, {
+    allowPrivateLan: true,
+  });
+  if (!target.ok) {
+    push('ERROR', target.error);
+    return { ok: false, error: target.error, logs };
+  }
+
+  const toolchains = await detectToolchains(true);
+  if (!toolchains.ssh || !toolchains.scp) {
+    const err = 'Missing "ssh" / "scp" binaries on host. Install OpenSSH client to deploy to Milk-V Duo S.';
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  const elfPath = path.join(projectDir, 'build', 'duos_vision_app.elf');
+  const freertosObjPath = path.join(projectDir, 'build', 'freertos_app.o');
+  const mcuIhxPath = path.join(projectDir, 'build', 'mcu8051_main.ihx');
+  const pinmuxPath = path.join(projectDir, 'src', 'big_core', 'pinmux_setup.sh');
+
+  const appArtifacts = [elfPath, freertosObjPath, mcuIhxPath].filter((p) => fs.existsSync(p));
+  if (appArtifacts.length === 0) {
+    const err = 'No compiled artifacts found in build/ (expected duos_vision_app.elf, freertos_app.o, or mcu8051_main.ihx). Run a real Build first.';
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  const modelsDir = path.join(projectDir, 'models');
+  const modelFiles = fs.existsSync(modelsDir)
+    ? fs
+        .readdirSync(modelsDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && path.extname(e.name).toLowerCase() === '.cvimodel')
+        .map((e) => path.join(modelsDir, e.name))
+    : [];
+
+  push('INFO', `Probing SSH endpoint ${target.ip}:${target.port}...`);
+  const probe = await probeTcpPort(target.ip, target.port, 2000);
+  if (!probe.reachable) {
+    const err = `Board unreachable at ${target.ip}:${target.port} (${probe.error}). Verify USB-RNDIS cable and IP.`;
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  const sshOpts = [
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=5',
+    '-o', 'StrictHostKeyChecking=accept-new',
+  ];
+
+  // Ensure target directories exist on fresh boards before scp
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "mkdir -p /mnt/data/duos_app /mnt/data/models"`);
+  const mkdirCode = await runSpawned(
+    'ssh',
+    [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'mkdir -p /mnt/data/duos_app /mnt/data/models'],
+    projectDir,
+    push,
+    15_000
+  );
+  if (mkdirCode !== 0) {
+    const err = `ssh directory prep failed (exit ${mkdirCode}). Ensure SSH key auth is configured (BatchMode=yes).`;
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  // Deploy app artifacts + pinmux_setup.sh
+  const filesToCopy = fs.existsSync(pinmuxPath) ? [...appArtifacts, pinmuxPath] : appArtifacts;
+  const remoteTarget = `${sshUser}@${target.ip}:/mnt/data/duos_app/`;
+  push('CMD', `scp -P ${target.port} ${filesToCopy.map((p) => path.relative(projectDir, p)).join(' ')} ${remoteTarget}`);
+  const scpCode = await runSpawned(
+    'scp',
+    [...sshOpts, '-P', String(target.port), ...filesToCopy, remoteTarget],
+    projectDir,
+    push,
+    45_000
+  );
+  if (scpCode !== 0) {
+    const err = `scp failed with exit code ${scpCode}`;
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  // Deploy any .cvimodel files on disk to /mnt/data/models/
+  if (modelFiles.length > 0) {
+    const remoteModels = `${sshUser}@${target.ip}:/mnt/data/models/`;
+    push('CMD', `scp -P ${target.port} ${modelFiles.map((p) => path.relative(projectDir, p)).join(' ')} ${remoteModels}`);
+    const modelCode = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), ...modelFiles, remoteModels],
+      projectDir,
+      push,
+      90_000
+    );
+    if (modelCode !== 0) {
+      const err = `scp model upload failed with exit code ${modelCode}`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+    push('OK', `Uploaded ${modelFiles.length} .cvimodel file(s) to /mnt/data/models/.`);
+  }
+
+  if (fs.existsSync(pinmuxPath)) {
+    push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "chmod +x /mnt/data/duos_app/pinmux_setup.sh && /mnt/data/duos_app/pinmux_setup.sh"`);
+    const sshCode = await runSpawned(
+      'ssh',
+      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'chmod +x /mnt/data/duos_app/pinmux_setup.sh && /mnt/data/duos_app/pinmux_setup.sh'],
+      projectDir,
+      push,
+      30_000
+    );
+    if (sshCode !== 0) {
+      const err = `ssh pinmux execution failed with exit code ${sshCode}`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+  }
+
+  push('OK', `Deployed ${appArtifacts.map((p) => path.basename(p)).join(', ')} to ${target.ip}.`);
+  return { ok: true, logs };
+}
