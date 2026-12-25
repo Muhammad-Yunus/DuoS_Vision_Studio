@@ -54,7 +54,7 @@ function ArchitectureBody() {
         SG2000 heterogeneous architecture: RISC-V C906 @ 1GHz (Buildroot Linux SDK V2), RISC-V C906 @ 700MHz (FreeRTOS), internal 8051 MCU, 0.5 TOPS INT8 TPU, H.264/H.265 Codec, ISP/VI/VPSS, and 512MB DDR3 (256MB Linux + 256MB ION/CMA).
       </p>
       <img
-        src="/assets/aistudio/sg2000-diagram_79ac8bea.webp"
+        src="/assets/sg2000-diagram_79ac8bea.webp"
         alt="Sophgo SG2000 SoC Architecture Block Diagram"
         referrerPolicy="no-referrer"
         className="w-full h-auto border border-slate-200 block"

@@ -168,7 +168,7 @@ export function DevicePreviewPanel() {
           <div className="relative w-full max-w-[224px] mx-auto aspect-[3/4]">
             {!imgFailed ? (
               <img
-                src="/assets/aistudio/1797988359514_e84de483.jpg"
+                src="/assets/1797988359514_e84de483.jpg"
                 alt="Milk-V Duo S (SG2000) connected to OV5647 MIPI-CSI camera module"
                 referrerPolicy="no-referrer"
                 draggable={false}
