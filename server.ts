@@ -25,6 +25,13 @@ import {
   runRealDeploy,
 } from './src/server/toolchain.ts';
 import { askEmbeddedAssistant } from './src/server/gemini.ts';
+import {
+  closeAllWebRtcSessions,
+  createWebRtcAnswer,
+  getWebRtcStats,
+  setWebRtcLogger,
+  stopWebRtcSession,
+} from './src/server/webrtcBridge.ts';
 import { ConsoleEntry, ProjectBundle } from './src/shared/types.ts';
 import { STUDIO_PRESETS } from './src/shared/presets.ts';
 import { APP_ROOT, APP_ROOT_SOURCE, DIST_DIR, DOTENV_PATH } from './src/server/paths.ts';
@@ -40,6 +47,7 @@ function logServer(level: 'INFO' | 'WARN' | 'ERROR', msg: string) {
 }
 
 async function startServer() {
+  setWebRtcLogger(logServer);
   logServer('INFO', `App root: ${APP_ROOT} (source=${APP_ROOT_SOURCE})`);
   ensureDefaultProject();
   const initialToolchains = await detectToolchains(true);
@@ -270,6 +278,40 @@ async function startServer() {
     }
   });
 
+  app.post('/api/stream/webrtc/offer', async (req, res) => {
+    try {
+      const { rtspUrl, sdp, type, previousSessionId } = req.body as {
+        rtspUrl?: string;
+        sdp?: string;
+        type?: 'offer';
+        previousSessionId?: string;
+      };
+      if (!rtspUrl || !sdp) {
+        res.status(400).json({ error: 'rtspUrl and SDP offer are required.' });
+        return;
+      }
+      const answer = await createWebRtcAnswer({
+        rtspUrl,
+        sdp,
+        type,
+        previousSessionId,
+      });
+      res.json(answer);
+    } catch (err) {
+      res.status(422).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/stream/webrtc/stop', (req, res) => {
+    const { sessionId } = req.body as { sessionId?: string };
+    const stopped = stopWebRtcSession(String(sessionId || ''));
+    res.json({ ok: true, stopped });
+  });
+
+  app.get('/api/stream/webrtc/stats', (_req, res) => {
+    res.json(getWebRtcStats());
+  });
+
   app.post('/api/ai-assistant', async (req, res) => {
     try {
       const { question, contextSummary } = req.body as {
@@ -327,6 +369,7 @@ async function startServer() {
   // Graceful shutdown
   const shutdown = (sig: string) => {
     logServer('INFO', `Received ${sig}, shutting down cleanly...`);
+    closeAllWebRtcSessions();
     wss.close();
     server.close(() => {
       try {

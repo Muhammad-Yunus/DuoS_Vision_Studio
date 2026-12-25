@@ -369,6 +369,34 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
     },
   },
   {
+    typeId: 'scrfd_detector',
+    title: 'SCRFD Face Detector',
+    prefix: 'SCRFD',
+    category: 'tpu_ai',
+    domain: 'big_core',
+    headerBg: '#EDE9FE',
+    headerText: '#5B21B6',
+    borderColor: '#7C3AED',
+    bodyTint: '#FCFAFF',
+    symbol: 'scrfd',
+    shortDesc: 'TDL SDK face & landmark detector',
+    defaultIonMb: 20,
+    inputs: [
+      { id: 'img_in', label: 'Img In', direction: 'input', busType: 'VPSS_CHN', transferHint: 'DMA_PULL' },
+    ],
+    outputs: [
+      { id: 'boxes_out', label: 'Faces Out', direction: 'output', busType: 'BBOX_DATA' },
+      { id: 'target_out', label: 'Target Data', direction: 'output', busType: 'IPC_MSG', transferHint: 'IPC_QUEUE' },
+    ],
+    defaultConfig: {
+      modelPath: '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel',
+      quantization: 'INT8',
+      inputSize: '768x432',
+      confidence: 0.5,
+      iouThreshold: 0.45,
+    },
+  },
+  {
     typeId: 'nms_postproc',
     title: 'Postprocess / NMS',
     prefix: 'NMS',
@@ -712,8 +740,10 @@ export function estimateNodeIonMb(node: StudioNode): { mb: number; detail: strin
     case 'rtsp_server':
       return { mb: 8, detail: `Live555 ring buffer (:${config.rtspPort ?? 554})` };
     case 'tpu_model':
-    case 'yolov8_detector': {
-      const { w, h } = parseResPixels(config.inputSize ?? '640x640');
+    case 'yolov8_detector':
+    case 'scrfd_detector': {
+      const fallbackRes = node.data.typeId === 'scrfd_detector' ? '768x432' : '640x640';
+      const { w, h } = parseResPixels(config.inputSize ?? fallbackRes);
       const scale = (w * h) / (640 * 640);
       const qFactor = config.quantization === 'BF16' || config.quantization === 'FP16' ? 1.6 : 1.0;
       const mb = Math.max(12, Math.round(24 * scale * qFactor));

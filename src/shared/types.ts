@@ -43,6 +43,7 @@ export type SchematicSymbolId =
   | 'rtsp'
   | 'tpu'
   | 'yolo'
+  | 'scrfd'
   | 'nms'
   | 'tracker'
   | 'ipc'

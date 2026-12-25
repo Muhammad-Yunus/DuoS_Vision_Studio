@@ -21,7 +21,11 @@ export function DevicePreviewPanel() {
     const tags = new Set<string>();
     for (const n of nodes) {
       if (n.data.typeId === 'ov5647_cam') tags.add('OV5647');
-      if (n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector') tags.add('TPU 0.5 TOPS');
+      if (
+        n.data.typeId === 'tpu_model' ||
+        n.data.typeId === 'yolov8_detector' ||
+        n.data.typeId === 'scrfd_detector'
+      ) tags.add('TPU 0.5 TOPS');
       if (n.data.typeId === 'vi_input' || n.data.typeId === 'isp_proc') tags.add('VI/ISP');
       if (n.data.typeId === 'vpss_proc') tags.add('VPSS');
       if (n.data.typeId === 'uart_comm') tags.add('UART');

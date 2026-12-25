@@ -431,6 +431,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       rtsp_server: 'RTSP',
       tpu_model: 'TPU',
       yolov8_detector: 'YOLO',
+      scrfd_detector: 'SCRFD',
       nms_postproc: 'NMS',
       object_tracker: 'TRK',
       mailbox_ipc: 'IPC_Bridge',

@@ -72,6 +72,18 @@ function SchematicSymbol({ symbol, color }: { symbol: SchematicSymbolId; color: 
           ))}
         </svg>
       );
+    case 'scrfd':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <path d="M12 13V7H19M45 7H52V13M52 31V37H45M19 37H12V31" strokeWidth="2.1" />
+          <ellipse cx="32" cy="22" rx="10" ry="12" fill="#F3E8FF" fillOpacity="0.65" />
+          <circle cx="28" cy="19" r="1.4" fill={stroke} stroke="none" />
+          <circle cx="36" cy="19" r="1.4" fill={stroke} stroke="none" />
+          <circle cx="32" cy="23.5" r="1.2" fill={stroke} stroke="none" />
+          <circle cx="29" cy="27.5" r="1.2" fill={stroke} stroke="none" />
+          <circle cx="35" cy="27.5" r="1.2" fill={stroke} stroke="none" />
+        </svg>
+      );
     case 'nms':
     case 'tracker':
       return (
@@ -205,8 +217,13 @@ export function SchematicNode({ id, data }: NodeProps) {
     if (nodeData.typeId === 'vpss_proc') {
       return `c0:${cfg.chn0Resolution ?? '640²'} · c1:${cfg.chn1Resolution ?? '1080p'}`;
     }
-    if (nodeData.typeId === 'tpu_model' || nodeData.typeId === 'yolov8_detector') {
-      return `${cfg.quantization ?? 'INT8'} · ${cfg.inputSize ?? '640x640'}`;
+    if (
+      nodeData.typeId === 'tpu_model' ||
+      nodeData.typeId === 'yolov8_detector' ||
+      nodeData.typeId === 'scrfd_detector'
+    ) {
+      const fallbackRes = nodeData.typeId === 'scrfd_detector' ? '768x432' : '640x640';
+      return `${cfg.quantization ?? 'INT8'} · ${cfg.inputSize ?? fallbackRes}`;
     }
     if (nodeData.typeId === 'venc_enc') {
       return `${cfg.codec ?? 'H.264'} · ${cfg.bitrateKbps ?? 2048}kbps`;

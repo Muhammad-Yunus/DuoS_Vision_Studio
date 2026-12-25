@@ -4,8 +4,10 @@ import {
   CameraRegular,
   DeleteRegular,
   DismissRegular,
+  FullScreenMaximizeRegular,
   LiveRegular,
   OptionsRegular,
+  StopRegular,
   WarningRegular,
 } from '@fluentui/react-icons';
 import { useStudioStore } from '../store/useStudioStore.ts';
@@ -146,7 +148,13 @@ function CameraPreviewTab() {
   const rtspNode = useMemo(() => nodes.find((n) => n.data.typeId === 'rtsp_server'), [nodes]);
   const nmsNode = useMemo(() => nodes.find((n) => n.data.typeId === 'nms_postproc'), [nodes]);
   const tpuNode = useMemo(
-    () => nodes.find((n) => n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector'),
+    () =>
+      nodes.find(
+        (n) =>
+          n.data.typeId === 'tpu_model' ||
+          n.data.typeId === 'yolov8_detector' ||
+          n.data.typeId === 'scrfd_detector'
+      ),
     [nodes]
   );
   const osdNode = useMemo(() => nodes.find((n) => n.data.typeId === 'osd_overlay'), [nodes]);
@@ -169,158 +177,531 @@ function CameraPreviewTab() {
   }, [rtspNode, project.boardIp]);
 
   const [rtspUrl, setRtspUrl] = useState(defaultRtspUrl);
-  const [rtspState, setRtspState] = useState<'idle' | 'connecting' | 'reachable' | 'offline'>('idle');
+  const [rtspState, setRtspState] = useState<'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline'>('idle');
   const [rtspDetail, setRtspDetail] = useState<string>('');
+  const [liveFps, setLiveFps] = useState<number | null>(null);
+  const [liveRes, setLiveRes] = useState<string>('');
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const expandedVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const wantConnectedRef = useRef(false);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const activeUrlRef = useRef(defaultRtspUrl);
+  const frameStatsRef = useRef<{ count: number; lastTs: number; handle: number | null }>({
+    count: 0,
+    lastTs: 0,
+    handle: null,
+  });
+
+  const stopWebRtcLocal = useCallback((notifyServer: boolean) => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    const prevSession = sessionIdRef.current;
+    sessionIdRef.current = null;
+
+    if (pcRef.current) {
+      try {
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.close();
+      } catch {
+        // ignore
+      }
+      pcRef.current = null;
+    }
+    mediaStreamRef.current = null;
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    if (expandedVideoRef.current) {
+      expandedVideoRef.current.srcObject = null;
+    }
+    setLiveFps(null);
+    setLiveRes('');
+
+    if (notifyServer && prevSession) {
+      fetch('/api/stream/webrtc/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: prevSession }),
+      }).catch(() => {});
+    }
+  }, []);
+
+  const handleDisconnectRtsp = useCallback(() => {
+    wantConnectedRef.current = false;
+    retryCountRef.current = 0;
+    stopWebRtcLocal(true);
+    setRtspState('idle');
+    setRtspDetail('');
+    setIsExpanded(false);
+  }, [stopWebRtcLocal]);
 
   useEffect(() => {
     setRtspUrl(defaultRtspUrl);
   }, [defaultRtspUrl]);
 
   useEffect(() => {
-    setRtspState('idle');
-    setRtspDetail('');
-  }, [rtspUrl]);
+    if (isExpanded && expandedVideoRef.current && mediaStreamRef.current) {
+      expandedVideoRef.current.srcObject = mediaStreamRef.current;
+      expandedVideoRef.current.play().catch(() => {});
+    }
+  }, [isExpanded]);
 
-  const handleConnectRtsp = async () => {
-    const targetUrl = rtspUrl.trim() || defaultRtspUrl;
-    let hostIp = project.boardIp;
-    let port = Number(rtspNode?.data.config.rtspPort ?? 554);
-    let streamPath = String(rtspNode?.data.config.rtspPath ?? '/live');
-    try {
-      const parsed = new URL(targetUrl);
-      if (parsed.hostname) hostIp = parsed.hostname;
-      if (parsed.port) port = Number(parsed.port);
-      if (parsed.pathname && parsed.pathname !== '/') streamPath = parsed.pathname;
-    } catch {
-      setRtspState('offline');
-      setRtspDetail('Invalid RTSP URL format');
-      pushConsoleLog({
-        id: `rtsp-${Date.now()}-badurl`,
-        timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-        channel: 'build',
-        level: 'ERROR',
-        text: `Invalid RTSP URL: "${targetUrl}"`,
-      });
+  // Measure real decoded FPS from the active <video> element
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || rtspState !== 'live') {
+      setLiveFps(null);
       return;
     }
+    const stats = frameStatsRef.current;
+    stats.count = 0;
+    stats.lastTs = performance.now();
+    let cancelled = false;
 
-    setRtspState('connecting');
-    setRtspDetail('');
-    pushConsoleLog({
-      id: `rtsp-${Date.now()}-req`,
-      timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-      channel: 'build',
-      level: 'INFO',
-      text: `Probing RTSP endpoint ${hostIp}:${port}${streamPath} (${targetUrl})...`,
-    });
+    const rVfc = (
+      video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: (now: number) => void) => number;
+        cancelVideoFrameCallback?: (id: number) => void;
+      }
+    ).requestVideoFrameCallback;
+    const cVfc = (
+      video as HTMLVideoElement & {
+        cancelVideoFrameCallback?: (id: number) => void;
+      }
+    ).cancelVideoFrameCallback;
 
-    try {
-      const res = await fetch(
-        `/api/stream/status?ip=${encodeURIComponent(hostIp)}&port=${encodeURIComponent(String(port))}&path=${encodeURIComponent(streamPath)}`
-      );
-      const data = (await res.json()) as {
-        reachable?: boolean;
-        latencyMs?: number;
-        ffprobeAvailable?: boolean;
-        streamVerified?: boolean;
-        codec?: string;
-        resolution?: string;
-        error?: string;
+    if (typeof rVfc === 'function') {
+      const tick = (now: number) => {
+        if (cancelled) return;
+        stats.count += 1;
+        const elapsed = now - stats.lastTs;
+        if (elapsed >= 1000) {
+          setLiveFps(Math.round((stats.count * 1000) / elapsed));
+          stats.count = 0;
+          stats.lastTs = now;
+        }
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          setLiveRes(`${video.videoWidth}x${video.videoHeight}`);
+        }
+        stats.handle = rVfc.call(video, tick);
       };
-      if (data.reachable) {
-        setRtspState('reachable');
-        const verifiedInfo = data.streamVerified
-          ? `Live ${data.codec ?? 'video'}${data.resolution ? ` ${data.resolution}` : ''} (${data.latencyMs ?? 0}ms) · browser needs WebRTC/HLS/MJPEG bridge`
-          : `TCP open (${data.latencyMs ?? 0}ms) · ${data.ffprobeAvailable ? 'no live RTSP stream detected' : 'browser needs WebRTC/HLS/MJPEG bridge'}`;
-        setRtspDetail(verifiedInfo);
+      stats.handle = rVfc.call(video, tick);
+      return () => {
+        cancelled = true;
+        if (stats.handle !== null && typeof cVfc === 'function') {
+          cVfc.call(video, stats.handle);
+        }
+        stats.handle = null;
+      };
+    }
+
+    const intervalId = window.setInterval(() => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setLiveRes(`${video.videoWidth}x${video.videoHeight}`);
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [rtspState]);
+
+  useEffect(() => {
+    const onUnload = () => {
+      if (sessionIdRef.current) {
+        navigator.sendBeacon?.(
+          '/api/stream/webrtc/stop',
+          new Blob([JSON.stringify({ sessionId: sessionIdRef.current })], {
+            type: 'application/json',
+          })
+        );
+      }
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      wantConnectedRef.current = false;
+      stopWebRtcLocal(true);
+    };
+  }, [stopWebRtcLocal]);
+
+  const startWebRtcSession = useCallback(
+    async (targetUrl: string, isRetry: boolean) => {
+      const prevSession = sessionIdRef.current;
+      stopWebRtcLocal(false);
+
+      let hostIp = project.boardIp;
+      let port = Number(rtspNode?.data.config.rtspPort ?? 554);
+      let streamPath = String(rtspNode?.data.config.rtspPath ?? '/live');
+      try {
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol !== 'rtsp:') {
+          throw new Error('URL must start with rtsp://');
+        }
+        if (parsed.hostname) hostIp = parsed.hostname;
+        if (parsed.port) port = Number(parsed.port);
+        if (parsed.pathname && parsed.pathname !== '/') streamPath = parsed.pathname;
+      } catch (err) {
+        wantConnectedRef.current = false;
+        setRtspState('offline');
+        setRtspDetail((err as Error).message || 'Invalid RTSP URL');
         pushConsoleLog({
-          id: `rtsp-${Date.now()}-ok`,
+          id: `rtsp-${Date.now()}-badurl`,
+          timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+          channel: 'build',
+          level: 'ERROR',
+          text: `Invalid RTSP URL: "${targetUrl}"`,
+        });
+        return;
+      }
+
+      setRtspState(isRetry ? 'reconnecting' : 'connecting');
+      setRtspDetail(isRetry ? 'Reconnecting WebRTC stream...' : 'Probing RTSP endpoint...');
+
+      if (!isRetry) {
+        pushConsoleLog({
+          id: `rtsp-${Date.now()}-req`,
+          timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+          channel: 'build',
+          level: 'INFO',
+          text: `Connecting WebRTC bridge to ${targetUrl}...`,
+        });
+      }
+
+      try {
+        // Fast probe for real RTSP reachability and codec validation
+        const probeRes = await fetch(
+          `/api/stream/status?ip=${encodeURIComponent(hostIp)}&port=${encodeURIComponent(String(port))}&path=${encodeURIComponent(streamPath)}`
+        );
+        const probeData = (await probeRes.json()) as {
+          reachable?: boolean;
+          latencyMs?: number;
+          ffprobeAvailable?: boolean;
+          streamVerified?: boolean;
+          codec?: string;
+          resolution?: string;
+          error?: string;
+        };
+
+        if (!wantConnectedRef.current) return;
+
+        if (!probeData.reachable) {
+          throw new Error(probeData.error || `Board unreachable at ${hostIp}:${port}`);
+        }
+        if (probeData.codec && probeData.codec.toLowerCase() !== 'h264') {
+          throw new Error(`Unsupported codec "${probeData.codec}" (WebRTC bridge expects H.264).`);
+        }
+
+        setRtspDetail(
+          probeData.resolution
+            ? `Negotiating WebRTC (${probeData.resolution})...`
+            : 'Negotiating WebRTC...'
+        );
+
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        pcRef.current = pc;
+
+        pc.addTransceiver('video', { direction: 'recvonly' });
+
+        pc.ontrack = (event) => {
+          const stream = event.streams[0] ?? new MediaStream([event.track]);
+          mediaStreamRef.current = stream;
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+            videoRef.current.play().catch(() => {});
+          }
+          if (expandedVideoRef.current) {
+            expandedVideoRef.current.srcObject = stream;
+            expandedVideoRef.current.play().catch(() => {});
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (pcRef.current !== pc) return;
+          const st = pc.connectionState;
+          if (st === 'connected') {
+            retryCountRef.current = 0;
+            setRtspState('live');
+            setRtspDetail(
+              `${probeData.codec?.toUpperCase() ?? 'H264'}${probeData.resolution ? ` ${probeData.resolution}` : ''} · WebRTC`
+            );
+          } else if ((st === 'disconnected' || st === 'failed') && wantConnectedRef.current) {
+            if (retryCountRef.current < 3) {
+              const delayMs = [1500, 3000, 5000][retryCountRef.current] ?? 5000;
+              retryCountRef.current += 1;
+              setRtspState('reconnecting');
+              setRtspDetail(`Signal lost — retrying (${retryCountRef.current}/3)...`);
+              if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+              retryTimerRef.current = window.setTimeout(() => {
+                retryTimerRef.current = null;
+                if (wantConnectedRef.current) {
+                  void startWebRtcSession(activeUrlRef.current, true);
+                }
+              }, delayMs);
+            } else {
+              wantConnectedRef.current = false;
+              stopWebRtcLocal(true);
+              setRtspState('offline');
+              setRtspDetail('WebRTC connection lost.');
+            }
+          }
+        };
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // Wait briefly for host ICE candidates to finish gathering
+        if (pc.iceGatheringState !== 'complete') {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 1500);
+            const onChange = () => {
+              if (pc.iceGatheringState === 'complete') {
+                window.clearTimeout(timer);
+                pc.removeEventListener('icegatheringstatechange', onChange);
+                resolve();
+              }
+            };
+            pc.addEventListener('icegatheringstatechange', onChange);
+          });
+        }
+
+        if (!wantConnectedRef.current || pcRef.current !== pc) {
+          pc.close();
+          return;
+        }
+
+        const localSdp = pc.localDescription?.sdp || offer.sdp;
+        const answerRes = await fetch('/api/stream/webrtc/offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            rtspUrl: targetUrl,
+            sdp: localSdp,
+            type: 'offer',
+            previousSessionId: prevSession || undefined,
+          }),
+        });
+        const answerData = (await answerRes.json()) as {
+          sessionId?: string;
+          sdp?: string;
+          type?: RTCSdpType;
+          error?: string;
+        };
+
+        if (!answerRes.ok || !answerData.sdp || !answerData.sessionId) {
+          throw new Error(answerData.error || 'WebRTC signaling failed');
+        }
+
+        if (!wantConnectedRef.current || pcRef.current !== pc) {
+          fetch('/api/stream/webrtc/stop', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId: answerData.sessionId }),
+          }).catch(() => {});
+          return;
+        }
+
+        sessionIdRef.current = answerData.sessionId;
+        await pc.setRemoteDescription({
+          type: answerData.type || 'answer',
+          sdp: answerData.sdp,
+        });
+
+        setRtspState('live');
+        setRtspDetail(
+          `${probeData.codec?.toUpperCase() ?? 'H264'}${probeData.resolution ? ` ${probeData.resolution}` : ''} · WebRTC`
+        );
+        pushConsoleLog({
+          id: `rtsp-${Date.now()}-live`,
           timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
           channel: 'build',
           level: 'OK',
-          text: `RTSP ${hostIp}:${port}${streamPath} reachable (${data.latencyMs ?? 0}ms, verified=${Boolean(data.streamVerified)}${data.codec ? `, codec=${data.codec}` : ''}${data.resolution ? `, res=${data.resolution}` : ''}, ffprobe=${data.ffprobeAvailable}).`,
+          text: `WebRTC live connected: ${targetUrl} (${probeData.latencyMs ?? 0}ms${probeData.resolution ? `, ${probeData.resolution}` : ''}).`,
         });
-      } else {
+      } catch (err) {
+        const msg = (err as Error).message || 'Connection failed';
+        stopWebRtcLocal(true);
+        if (wantConnectedRef.current && isRetry && retryCountRef.current < 3) {
+          const delayMs = [1500, 3000, 5000][retryCountRef.current] ?? 5000;
+          retryCountRef.current += 1;
+          setRtspState('reconnecting');
+          setRtspDetail(`Retrying (${retryCountRef.current}/3): ${msg}`);
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null;
+            if (wantConnectedRef.current) {
+              void startWebRtcSession(activeUrlRef.current, true);
+            }
+          }, delayMs);
+          return;
+        }
+        wantConnectedRef.current = false;
         setRtspState('offline');
-        setRtspDetail(data.error || 'Unreachable');
+        setRtspDetail(msg);
         pushConsoleLog({
-          id: `rtsp-${Date.now()}-off`,
+          id: `rtsp-${Date.now()}-err`,
           timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
           channel: 'build',
-          level: 'WARN',
-          text: `RTSP offline (${hostIp}:${port}): ${data.error || 'unreachable'}.`,
+          level: 'ERROR',
+          text: `WebRTC RTSP failed (${targetUrl}): ${msg}`,
         });
       }
-    } catch (err) {
-      setRtspState('offline');
-      setRtspDetail((err as Error).message);
-      pushConsoleLog({
-        id: `rtsp-${Date.now()}-err`,
-        timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-        channel: 'build',
-        level: 'ERROR',
-        text: `Stream probe failed: ${(err as Error).message}`,
-      });
-    }
+    },
+    [project.boardIp, pushConsoleLog, rtspNode, stopWebRtcLocal]
+  );
+
+  const handleConnectRtsp = async () => {
+    const targetUrl = rtspUrl.trim() || defaultRtspUrl;
+    activeUrlRef.current = targetUrl;
+    wantConnectedRef.current = true;
+    retryCountRef.current = 0;
+    await startWebRtcSession(targetUrl, false);
   };
 
   return (
     <div className="p-3 space-y-3">
-      {/* Dark Preview Container — BLANK viewport until real decoded stream exists */}
+      {/* Dark Preview Container — Live WebRTC H.264 bridge from Milk-V Duo S RTSP */}
       <div className="bg-[#1B2735] rounded-lg p-3 space-y-2.5 border border-slate-800">
-        <div className="flex items-center gap-1.5 text-[11px] text-slate-200 px-0.5 truncate">
-          <span
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              rtspState === 'reachable' ? 'bg-emerald-400' : 'bg-slate-500'
-            }`}
-          />
-          <span className="truncate font-medium">
-            {rtspState === 'reachable'
-              ? `RTSP Reachable · (${project.boardIp})`
-              : rtspState === 'offline'
-                ? `RTSP Offline · (${project.boardIp})`
-                : `No Signal · Milk-V Duo S (${project.boardIp})`}
-          </span>
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <div className="flex items-center gap-1.5 text-[11px] text-slate-200 truncate">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                rtspState === 'live'
+                  ? 'bg-emerald-400 animate-pulse'
+                  : rtspState === 'connecting' || rtspState === 'reconnecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : rtspState === 'offline'
+                      ? 'bg-rose-400'
+                      : 'bg-slate-500'
+              }`}
+            />
+            <span className="truncate font-medium">
+              {rtspState === 'live'
+                ? `Live WebRTC · ${liveRes || rtspDetail || project.boardIp}`
+                : rtspState === 'reconnecting'
+                  ? `Reconnecting · (${project.boardIp})`
+                  : rtspState === 'connecting'
+                    ? `Connecting · (${project.boardIp})`
+                    : rtspState === 'offline'
+                      ? `Stream Offline · (${project.boardIp})`
+                      : `No Signal · Milk-V Duo S (${project.boardIp})`}
+            </span>
+          </div>
+          {rtspState === 'live' && (
+            <button
+              type="button"
+              onClick={() => setIsExpanded(true)}
+              title="Expand Live Preview"
+              className="text-slate-400 hover:text-white transition-colors shrink-0"
+            >
+              <FullScreenMaximizeRegular className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
-        {/* Clean Blank Preview Viewport */}
-        <div className="relative w-full aspect-[16/10] bg-[#0B121B] rounded-md overflow-hidden border border-slate-700/70 flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
-          <CameraOffRegular className="w-7 h-7 text-slate-600" />
-          <span className="text-[11px] font-medium text-slate-400">
-            {rtspState === 'connecting'
-              ? 'Probing RTSP endpoint...'
-              : rtspState === 'reachable'
-                ? rtspDetail
-                : rtspState === 'offline'
-                  ? `Offline · ${rtspDetail}`
-                  : 'Preview blank — RTSP not connected'}
-          </span>
+        {/* Video Viewport */}
+        <div className="relative w-full aspect-[16/10] bg-[#0B121B] rounded-md overflow-hidden border border-slate-700/70 flex items-center justify-center">
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            className={`w-full h-full object-contain bg-black ${rtspState === 'live' ? 'block' : 'hidden'}`}
+          />
+          {rtspState !== 'live' && (
+            <div className="flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
+              <CameraOffRegular className="w-7 h-7 text-slate-600" />
+              <span className="text-[11px] font-medium text-slate-400">
+                {rtspState === 'connecting' || rtspState === 'reconnecting'
+                  ? rtspDetail || 'Connecting WebRTC...'
+                  : rtspState === 'offline'
+                    ? `Offline · ${rtspDetail}`
+                    : 'Preview blank — RTSP not connected'}
+              </span>
+            </div>
+          )}
         </div>
 
         <input
           type="text"
           value={rtspUrl}
           onChange={(e) => setRtspUrl(e.target.value)}
-          placeholder="rtsp://192.168.42.1:554/live"
+          placeholder="rtsp://192.168.42.1/h264"
           aria-label="RTSP Stream URL"
           className="w-full h-7 px-2 rounded bg-[#0F172A] border border-slate-700 text-[10.5px] font-mono text-slate-200 placeholder:text-slate-500 outline-none focus:border-[#16A34A]"
         />
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <button
-            type="button"
-            disabled={rtspState === 'connecting'}
-            onClick={() => void handleConnectRtsp()}
-            className="h-8 px-3.5 rounded-md bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-          >
-            <LiveRegular className="w-3.5 h-3.5" />
-            <span>{rtspState === 'connecting' ? 'Probing...' : 'Connect RTSP'}</span>
-          </button>
+          {rtspState === 'live' || rtspState === 'reconnecting' ? (
+            <button
+              type="button"
+              onClick={handleDisconnectRtsp}
+              className="h-8 px-3.5 rounded-md bg-rose-700 hover:bg-rose-800 text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <StopRegular className="w-3.5 h-3.5" />
+              <span>Disconnect</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={rtspState === 'connecting'}
+              onClick={() => void handleConnectRtsp()}
+              className="h-8 px-3.5 rounded-md bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <LiveRegular className="w-3.5 h-3.5" />
+              <span>{rtspState === 'connecting' ? 'Connecting...' : 'Connect RTSP'}</span>
+            </button>
+          )}
           <span className="text-[11px] font-mono tabular-nums text-slate-300 shrink-0">
-            FPS: {telemetry.connected ? telemetry.fps : '--'}
+            FPS: {rtspState === 'live' && liveFps !== null ? liveFps : telemetry.connected ? telemetry.fps : '--'}
           </span>
         </div>
       </div>
+
+      {/* In-app Expanded Live Preview Modal */}
+      {isExpanded && (
+        <div
+          className="fixed inset-0 z-50 bg-black/90 flex flex-col items-center justify-center p-4"
+          onClick={() => setIsExpanded(false)}
+        >
+          <div
+            className="relative w-full max-w-5xl bg-[#0B121B] rounded-lg border border-slate-700 overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-3 py-2 bg-[#1B2735] border-b border-slate-700 text-xs text-slate-200">
+              <div className="flex items-center gap-2 font-mono">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span>{activeUrlRef.current}</span>
+                {liveRes && <span className="text-slate-400">· {liveRes}</span>}
+                {liveFps !== null && <span className="text-slate-400">· {liveFps} fps</span>}
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsExpanded(false)}
+                className="text-slate-300 hover:text-white p-1"
+                aria-label="Close expanded preview"
+              >
+                <DismissRegular className="w-4 h-4" />
+              </button>
+            </div>
+            <video
+              ref={expandedVideoRef}
+              autoPlay
+              playsInline
+              muted
+              className="w-full max-h-[80vh] object-contain bg-black"
+            />
+          </div>
+        </div>
+      )}
 
       {/* Pipeline Parameters synced directly to NMS/TPU/OSD schematic nodes */}
       <div className="border border-slate-200 rounded-md p-3 space-y-3 bg-white">
@@ -769,6 +1150,7 @@ function NodePropertiesTab() {
                 <option value="320x320">320×320</option>
                 <option value="416x416">416×416</option>
                 <option value="640x640">640×640</option>
+                <option value="768x432">768×432 (SCRFD)</option>
                 <option value="1280x720">1280×720</option>
               </select>
             </Field>
@@ -1046,12 +1428,24 @@ function NodePropertiesTab() {
         </>
       )}
 
-      {(node.data.typeId === 'tpu_model' || node.data.typeId === 'yolov8_detector') && (
+      {(node.data.typeId === 'tpu_model' ||
+        node.data.typeId === 'yolov8_detector' ||
+        node.data.typeId === 'scrfd_detector') && (
         <>
-          <SectionTitle label="TPU Inference Model" />
+          <SectionTitle
+            label={
+              node.data.typeId === 'scrfd_detector'
+                ? 'SCRFD Face Detection Model'
+                : 'TPU Inference Model'
+            }
+          />
           <Field label="Model Path (.cvimodel)">
             {(() => {
-              const currentModelPath = String(cfg.modelPath ?? '/mnt/data/models/yolov8n_int8.cvimodel');
+              const fallbackPath =
+                node.data.typeId === 'scrfd_detector'
+                  ? '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel'
+                  : '/mnt/data/models/yolov8n_int8.cvimodel';
+              const currentModelPath = String(cfg.modelPath ?? fallbackPath);
               const existsInList = models.some((m) => `/mnt/data/models/${m.name}` === currentModelPath);
               return (
                 <select
@@ -1087,7 +1481,7 @@ function NodePropertiesTab() {
             </Field>
             <Field label="Input Tensor">
               <select
-                value={String(cfg.inputSize ?? '640x640')}
+                value={String(cfg.inputSize ?? (node.data.typeId === 'scrfd_detector' ? '768x432' : '640x640'))}
                 onChange={(e) => updateNodeConfig(node.id, { inputSize: e.target.value })}
                 className={SELECT_CLS}
               >
@@ -1095,6 +1489,7 @@ function NodePropertiesTab() {
                 <option value="320x320">320×320</option>
                 <option value="416x416">416×416</option>
                 <option value="640x640">640×640</option>
+                <option value="768x432">768×432 (SCRFD)</option>
               </select>
             </Field>
           </div>
@@ -1105,7 +1500,7 @@ function NodePropertiesTab() {
                 step={0.05}
                 min={0.05}
                 max={0.99}
-                value={Number(cfg.confidence ?? 0.65)}
+                value={Number(cfg.confidence ?? (node.data.typeId === 'scrfd_detector' ? 0.5 : 0.65))}
                 onChange={(e) => updateNodeConfig(node.id, { confidence: Number(e.target.value) })}
                 className={INPUT_CLS}
               />
@@ -1122,20 +1517,28 @@ function NodePropertiesTab() {
               />
             </Field>
           </div>
-          <Field label="Classes Filter">
-            <select
-              value={String(cfg.classes ?? 'person,car,bottle')}
-              onChange={(e) => updateNodeConfig(node.id, { classes: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="person,car,bottle">person, car, bottle</option>
-              <option value="person">person only</option>
-              <option value="car,truck,bus,motorcycle">vehicles (COCO)</option>
-              <option value="face">face detection</option>
-              <option value="defect,scratch,dent">industrial defects</option>
-              <option value="all">all (80 COCO classes)</option>
-            </select>
-          </Field>
+          {node.data.typeId === 'scrfd_detector' ? (
+            <div className="rounded border border-[#DDD6FE] bg-[#F5F3FF] px-2.5 py-2 text-[11px] leading-snug text-[#5B21B6]">
+              Generates <code className="font-mono">CVI_TDL_SUPPORTED_MODEL_SCRFDFACE</code> with{' '}
+              <code className="font-mono">CVI_TDL_FaceDetection()</code>. Set <strong>VPSS Chn0 Res</strong> to{' '}
+              <code className="font-mono">768x432</code> to match the model tensor.
+            </div>
+          ) : (
+            <Field label="Classes Filter">
+              <select
+                value={String(cfg.classes ?? 'person,car,bottle')}
+                onChange={(e) => updateNodeConfig(node.id, { classes: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="person,car,bottle">person, car, bottle</option>
+                <option value="person">person only</option>
+                <option value="car,truck,bus,motorcycle">vehicles (COCO)</option>
+                <option value="face">face detection</option>
+                <option value="defect,scratch,dent">industrial defects</option>
+                <option value="all">all (80 COCO classes)</option>
+              </select>
+            </Field>
+          )}
         </>
       )}
 

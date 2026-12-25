@@ -75,8 +75,15 @@ export function generateProjectFiles(
   const ispNode = sorted.find((n) => n.data.typeId === 'isp_proc');
   const vpssNode = sorted.find((n) => n.data.typeId === 'vpss_proc');
   const tpuNode = sorted.find(
-    (n) => n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector'
+    (n) =>
+      n.data.typeId === 'tpu_model' ||
+      n.data.typeId === 'yolov8_detector' ||
+      n.data.typeId === 'scrfd_detector'
   );
+  const isScrfd = tpuNode?.data.typeId === 'scrfd_detector';
+  const tdlModelEnum = isScrfd
+    ? 'CVI_TDL_SUPPORTED_MODEL_SCRFDFACE'
+    : 'CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION';
   const nmsNode = sorted.find((n) => n.data.typeId === 'nms_postproc');
   const trackerNode = sorted.find((n) => n.data.typeId === 'object_tracker');
   const osdNode = sorted.find((n) => n.data.typeId === 'osd_overlay');
@@ -105,7 +112,11 @@ export function generateProjectFiles(
   const viMirror = viNode?.data.config.mirror ? 1 : 0;
   const viFlip = viNode?.data.config.flip ? 1 : 0;
 
-  const chn0Res = parseRes(vpssNode?.data.config.chn0Resolution, 640, 640);
+  const chn0Res = parseRes(
+    vpssNode?.data.config.chn0Resolution,
+    isScrfd ? 768 : 640,
+    isScrfd ? 432 : 640
+  );
   const chn1Res = parseRes(vpssNode?.data.config.chn1Resolution, 1920, 1080);
   const chn2Enabled = Boolean(vpssNode?.data.config.chn2Enabled);
   const chn2Res = parseRes(vpssNode?.data.config.chn2Resolution, 640, 360);
@@ -168,7 +179,10 @@ export function generateProjectFiles(
 
   const conf = Math.max(
     0.05,
-    Math.min(0.99, Number(nmsNode?.data.config.confidence ?? tpuNode?.data.config.confidence ?? 0.65))
+    Math.min(
+      0.99,
+      Number(nmsNode?.data.config.confidence ?? tpuNode?.data.config.confidence ?? (isScrfd ? 0.5 : 0.65))
+    )
   );
   const iou = Math.max(
     0.05,
@@ -177,7 +191,9 @@ export function generateProjectFiles(
   const maxDetections = Math.max(1, Math.min(300, Number(nmsNode?.data.config.maxDetections ?? 50)));
   const classAwareNms = nmsNode?.data.config.classAwareNms === false ? 0 : 1;
   const tpuQuant = escapeCString(String(tpuNode?.data.config.quantization ?? 'INT8'));
-  const tpuInputSize = escapeCString(String(tpuNode?.data.config.inputSize ?? '640x640'));
+  const tpuInputSize = escapeCString(
+    String(tpuNode?.data.config.inputSize ?? (isScrfd ? '768x432' : '640x640'))
+  );
   const trackerType = escapeCString(String(trackerNode?.data.config.trackerType ?? 'ByteTrack'));
   const trackerMaxMissed = Math.max(1, Math.min(300, Number(trackerNode?.data.config.maxMissedFrames ?? 30)));
   const trackerMinHits = Math.max(1, Math.min(30, Number(trackerNode?.data.config.minTrackHits ?? 3)));
@@ -188,9 +204,10 @@ export function generateProjectFiles(
   const rtspPath = escapeCString(String(rtspNode?.data.config.rtspPath ?? '/live'));
   const rtspTransport = escapeCString(String(rtspNode?.data.config.rtspTransport ?? 'TCP'));
   const rtspMaxClients = Math.max(1, Math.min(16, Number(rtspNode?.data.config.maxClients ?? 4)));
-  const modelPath = escapeCString(
-    String(tpuNode?.data.config.modelPath ?? '/mnt/data/models/yolov8n_int8.cvimodel')
-  );
+  const defaultModelPath = isScrfd
+    ? '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel'
+    : '/mnt/data/models/yolov8n_int8.cvimodel';
+  const modelPath = escapeCString(String(tpuNode?.data.config.modelPath ?? defaultModelPath));
   const safeProjectName = escapeCString(projectName);
 
   const structName = sanitizeCIdent(String(ipcNode?.data.config.structName ?? 'target_msg_t'), 'target_msg_t');
@@ -749,14 +766,14 @@ ${vencNode ? '    pthread_t venc_tid = 0;\n    int venc_started = 0;' : ''}
 ${
   tpuNode
     ? `    if (CVI_TDL_CreateHandle(&g_tdl_handle) == CVI_SUCCESS) {
-        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION, MODEL_PATH);
+        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, ${tdlModelEnum}, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
             fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\\n", MODEL_PATH, tdl_ret);
             goto out;
         }
-        CVI_TDL_SetModelThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION, CONF_THRESHOLD);
-        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION, IOU_THRESHOLD);
-        printf("[INFO] Loaded TPU model %s (conf=%.2f, iou=%.2f)\\n", MODEL_PATH, CONF_THRESHOLD, IOU_THRESHOLD);
+        CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, CONF_THRESHOLD);
+        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, IOU_THRESHOLD);
+        printf("[INFO] Loaded ${isScrfd ? 'SCRFD face' : 'TPU'} model %s (conf=%.2f, iou=%.2f)\\n", MODEL_PATH, CONF_THRESHOLD, IOU_THRESHOLD);
     } else {
         fprintf(stderr, "[ERROR] CVI_TDL_CreateHandle failed\\n");
         goto out;
@@ -785,9 +802,28 @@ ${
         if (CVI_VPSS_GetChnFrame(0, 0, &frame, 1000) == CVI_SUCCESS) {
 ${
   tpuNode
-    ? `            cvtdl_object_t obj_meta;
+    ? isScrfd
+      ? `            cvtdl_face_t face_meta;
+            memset(&face_meta, 0, sizeof(face_meta));
+            if (g_tdl_handle && CVI_TDL_FaceDetection(g_tdl_handle, &frame, ${tdlModelEnum}, &face_meta) == CVI_SUCCESS) {
+                if (face_meta.size > 0 && g_mailbox_fd >= 0) {
+                    const cvtdl_face_info_t *best = &face_meta.info[0];
+                    float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
+                    float cy = 0.5f * (best->bbox.y1 + best->bbox.y2);
+                    float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
+                    float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
+                    ${structName} msg;
+                    msg.fields.class_id = 0; /* face */
+                    msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
+                    msg.fields.y_norm   = (uint8_t)((cy / fh) * 255.0f);
+                    msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
+                    send_mailbox_ipc(msg);
+                }
+                CVI_TDL_Free(&face_meta);
+            }`
+      : `            cvtdl_object_t obj_meta;
             memset(&obj_meta, 0, sizeof(obj_meta));
-            if (g_tdl_handle && CVI_TDL_Detection(g_tdl_handle, &frame, CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION, &obj_meta) == CVI_SUCCESS) {
+            if (g_tdl_handle && CVI_TDL_Detection(g_tdl_handle, &frame, ${tdlModelEnum}, &obj_meta) == CVI_SUCCESS) {
                 if (obj_meta.size > 0 && g_mailbox_fd >= 0) {
                     const cvtdl_object_info_t *best = &obj_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);

@@ -93,10 +93,13 @@ ${quantization === 'INT8' ? `  --calibration_table ${baseName}_cali_table \\\n` 
 
   const bindToTpuNode = (name: string) => {
     const tpu = nodes.find(
-      (n) => n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector'
+      (n) =>
+        n.data.typeId === 'tpu_model' ||
+        n.data.typeId === 'yolov8_detector' ||
+        n.data.typeId === 'scrfd_detector'
     );
     if (!tpu) {
-      const msg = 'No TPU Model / YOLOv8 node found in the current graph. Add one first to bind this model.';
+      const msg = 'No TPU Model / YOLOv8 / SCRFD node found in the current graph. Add one first to bind this model.';
       setStatusMsg({ type: 'error', text: msg });
       pushConsoleLog({
         id: `ml-${Date.now()}`,

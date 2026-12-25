@@ -42,12 +42,13 @@ export function resolveTransferMode(
 ): TransferMode {
   if (busType === 'IPC_MSG') return 'IPC_QUEUE';
   if (busType === 'HW_SIGNAL' || busType === 'IRQ') return 'BUS_WIRE';
-  // VPSS -> TPU or YOLOv8 requires DMA pull (CVI_VPSS_GetChnFrame)
+  // VPSS -> TPU, YOLOv8, or SCRFD requires DMA pull (CVI_VPSS_GetChnFrame)
   if (
     sourceNode.data.typeId === 'vpss_proc' &&
     (sourceHandle === 'chn0_rgb' ||
       targetNode.data.typeId === 'tpu_model' ||
-      targetNode.data.typeId === 'yolov8_detector')
+      targetNode.data.typeId === 'yolov8_detector' ||
+      targetNode.data.typeId === 'scrfd_detector')
   ) {
     return 'DMA_PULL';
   }
