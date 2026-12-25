@@ -26,13 +26,13 @@ link_directories(
 add_executable(duos_vision_app main.c)
 target_compile_options(duos_vision_app PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(duos_vision_app
-  cvi_sys
-  cvi_vb
-  cvi_vi
-  cvi_isp
-  cvi_vpss
-  cvi_venc
-  cvi_rgn
+  sys
+  vb
+  vi
+  isp
+  vpss
+  venc
+  rgn
   cvi_tdl
   cviruntime
   pthread

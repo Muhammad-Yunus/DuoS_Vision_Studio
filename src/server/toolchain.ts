@@ -607,7 +607,10 @@ export async function runProjectBuild(
         break;
       }
       const sdkDir = ctx.sdkDir;
-      const srcFile = toTargetPath(ctx, path.join(projectDir, 'src', 'big_core', 'main.c'));
+      const srcFileNative = path.join(projectDir, 'src', 'big_core', 'main.c');
+      const srcFile = toTargetPath(ctx, srcFileNative);
+      const srcContent = fs.existsSync(srcFileNative) ? fs.readFileSync(srcFileNative, 'utf8') : '';
+      const usesTdl = /^\s*#\s*include\s+[<"]cvi_tdl\.h[>"]/m.test(srcContent);
       const outFileNative = path.join(buildDir, 'duos_vision_app.elf');
       const outFile = toTargetPath(ctx, outFileNative);
       const args = ['-O2', '-Wall', '-Wextra', '-march=rv64gc', srcFile, '-o', outFile];
@@ -621,33 +624,68 @@ export async function runProjectBuild(
           const tdlIncludeDir = path.posix.join(safeSdk, 'tdl_sdk/include');
           const tdlLibDir = path.posix.join(safeSdk, 'tdl_sdk/lib');
           const expectedSysHeader = path.posix.join(cviIncludeDir, 'cvi_sys.h');
+
           const checkHeader = wrapLinuxCommand(ctx, 'test', ['-f', expectedSysHeader]);
           try {
             await execFileAsync(checkHeader.bin, checkHeader.args, { timeout: 8000 });
           } catch {
-            buildError = `Missing "${expectedSysHeader}" in SDK V2 directory "${safeSdk}". Check actual header location with: find "${safeSdk}" -maxdepth 4 -name cvi_sys.h`;
+            buildError = `Missing "${expectedSysHeader}" in SDK V2 directory "${safeSdk}". Verify SDK layout with: find "${safeSdk}" -maxdepth 4 -name cvi_sys.h`;
             push('ERROR', buildError);
             break;
           }
+
+          const checkCviLibs = wrapLinuxCommand(ctx, 'bash', [
+            '-c',
+            'test -f "$1/libsys.so" -o -f "$1/libsys.a"',
+            '_',
+            cviLibDir,
+          ]);
+          try {
+            await execFileAsync(checkCviLibs.bin, checkCviLibs.args, { timeout: 8000 });
+          } catch {
+            buildError = `Milk-V Duo SDK V2 libraries are not built yet in "${cviLibDir}" (missing libsys.so / libsys.a). Build the real SDK V2 in WSL first: cd "${safeSdk}" && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all`;
+            push('ERROR', buildError);
+            break;
+          }
+
+          if (usesTdl) {
+            const checkTdlLibs = wrapLinuxCommand(ctx, 'bash', [
+              '-c',
+              'test -f "$1/libcvi_tdl.so" -o -f "$1/libcvi_tdl.a"',
+              '_',
+              tdlLibDir,
+            ]);
+            try {
+              await execFileAsync(checkTdlLibs.bin, checkTdlLibs.args, { timeout: 8000 });
+            } catch {
+              buildError = `Missing compiled TDL SDK libraries in "${tdlLibDir}" (expected libcvi_tdl.so / libcvi_tdl.a, required by #include "cvi_tdl.h"). Build the real TDL/TPU SDK inside "${safeSdk}" first.`;
+              push('ERROR', buildError);
+              break;
+            }
+          }
+
           args.push(
             `-I${cviIncludeDir}`,
             `-I${cviLinuxIncludeDir}`,
             `-I${cviIspIncludeDir}`,
-            `-I${tdlIncludeDir}`,
             `-L${cviLibDir}`,
-            `-L${tdlLibDir}`,
-            '-lcvi_sys',
-            '-lcvi_vb',
-            '-lcvi_vi',
-            '-lcvi_isp',
-            '-lcvi_vpss',
-            '-lcvi_venc',
-            '-lcvi_rgn',
-            '-lcvi_tdl',
-            '-lcviruntime',
-            '-lpthread',
-            '-lm'
+            '-lsys',
+            '-lvb',
+            '-lvi',
+            '-lisp',
+            '-lvpss',
+            '-lvenc',
+            '-lrgn'
           );
+          if (usesTdl) {
+            args.push(
+              `-I${tdlIncludeDir}`,
+              `-L${tdlLibDir}`,
+              '-lcvi_tdl',
+              '-lcviruntime'
+            );
+          }
+          args.push('-lpthread', '-lm');
         } else {
           push('WARN', `Ignoring non-POSIX SDK directory path: "${sdkDir}"`);
         }

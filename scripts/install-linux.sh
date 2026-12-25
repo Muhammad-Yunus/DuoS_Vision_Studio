@@ -408,5 +408,11 @@ log "INFO" "  SDCC (8051)   : ${SDCC_BIN:-MISSING}"
 log "INFO" "  SSH / SCP     : $(command -v ssh || echo MISSING) / $(command -v scp || echo MISSING)"
 log "INFO" "  ffprobe       : $(command -v ffprobe || echo MISSING)"
 log "INFO" "  Trace log     : ${LOG_FILE}"
+if [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]]; then
+  log "OK" "  SDK V2 Libs   : Built (${SDK_DIR}/cvi_mpi/lib)"
+else
+  log "WARN" "  SDK V2 Libs   : NOT BUILT YET (clone only). To compile real Big Core .elf apps, run:"
+  log "WARN" "                  cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all"
+fi
 log "INFO" "================================================================="
 log "OK" "Linux/WSL setup completed."
