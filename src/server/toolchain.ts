@@ -6,6 +6,7 @@ import { promisify } from 'util';
 import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
 import { readProjectBundle, resolveProjectDir } from './projectStore.ts';
 import { recordBuild } from './db.ts';
+import { APP_ROOT, APP_ROOT_SOURCE, ENV_FILE_PATH } from './paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +22,8 @@ export interface ToolchainStatus {
   execBackend: ExecBackend;
   wslDistro: string;
   sdkDir: string;
+  appRoot: string;
+  appRootSource: string;
   configPath: string;
   configSource: string;
   configError?: string;
@@ -42,7 +45,6 @@ interface DuosRuntimeEnv {
 const VALID_DISTRO_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_POSIX_PATH_RE = /^\/[A-Za-z0-9._+\-/]+$/;
 const TOOLCHAIN_CACHE_TTL_MS = 60_000;
-const ENV_FILE_PATH = path.resolve(process.cwd(), '.duos-env.json');
 let toolchainCache: { ts: number; data: ToolchainStatus } | null = null;
 
 function sanitizeDistro(raw: string | undefined): string {
@@ -199,7 +201,7 @@ function resolveExecContext(): ResolvedExecContext {
 
   // No .duos-env.json at the canonical repo root path
   if (process.platform === 'win32') {
-    const configError = `Missing ${cfg.path}. Run scripts/install-windows.ps1 from the repository root (and start npm run dev from the repository root).`;
+    const configError = `Missing ${cfg.path} (appRoot=${APP_ROOT}, source=${APP_ROOT_SOURCE}). Run scripts/install-windows.ps1 from the repository root, or set DUOS_APP_ROOT when launching from a copied directory.`;
     console.error(`[toolchain] ${configError}`);
     return {
       backend: 'native-win32',
@@ -295,6 +297,8 @@ async function probeToolchains(ctx: ResolvedExecContext): Promise<ToolchainStatu
     execBackend: ctx.backend,
     wslDistro: ctx.wslDistro,
     sdkDir: ctx.sdkDir,
+    appRoot: APP_ROOT,
+    appRootSource: APP_ROOT_SOURCE,
     configPath: ctx.configPath,
     configSource: ctx.configSource,
     configError: ctx.configError,
@@ -327,6 +331,8 @@ export function getCachedToolchains(): ToolchainStatus {
       execBackend: process.platform === 'win32' ? 'native-win32' : 'native-linux',
       wslDistro: '',
       sdkDir: '',
+      appRoot: APP_ROOT,
+      appRootSource: APP_ROOT_SOURCE,
       configPath: ENV_FILE_PATH,
       configSource: 'uninitialized',
       bigCoreGccPath: '',

@@ -1,4 +1,5 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import dotenv from 'dotenv';
@@ -26,8 +27,9 @@ import {
 import { askEmbeddedAssistant } from './src/server/gemini.ts';
 import { ConsoleEntry, ProjectBundle } from './src/shared/types.ts';
 import { STUDIO_PRESETS } from './src/shared/presets.ts';
+import { APP_ROOT, APP_ROOT_SOURCE, DIST_DIR, DOTENV_PATH } from './src/server/paths.ts';
 
-dotenv.config();
+dotenv.config({ path: DOTENV_PATH });
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -38,6 +40,7 @@ function logServer(level: 'INFO' | 'WARN' | 'ERROR', msg: string) {
 }
 
 async function startServer() {
+  logServer('INFO', `App root: ${APP_ROOT} (source=${APP_ROOT_SOURCE})`);
   ensureDefaultProject();
   const initialToolchains = await detectToolchains(true);
   logServer(
@@ -301,10 +304,15 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    const indexHtml = path.join(DIST_DIR, 'index.html');
+    if (!fs.existsSync(indexHtml)) {
+      throw new Error(
+        `Missing production bundle "${indexHtml}". Run "npm run build" in "${APP_ROOT}" or set DUOS_APP_ROOT.`
+      );
+    }
+    app.use(express.static(DIST_DIR));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      res.sendFile(indexHtml);
     });
   }
 

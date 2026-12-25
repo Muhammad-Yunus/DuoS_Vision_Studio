@@ -5,7 +5,8 @@ import { desc, eq } from 'drizzle-orm';
 import fs from 'fs';
 import path from 'path';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+import { DATA_DIR } from './paths.ts';
+
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }

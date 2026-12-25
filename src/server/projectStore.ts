@@ -11,8 +11,9 @@ import { DEFAULT_PRESET } from '../shared/presets.ts';
 import { calculateIonBudget, computePinAllocations } from '../shared/drc.ts';
 import { generateProjectFiles } from '../shared/codegen.ts';
 import { deleteProjectIndex, upsertProjectIndex } from './db.ts';
+import { PROJECTS_ROOT } from './paths.ts';
 
-export const PROJECTS_ROOT = path.resolve(process.cwd(), 'projects');
+export { PROJECTS_ROOT };
 export const DEFAULT_PROJECT_SLUG = 'ov5647-ai-rtsp-pwm';
 const ALLOWED_MODEL_EXT = new Set(['.cvimodel', '.onnx', '.pt']);
 const MAX_MODEL_BYTES = 64 * 1024 * 1024; // 64 MB cap
