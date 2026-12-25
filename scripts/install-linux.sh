@@ -418,13 +418,17 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     run_cmd ln -sfn "${HOST_TOOLS_DIR}" "${SDK_DIR}/host-tools"
   fi
 
-  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + cvitek_tpu_sdk + tdl_sdk) when missing
-  TPU_SDK_DIR="${SDK_DIR}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk"
+  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + 3rd_party + cvitek_tpu_sdk + tdl_sdk) when missing
+  TPU_OUT_DIR="${SDK_DIR}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64"
+  TPU_3RD_PARTY_DIR="${TPU_OUT_DIR}/third_party"
+  TPU_SDK_DIR="${TPU_OUT_DIR}/cvitek_tpu_sdk"
   has_cvi_libs=0
+  has_3rd_party=0
   has_tpu_sdk=0
   has_tdl_libs=0
   TDL_LIB_DIR=""
   [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]] && has_cvi_libs=1
+  [[ -d "${TPU_3RD_PARTY_DIR}" ]] && has_3rd_party=1
   [[ -f "${TPU_SDK_DIR}/lib/libcviruntime.so" || -f "${TPU_SDK_DIR}/lib/libcviruntime.a" ]] && has_tpu_sdk=1
   if [[ -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.a" ]]; then
     has_tdl_libs=1
@@ -462,16 +466,18 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     log "INFO" "Tip: pass --build-full-os if you also want a full SD card OS image."
     extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_tpu_sdk && build_tdl_sdk"
+      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_3rd_party && build_tpu_sdk && build_tdl_sdk"
     else
       [[ -t 1 ]] && stty onlcr 2>/dev/null || true
       if ! bash -eo pipefail -c '
         cd "$1"
         export PATH="$2:$PATH"
         need_cvi="$3"
-        need_tpu="$4"
-        need_tdl="$5"
-        tpu_sdk_dir="$6"
+        need_3rd="$4"
+        need_tpu="$5"
+        need_tdl="$6"
+        tpu_3rd_dir="$7"
+        tpu_sdk_dir="$8"
         set +u
         source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
         if [[ "$need_cvi" -eq 1 ]]; then
@@ -482,6 +488,19 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
           fi
           echo "[INFO] Running modular target: build_middleware"
           build_middleware
+        fi
+        if [[ "$need_tpu" -eq 1 && "$need_3rd" -eq 1 ]]; then
+          if ! declare -F build_3rd_party >/dev/null 2>&1; then
+            echo "[ERROR] build_3rd_party function not found in envsetup_milkv.sh (needed for $tpu_3rd_dir)." >&2
+            declare -F | awk "{print \$3}" | grep "^build_" >&2 || true
+            exit 24
+          fi
+          echo "[INFO] Running modular target: build_3rd_party"
+          build_3rd_party
+          if [[ ! -d "$tpu_3rd_dir" ]]; then
+            echo "[ERROR] build_3rd_party finished, but expected folder is still missing: $tpu_3rd_dir" >&2
+            exit 25
+          fi
         fi
         if [[ "$need_tpu" -eq 1 ]]; then
           tpu_fn=""
@@ -517,9 +536,9 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
           echo "[INFO] Running modular target: build_tdl_sdk"
           build_tdl_sdk
         fi
-      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_tpu_sdk))" "$((1 - has_tdl_libs))" "${TPU_SDK_DIR}"; then
+      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_3rd_party))" "$((1 - has_tpu_sdk))" "$((1 - has_tdl_libs))" "${TPU_3RD_PARTY_DIR}" "${TPU_SDK_DIR}"; then
         [[ -t 1 ]] && stty onlcr 2>/dev/null || true
-        log "ERROR" "Modular SDK library build failed (build_middleware / TPU SDK / build_tdl_sdk)."
+        log "ERROR" "Modular SDK library build failed (build_middleware / build_3rd_party / build_tpu_sdk / build_tdl_sdk)."
         log "ERROR" "If this SDK revision requires kernel/osdrv prerequisites before TPU/TDL, re-run with --build-full-os (or pass --skip-sdk-build to finish toolchain setup only)."
         exit 1
       fi
