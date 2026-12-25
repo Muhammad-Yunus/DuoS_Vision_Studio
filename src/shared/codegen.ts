@@ -299,7 +299,7 @@ export function generateProjectFiles(
 #include "cvi_isp.h"
 #include "cvi_vpss.h"
 #include "cvi_venc.h"
-#include "cvi_rgn.h"
+#include "cvi_region.h"
 #include "cvi_buffer.h"
 ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h omitted */'}
 
