@@ -418,18 +418,21 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     run_cmd ln -sfn "${HOST_TOOLS_DIR}" "${SDK_DIR}/host-tools"
   fi
 
-  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + 3rd_party + cvitek_tpu_sdk + tdl_sdk) when missing
+  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + 3rd_party + cvitek_tpu_sdk + cvi_rtsp + tdl_sdk) when missing
   TPU_OUT_DIR="${SDK_DIR}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64"
   TPU_3RD_PARTY_DIR="${TPU_OUT_DIR}/third_party"
   TPU_SDK_DIR="${TPU_OUT_DIR}/cvitek_tpu_sdk"
+  CVI_RTSP_LIB_DIR="${SDK_DIR}/cvi_rtsp/install/lib"
   has_cvi_libs=0
   has_3rd_party=0
   has_tpu_sdk=0
+  has_cvi_rtsp=0
   has_tdl_libs=0
   TDL_LIB_DIR=""
   [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]] && has_cvi_libs=1
   [[ -d "${TPU_3RD_PARTY_DIR}" ]] && has_3rd_party=1
   [[ -f "${TPU_SDK_DIR}/lib/libcviruntime.so" || -f "${TPU_SDK_DIR}/lib/libcviruntime.a" ]] && has_tpu_sdk=1
+  [[ -f "${CVI_RTSP_LIB_DIR}/libcvi_rtsp.so" || -f "${CVI_RTSP_LIB_DIR}/libcvi_rtsp.a" ]] && has_cvi_rtsp=1
   if [[ -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.a" ]]; then
     has_tdl_libs=1
     TDL_LIB_DIR="${SDK_DIR}/tdl_sdk/install/lib"
@@ -440,8 +443,8 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
 
   if [[ "${SKIP_SDK_BUILD}" -eq 1 ]]; then
     log "INFO" "Skipping Milk-V Duo S SDK V2 build (--skip-sdk-build)."
-  elif [[ "${has_cvi_libs}" -eq 1 && "${has_tpu_sdk}" -eq 1 && "${has_tdl_libs}" -eq 1 ]]; then
-    log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi, cvitek_tpu_sdk & tdl_sdk)."
+  elif [[ "${has_cvi_libs}" -eq 1 && "${has_tpu_sdk}" -eq 1 && "${has_cvi_rtsp}" -eq 1 && "${has_tdl_libs}" -eq 1 ]]; then
+    log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi, cvitek_tpu_sdk, cvi_rtsp & tdl_sdk)."
   elif [[ -z "${BIG_CORE_CC}" || -z "${LITTLE_CORE_CC}" ]]; then
     log "WARN" "Skipping SDK V2 build because RISC-V cross-compilers are missing."
   elif [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
@@ -462,11 +465,11 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
       log "OK" "Milk-V Duo S full OS build_all completed."
     fi
   else
-    log "INFO" "Building modular Milk-V Duo S SDK V2 libraries only (cvi_mpi + cvitek_tpu_sdk + tdl_sdk; skipping U-Boot/Linux/Buildroot rootfs)."
+    log "INFO" "Building modular Milk-V Duo S SDK V2 libraries only (cvi_mpi + cvitek_tpu_sdk + cvi_rtsp + tdl_sdk; skipping U-Boot/Linux/Buildroot rootfs)."
     log "INFO" "Tip: pass --build-full-os if you also want a full SD card OS image."
     extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_3rd_party && build_tpu_sdk && build_tdl_sdk"
+      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_3rd_party && build_tpu_sdk && build_cvi_rtsp && build_tdl_sdk"
     else
       [[ -t 1 ]] && stty onlcr 2>/dev/null || true
       if ! bash -eo pipefail -c '
@@ -475,9 +478,11 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
         need_cvi="$3"
         need_3rd="$4"
         need_tpu="$5"
-        need_tdl="$6"
-        tpu_3rd_dir="$7"
-        tpu_sdk_dir="$8"
+        need_rtsp="$6"
+        need_tdl="$7"
+        tpu_3rd_dir="$8"
+        tpu_sdk_dir="$9"
+        cvi_rtsp_lib_dir="${10}"
         set +u
         source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
         if [[ "$need_cvi" -eq 1 ]]; then
@@ -527,6 +532,19 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
             exit 23
           fi
         fi
+        if [[ "$need_rtsp" -eq 1 ]]; then
+          if ! declare -F build_cvi_rtsp >/dev/null 2>&1; then
+            echo "[ERROR] build_cvi_rtsp function not found in envsetup_milkv.sh (needed for $cvi_rtsp_lib_dir)." >&2
+            declare -F | awk "{print \$3}" | grep "^build_" >&2 || true
+            exit 26
+          fi
+          echo "[INFO] Running modular target: build_cvi_rtsp"
+          build_cvi_rtsp
+          if [[ ! -f "$cvi_rtsp_lib_dir/libcvi_rtsp.so" && ! -f "$cvi_rtsp_lib_dir/libcvi_rtsp.a" ]]; then
+            echo "[ERROR] build_cvi_rtsp finished, but libcvi_rtsp.{so,a} is still missing in: $cvi_rtsp_lib_dir" >&2
+            exit 27
+          fi
+        fi
         if [[ "$need_tdl" -eq 1 ]]; then
           if ! declare -F build_tdl_sdk >/dev/null 2>&1; then
             echo "[ERROR] build_tdl_sdk function not found in envsetup_milkv.sh." >&2
@@ -536,9 +554,9 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
           echo "[INFO] Running modular target: build_tdl_sdk"
           build_tdl_sdk
         fi
-      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_3rd_party))" "$((1 - has_tpu_sdk))" "$((1 - has_tdl_libs))" "${TPU_3RD_PARTY_DIR}" "${TPU_SDK_DIR}"; then
+      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_3rd_party))" "$((1 - has_tpu_sdk))" "$((1 - has_cvi_rtsp))" "$((1 - has_tdl_libs))" "${TPU_3RD_PARTY_DIR}" "${TPU_SDK_DIR}" "${CVI_RTSP_LIB_DIR}"; then
         [[ -t 1 ]] && stty onlcr 2>/dev/null || true
-        log "ERROR" "Modular SDK library build failed (build_middleware / build_3rd_party / build_tpu_sdk / build_tdl_sdk)."
+        log "ERROR" "Modular SDK library build failed (build_middleware / build_3rd_party / build_tpu_sdk / build_cvi_rtsp / build_tdl_sdk)."
         log "ERROR" "If this SDK revision requires kernel/osdrv prerequisites before TPU/TDL, re-run with --build-full-os (or pass --skip-sdk-build to finish toolchain setup only)."
         exit 1
       fi
@@ -615,6 +633,11 @@ if [[ -f "${TPU_SDK_CHECK}/libcviruntime.so" || -f "${TPU_SDK_CHECK}/libcvirunti
   log "OK" "  TPU SDK Libs  : Built (${TPU_SDK_CHECK})"
 else
   log "WARN" "  TPU SDK Libs  : NOT BUILT YET (${TPU_SDK_CHECK})"
+fi
+if [[ -f "${SDK_DIR}/cvi_rtsp/install/lib/libcvi_rtsp.so" || -f "${SDK_DIR}/cvi_rtsp/install/lib/libcvi_rtsp.a" ]]; then
+  log "OK" "  CVI RTSP Libs : Built (${SDK_DIR}/cvi_rtsp/install/lib)"
+else
+  log "WARN" "  CVI RTSP Libs : NOT BUILT YET (${SDK_DIR}/cvi_rtsp/install/lib)"
 fi
 if [[ -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.a" ]]; then
   log "OK" "  TDL SDK Libs  : Built (${SDK_DIR}/tdl_sdk/install/lib)"
