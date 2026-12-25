@@ -837,6 +837,7 @@ ${tpuNode ? 'set(TDL_SDK_DIR "$ENV{MILKV_DUO_SDK}/tdl_sdk" CACHE PATH "Sophgo TD
 
 include_directories(
   \${CVI_SDK_DIR}/include
+  \${CVI_SDK_DIR}/include/linux
   \${CVI_SDK_DIR}/include/isp/cv181x
 ${tpuNode ? '  ${TDL_SDK_DIR}/include' : ''}
 )

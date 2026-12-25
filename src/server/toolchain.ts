@@ -615,6 +615,7 @@ export async function runProjectBuild(
         const safeSdk = sanitizePosixPath(sdkDir);
         if (safeSdk) {
           const cviIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include');
+          const cviLinuxIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include/linux');
           const cviIspIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include/isp/cv181x');
           const cviLibDir = path.posix.join(safeSdk, 'cvi_mpi/lib');
           const tdlIncludeDir = path.posix.join(safeSdk, 'tdl_sdk/include');
@@ -630,6 +631,7 @@ export async function runProjectBuild(
           }
           args.push(
             `-I${cviIncludeDir}`,
+            `-I${cviLinuxIncludeDir}`,
             `-I${cviIspIncludeDir}`,
             `-I${tdlIncludeDir}`,
             `-L${cviLibDir}`,

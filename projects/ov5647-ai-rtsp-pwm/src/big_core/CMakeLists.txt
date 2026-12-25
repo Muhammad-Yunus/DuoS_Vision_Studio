@@ -13,6 +13,7 @@ set(TDL_SDK_DIR "$ENV{MILKV_DUO_SDK}/tdl_sdk" CACHE PATH "Sophgo TDL SDK")
 
 include_directories(
   ${CVI_SDK_DIR}/include
+  ${CVI_SDK_DIR}/include/linux
   ${CVI_SDK_DIR}/include/isp/cv181x
   ${TDL_SDK_DIR}/include
 )
