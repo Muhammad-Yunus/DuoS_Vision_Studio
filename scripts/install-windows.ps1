@@ -236,13 +236,22 @@ try {
     } else {
         Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($innerArgs -join ' ')"
         $wslOutput = New-Object System.Collections.Generic.List[string]
-        & wsl.exe @bashArgs | ForEach-Object {
-            $line = [string]$_
-            Write-Host $line
-            Add-Content -Path $LogFile -Value $line -Encoding UTF8
-            [void]$wslOutput.Add($line)
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & wsl.exe @bashArgs 2>&1 | ForEach-Object {
+                $rawLine = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+                foreach ($seg in ($rawLine -split "\r?\n")) {
+                    $clean = $seg.TrimEnd("`r")
+                    [Console]::WriteLine($clean)
+                    Add-Content -Path $LogFile -Value $clean -Encoding UTF8
+                    [void]$wslOutput.Add($clean)
+                }
+            }
+            $wslExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevErrPref
         }
-        $wslExit = $LASTEXITCODE
         if ($wslExit -ne 0) {
             throw "WSL toolchain setup failed (exit=$wslExit). Check log: $LogFile"
         }

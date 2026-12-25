@@ -393,6 +393,7 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
       log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all"
     else
+      [[ -t 1 ]] && stty onlcr 2>/dev/null || true
       bash -eo pipefail -c '
         cd "$1"
         export PATH="$2:$PATH"
@@ -400,6 +401,7 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
         source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
         build_all
       ' _ "${SDK_DIR}" "${extra_path}"
+      [[ -t 1 ]] && stty onlcr 2>/dev/null || true
       log "OK" "Milk-V Duo S SDK V2 build_all completed."
     fi
   fi
