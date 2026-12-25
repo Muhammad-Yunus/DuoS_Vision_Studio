@@ -853,7 +853,11 @@ target_link_libraries(duos_vision_app
   sys
   vi
   isp
+  isp_algo
+  ae
+  awb
   vpss
+  vo
   venc
   rgn
 ${tpuNode ? '  cvi_tdl\n  cviruntime' : ''}

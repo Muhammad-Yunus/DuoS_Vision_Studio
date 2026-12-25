@@ -721,7 +721,11 @@ export async function runProjectBuild(
             '-lsys',
             '-lvi',
             '-lisp',
+            '-lisp_algo',
+            '-lae',
+            '-lawb',
             '-lvpss',
+            '-lvo',
             '-lvenc',
             '-lrgn'
           );
