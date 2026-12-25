@@ -1,5 +1,5 @@
 # ==============================================================================
-# DuoS Vision Studio — Windows Host + WSL 2 On-Demand Toolchain Installer
+# DuoS Vision Studio - Windows Host + WSL 2 On-Demand Toolchain Installer
 # Architecture:
 #   - Express / Node.js / SQLite / Vite run NATIVELY on Windows.
 #   - NO background daemon/service runs inside WSL 2.
@@ -78,13 +78,13 @@ function Install-WingetPackage {
     if (-not (Test-CommandExists 'winget')) {
         throw "Missing '$CommandName' and 'winget' is not available. Install '$PackageId' manually."
     }
-    $args = @('install', '--id', $PackageId, '--exact', '--accept-source-agreements', '--accept-package-agreements')
+    $wingetArgs = @('install', '--id', $PackageId, '--exact', '--accept-source-agreements', '--accept-package-agreements')
     if ($DryRun) {
-        Write-Log DRY-RUN "winget $($args -join ' ')"
+        Write-Log DRY-RUN "winget $($wingetArgs -join ' ')"
         return
     }
-    Write-Log CMD "winget $($args -join ' ')"
-    & winget @args
+    Write-Log CMD "winget $($wingetArgs -join ' ')"
+    & winget @wingetArgs
     if ($LASTEXITCODE -ne 0) {
         throw "winget failed installing $PackageId (exit=$LASTEXITCODE)."
     }
@@ -106,8 +106,16 @@ function Convert-WinPathToWsl {
 
 function Get-InstalledWslDistros {
     if (-not (Test-CommandExists 'wsl.exe')) { return @() }
-    $raw = & wsl.exe -l -q 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $raw) { return @() }
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $raw = & wsl.exe -l -q 2>$null
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+    } catch {
+        return @()
+    }
+    if ($exit -ne 0 -or -not $raw) { return @() }
     $list = @()
     foreach ($line in $raw) {
         $clean = ($line -replace "`0", '').Trim()
@@ -120,7 +128,7 @@ function Get-InstalledWslDistros {
 
 try {
     Write-Log INFO "================================================================="
-    Write-Log INFO "DuoS Vision Studio — Windows Host + WSL 2 Toolchain Installer"
+    Write-Log INFO "DuoS Vision Studio - Windows Host + WSL 2 Toolchain Installer"
     Write-Log INFO "Repo root : $RepoRoot"
     Write-Log INFO "Log file  : $LogFile"
     Write-Log INFO "DryRun    : $DryRun | SkipSdk=$SkipSdk | SkipNpm=$SkipNpm"
@@ -254,7 +262,8 @@ try {
     if ($DryRun) {
         Write-Log DRY-RUN "Write $envJsonPath => $($cfgObj | ConvertTo-Json -Compress)"
     } else {
-        $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path $envJsonPath -Encoding UTF8
+        $jsonText = $cfgObj | ConvertTo-Json -Depth 4
+        [System.IO.File]::WriteAllText($envJsonPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
         Write-Log OK "Wrote $envJsonPath"
     }
 
@@ -294,5 +303,5 @@ catch {
     exit 1
 }
 finally {
-    Stop-Transcript | Out-Null
+    try { Stop-Transcript | Out-Null } catch {}
 }
