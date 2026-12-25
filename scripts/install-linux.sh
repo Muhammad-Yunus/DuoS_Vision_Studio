@@ -9,7 +9,8 @@
 #   --sdk-only        Install only build tools, SDCC, and Milk-V Duo SDK V2
 #                     (used by install-windows.ps1 inside WSL 2; skips Node/npm)
 #   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
-#   --skip-sdk-build  Skip compiling Milk-V Duo S SDK V2 libraries (build_all)
+#   --skip-sdk-build  Skip compiling Milk-V Duo S SDK V2 libraries
+#   --build-full-os   Run full OS/image build (build_all) instead of modular SDK libs
 #   --sdk-dir <path>  Override SDK installation directory (default: ~/milkv-duo-sdk)
 #   --yes             Non-interactive mode for package manager commands
 #   --help            Show this help message
@@ -27,6 +28,7 @@ DRY_RUN=0
 SDK_ONLY=0
 SKIP_SDK=0
 SKIP_SDK_BUILD=0
+BUILD_FULL_OS=0
 AUTO_YES=0
 SDK_DIR="${MILKV_DUO_SDK:-${HOME}/milkv-duo-sdk}"
 HOST_TOOLS_DIR=""
@@ -72,6 +74,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-sdk-build)
       SKIP_SDK_BUILD=1
+      shift
+      ;;
+    --build-full-os)
+      BUILD_FULL_OS=1
       shift
       ;;
     --sdk-dir)
@@ -137,7 +143,7 @@ log "INFO" "Repo root  : ${REPO_ROOT}"
 log "INFO" "Log file   : ${LOG_FILE}"
 log "INFO" "SDK dir    : ${SDK_DIR}"
 log "INFO" "Host tools : ${HOST_TOOLS_DIR}"
-log "INFO" "WSL mode   : ${IS_WSL} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | dry-run=${DRY_RUN}"
+log "INFO" "WSL mode   : ${IS_WSL} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | build-full-os=${BUILD_FULL_OS} | skip-sdk-build=${SKIP_SDK_BUILD} | dry-run=${DRY_RUN}"
 log "INFO" "================================================================="
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -234,9 +240,14 @@ ensure_cmd ffprobe ffmpeg ffmpeg ffmpeg
 ensure_cmd sdcc sdcc sdcc sdcc
 
 # Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu (batched in one apt call)
+# Default installs only what cvi_mpi / tdl_sdk need; image-packing tools are gated behind --build-full-os.
 if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
+  sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd)
+  if [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
+    sdk_pkgs+=(squashfs-tools android-sdk-libsparse-utils cpio fakeroot genext2fs dosfstools mtools tcl expect parallel slib)
+  fi
   missing_sdk_pkgs=()
-  for lib_pkg in ninja-build pkg-config automake autoconf libtool wget bc slib squashfs-tools android-sdk-libsparse-utils jq python3-distutils scons parallel python3-dev python3-pip libssl-dev device-tree-compiler rsync cpio fakeroot libncurses5 flex bison libncurses5-dev genext2fs unzip dosfstools mtools tcl expect python-is-python3 xz-utils xxd; do
+  for lib_pkg in "${sdk_pkgs[@]}"; do
     if dpkg -s "${lib_pkg}" >/dev/null 2>&1; then
       log "OK" "Package already installed: ${lib_pkg}"
     else
@@ -387,8 +398,8 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi/lib & tdl_sdk/lib)."
   elif [[ -z "${BIG_CORE_CC}" || -z "${LITTLE_CORE_CC}" ]]; then
     log "WARN" "Skipping SDK V2 build because RISC-V cross-compilers are missing."
-  else
-    log "INFO" "Building real Milk-V Duo S SDK V2 (milkv-duos-musl-riscv64-sd)... This takes a while on first run."
+  elif [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
+    log "INFO" "Building FULL Milk-V Duo S OS image (build_all, --build-full-os)... This takes a while on first run."
     extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
       log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all"
@@ -402,7 +413,49 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
         build_all
       ' _ "${SDK_DIR}" "${extra_path}"
       [[ -t 1 ]] && stty onlcr 2>/dev/null || true
-      log "OK" "Milk-V Duo S SDK V2 build_all completed."
+      log "OK" "Milk-V Duo S full OS build_all completed."
+    fi
+  else
+    log "INFO" "Building modular Milk-V Duo S SDK V2 libraries only (cvi_mpi + tdl_sdk; skipping U-Boot/Linux/Buildroot rootfs)."
+    log "INFO" "Tip: pass --build-full-os if you also want a full SD card OS image."
+    extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_tdl_sdk"
+    else
+      [[ -t 1 ]] && stty onlcr 2>/dev/null || true
+      if ! bash -eo pipefail -c '
+        cd "$1"
+        export PATH="$2:$PATH"
+        need_cvi="$3"
+        need_tdl="$4"
+        set +u
+        source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
+        if [[ "$need_cvi" -eq 1 ]]; then
+          if ! declare -F build_middleware >/dev/null 2>&1; then
+            echo "[ERROR] build_middleware function not found in envsetup_milkv.sh." >&2
+            declare -F | awk "{print \$3}" | grep "^build_" >&2 || true
+            exit 20
+          fi
+          echo "[INFO] Running modular target: build_middleware"
+          build_middleware
+        fi
+        if [[ "$need_tdl" -eq 1 ]]; then
+          if ! declare -F build_tdl_sdk >/dev/null 2>&1; then
+            echo "[ERROR] build_tdl_sdk function not found in envsetup_milkv.sh." >&2
+            declare -F | awk "{print \$3}" | grep "^build_" >&2 || true
+            exit 21
+          fi
+          echo "[INFO] Running modular target: build_tdl_sdk"
+          build_tdl_sdk
+        fi
+      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_tdl_libs))"; then
+        [[ -t 1 ]] && stty onlcr 2>/dev/null || true
+        log "ERROR" "Modular SDK library build failed (build_middleware / build_tdl_sdk)."
+        log "ERROR" "If this SDK revision requires kernel/osdrv prerequisites before middleware, re-run with --build-full-os (or pass --skip-sdk-build to finish toolchain setup only)."
+        exit 1
+      fi
+      [[ -t 1 ]] && stty onlcr 2>/dev/null || true
+      log "OK" "Modular Milk-V Duo S SDK V2 library build completed."
     fi
   fi
 else
@@ -462,6 +515,7 @@ log "INFO" "  Little Core   : ${LITTLE_CORE_CC:-MISSING}"
 log "INFO" "  SDCC (8051)   : ${SDCC_BIN:-MISSING}"
 log "INFO" "  SSH / SCP     : $(command -v ssh || echo MISSING) / $(command -v scp || echo MISSING)"
 log "INFO" "  ffprobe       : $(command -v ffprobe || echo MISSING)"
+log "INFO" "  SDK BuildMode : $(if [[ "${SKIP_SDK_BUILD}" -eq 1 ]]; then echo skipped; elif [[ "${BUILD_FULL_OS}" -eq 1 ]]; then echo full-os; else echo modular-libs; fi)"
 log "INFO" "  Trace log     : ${LOG_FILE}"
 if [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]]; then
   log "OK" "  CVI MPI Libs  : Built (${SDK_DIR}/cvi_mpi/lib)"

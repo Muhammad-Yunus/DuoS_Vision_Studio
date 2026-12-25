@@ -643,7 +643,7 @@ export async function runProjectBuild(
           try {
             await execFileAsync(checkCviLibs.bin, checkCviLibs.args, { timeout: 8000 });
           } catch {
-            buildError = `Milk-V Duo SDK V2 libraries are not built yet in "${cviLibDir}" (missing libsys.so / libsys.a). Build the real SDK V2 in WSL first: cd "${safeSdk}" && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all`;
+            buildError = `Milk-V Duo SDK V2 libraries are not built yet in "${cviLibDir}" (missing libsys.so / libsys.a). Build the middleware libraries in WSL first: cd "${safeSdk}" && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware (or re-run scripts/install-windows.ps1).`;
             push('ERROR', buildError);
             break;
           }

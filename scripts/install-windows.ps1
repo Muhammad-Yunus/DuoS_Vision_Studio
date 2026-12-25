@@ -9,10 +9,11 @@
 #   powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 # Options:
 #   -DryRun            Log all planned actions without modifying the system
-#   -Distro <name>     Target WSL 2 distro (default: auto-detect Ubuntu or Ubuntu-22.04)
+#   -Distro <name>     Target WSL 2 distro (default: prefer Ubuntu-22.04)
 #   -SdkDir <wslPath>  Milk-V Duo SDK V2 path inside WSL (default: ~/milkv-duo-sdk)
 #   -SkipSdk           Skip Milk-V Duo SDK V2 clone inside WSL 2
-#   -SkipSdkBuild      Skip compiling Milk-V Duo S SDK V2 libraries (build_all)
+#   -SkipSdkBuild      Skip compiling Milk-V Duo S SDK V2 libraries
+#   -BuildFullOs       Run full OS/image build (build_all) instead of modular SDK libs
 #   -SkipNpm           Skip Windows npm dependency installation
 #   -Help              Show usage
 # ==============================================================================
@@ -23,6 +24,7 @@ param(
     [string]$SdkDir = "",
     [switch]$SkipSdk,
     [switch]$SkipSdkBuild,
+    [switch]$BuildFullOs,
     [switch]$SkipNpm,
     [switch]$Help
 )
@@ -31,7 +33,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($Help) {
-    Get-Content $PSCommandPath | Select-Object -First 17 | ForEach-Object { Write-Host $_ }
+    Get-Content $PSCommandPath | Select-Object -First 18 | ForEach-Object { Write-Host $_ }
     exit 0
 }
 
@@ -133,7 +135,7 @@ try {
     Write-Log INFO "DuoS Vision Studio - Windows Host + WSL 2 Toolchain Installer"
     Write-Log INFO "Repo root : $RepoRoot"
     Write-Log INFO "Log file  : $LogFile"
-    Write-Log INFO "DryRun    : $DryRun | SkipSdk=$SkipSdk | SkipNpm=$SkipNpm"
+    Write-Log INFO "DryRun    : $DryRun | SkipSdk=$SkipSdk | SkipSdkBuild=$SkipSdkBuild | BuildFullOs=$BuildFullOs | SkipNpm=$SkipNpm"
     Write-Log INFO "================================================================="
 
     # 1. Native Windows host dependencies (reuse existing if found)
@@ -179,8 +181,11 @@ try {
         }
         $selectedDistro = $Distro
     } else {
+        $ubuntu22 = $installedDistros | Where-Object { $_ -eq 'Ubuntu-22.04' } | Select-Object -First 1
         $ubuntuMatch = $installedDistros | Where-Object { $_ -like 'Ubuntu*' } | Select-Object -First 1
-        if ($ubuntuMatch) {
+        if ($ubuntu22) {
+            $selectedDistro = $ubuntu22
+        } elseif ($ubuntuMatch) {
             $selectedDistro = $ubuntuMatch
         } elseif ($installedDistros.Count -gt 0) {
             $selectedDistro = $installedDistros[0]
@@ -222,6 +227,7 @@ try {
     if ($DryRun) { $innerArgs += '--dry-run' }
     if ($SkipSdk) { $innerArgs += '--skip-sdk' }
     if ($SkipSdkBuild) { $innerArgs += '--skip-sdk-build' }
+    if ($BuildFullOs) { $innerArgs += '--build-full-os' }
     if ($SdkDir) { $innerArgs += @('--sdk-dir', $SdkDir) }
     $esc = { param([string]$s) "'" + ($s -replace "'", "'\''") + "'" }
     $innerCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux.sh $(($innerArgs | ForEach-Object { & $esc $_ }) -join ' ')"
