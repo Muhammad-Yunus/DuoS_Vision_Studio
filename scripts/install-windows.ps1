@@ -12,6 +12,7 @@
 #   -Distro <name>     Target WSL 2 distro (default: auto-detect Ubuntu or Ubuntu-22.04)
 #   -SdkDir <wslPath>  Milk-V Duo SDK V2 path inside WSL (default: ~/milkv-duo-sdk)
 #   -SkipSdk           Skip Milk-V Duo SDK V2 clone inside WSL 2
+#   -SkipSdkBuild      Skip compiling Milk-V Duo S SDK V2 libraries (build_all)
 #   -SkipNpm           Skip Windows npm dependency installation
 #   -Help              Show usage
 # ==============================================================================
@@ -21,6 +22,7 @@ param(
     [string]$Distro = "",
     [string]$SdkDir = "",
     [switch]$SkipSdk,
+    [switch]$SkipSdkBuild,
     [switch]$SkipNpm,
     [switch]$Help
 )
@@ -29,7 +31,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 if ($Help) {
-    Get-Content $PSCommandPath | Select-Object -First 16 | ForEach-Object { Write-Host $_ }
+    Get-Content $PSCommandPath | Select-Object -First 17 | ForEach-Object { Write-Host $_ }
     exit 0
 }
 
@@ -219,6 +221,7 @@ try {
     $innerArgs = @('--sdk-only', '--yes')
     if ($DryRun) { $innerArgs += '--dry-run' }
     if ($SkipSdk) { $innerArgs += '--skip-sdk' }
+    if ($SkipSdkBuild) { $innerArgs += '--skip-sdk-build' }
     if ($SdkDir) { $innerArgs += @('--sdk-dir', $SdkDir) }
     $esc = { param([string]$s) "'" + ($s -replace "'", "'\''") + "'" }
     $innerCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux.sh $(($innerArgs | ForEach-Object { & $esc $_ }) -join ' ')"
@@ -232,9 +235,14 @@ try {
         Write-Log DRY-RUN "wsl.exe $($bashArgs -join ' ')"
     } else {
         Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($innerArgs -join ' ')"
-        $wslOutput = & wsl.exe @bashArgs
+        $wslOutput = New-Object System.Collections.Generic.List[string]
+        & wsl.exe @bashArgs | ForEach-Object {
+            $line = [string]$_
+            Write-Host $line
+            Add-Content -Path $LogFile -Value $line -Encoding UTF8
+            [void]$wslOutput.Add($line)
+        }
         $wslExit = $LASTEXITCODE
-        $wslOutput | ForEach-Object { Write-Host $_; Add-Content -Path $LogFile -Value $_ -Encoding UTF8 }
         if ($wslExit -ne 0) {
             throw "WSL toolchain setup failed (exit=$wslExit). Check log: $LogFile"
         }

@@ -9,6 +9,7 @@
 #   --sdk-only        Install only build tools, SDCC, and Milk-V Duo SDK V2
 #                     (used by install-windows.ps1 inside WSL 2; skips Node/npm)
 #   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
+#   --skip-sdk-build  Skip compiling Milk-V Duo S SDK V2 libraries (build_all)
 #   --sdk-dir <path>  Override SDK installation directory (default: ~/milkv-duo-sdk)
 #   --yes             Non-interactive mode for package manager commands
 #   --help            Show this help message
@@ -25,6 +26,7 @@ LOG_FILE="${LOG_DIR}/install-linux-${TIMESTAMP}.log"
 DRY_RUN=0
 SDK_ONLY=0
 SKIP_SDK=0
+SKIP_SDK_BUILD=0
 AUTO_YES=0
 SDK_DIR="${MILKV_DUO_SDK:-${HOME}/milkv-duo-sdk}"
 HOST_TOOLS_DIR=""
@@ -66,6 +68,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-sdk)
       SKIP_SDK=1
+      shift
+      ;;
+    --skip-sdk-build)
+      SKIP_SDK_BUILD=1
       shift
       ;;
     --sdk-dir)
@@ -227,16 +233,26 @@ ensure_cmd scp openssh-client openssh-clients openssh
 ensure_cmd ffprobe ffmpeg ffmpeg ffmpeg
 ensure_cmd sdcc sdcc sdcc sdcc
 
-# Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu
+# Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu (batched in one apt call)
 if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
+  missing_sdk_pkgs=()
   for lib_pkg in ninja-build pkg-config automake autoconf libtool wget bc slib squashfs-tools android-sdk-libsparse-utils jq python3-distutils scons parallel python3-dev python3-pip libssl-dev device-tree-compiler rsync cpio fakeroot libncurses5 flex bison libncurses5-dev genext2fs unzip dosfstools mtools tcl expect python-is-python3 xz-utils xxd; do
     if dpkg -s "${lib_pkg}" >/dev/null 2>&1; then
       log "OK" "Package already installed: ${lib_pkg}"
     else
-      log "INFO" "Installing SDK prerequisite package: ${lib_pkg}"
-      install_pkg "${lib_pkg}"
+      missing_sdk_pkgs+=("${lib_pkg}")
     fi
   done
+  if [[ "${#missing_sdk_pkgs[@]}" -gt 0 ]]; then
+    log "INFO" "Installing ${#missing_sdk_pkgs[@]} SDK V2 prerequisite package(s)..."
+    if [[ "${APT_UPDATED}" -eq 0 ]]; then
+      run_cmd ${SUDO} apt-get update
+      APT_UPDATED=1
+    fi
+    yes_flag=()
+    [[ "${AUTO_YES}" -eq 1 ]] && yes_flag=(-y)
+    run_cmd ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install ${yes_flag[@]+"${yes_flag[@]}"} "${missing_sdk_pkgs[@]}"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -350,6 +366,43 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
       LITTLE_CORE_CC="$(find_compiler riscv64-unknown-elf-gcc || true)"
     fi
   fi
+
+  # Ensure envsetup_milkv.sh / build_all can locate host-tools inside SDK_DIR
+  if [[ -d "${HOST_TOOLS_DIR}" && -d "${SDK_DIR}" && ! -e "${SDK_DIR}/host-tools" ]]; then
+    run_cmd ln -sfn "${HOST_TOOLS_DIR}" "${SDK_DIR}/host-tools"
+    log "OK" "Linked host-tools -> ${SDK_DIR}/host-tools"
+  elif [[ -L "${SDK_DIR}/host-tools" ]]; then
+    run_cmd ln -sfn "${HOST_TOOLS_DIR}" "${SDK_DIR}/host-tools"
+  fi
+
+  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + tdl_sdk) when missing
+  has_cvi_libs=0
+  has_tdl_libs=0
+  [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]] && has_cvi_libs=1
+  [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]] && has_tdl_libs=1
+
+  if [[ "${SKIP_SDK_BUILD}" -eq 1 ]]; then
+    log "INFO" "Skipping Milk-V Duo S SDK V2 build (--skip-sdk-build)."
+  elif [[ "${has_cvi_libs}" -eq 1 && "${has_tdl_libs}" -eq 1 ]]; then
+    log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi/lib & tdl_sdk/lib)."
+  elif [[ -z "${BIG_CORE_CC}" || -z "${LITTLE_CORE_CC}" ]]; then
+    log "WARN" "Skipping SDK V2 build because RISC-V cross-compilers are missing."
+  else
+    log "INFO" "Building real Milk-V Duo S SDK V2 (milkv-duos-musl-riscv64-sd)... This takes a while on first run."
+    extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all"
+    else
+      bash -eo pipefail -c '
+        cd "$1"
+        export PATH="$2:$PATH"
+        set +u
+        source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
+        build_all
+      ' _ "${SDK_DIR}" "${extra_path}"
+      log "OK" "Milk-V Duo S SDK V2 build_all completed."
+    fi
+  fi
 else
   log "INFO" "Skipping Milk-V Duo SDK V2 & host-tools download (--skip-sdk)."
   BIG_CORE_CC="$(find_compiler riscv64-unknown-linux-musl-gcc || true)"
@@ -409,10 +462,14 @@ log "INFO" "  SSH / SCP     : $(command -v ssh || echo MISSING) / $(command -v s
 log "INFO" "  ffprobe       : $(command -v ffprobe || echo MISSING)"
 log "INFO" "  Trace log     : ${LOG_FILE}"
 if [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]]; then
-  log "OK" "  SDK V2 Libs   : Built (${SDK_DIR}/cvi_mpi/lib)"
+  log "OK" "  CVI MPI Libs  : Built (${SDK_DIR}/cvi_mpi/lib)"
 else
-  log "WARN" "  SDK V2 Libs   : NOT BUILT YET (clone only). To compile real Big Core .elf apps, run:"
-  log "WARN" "                  cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_all"
+  log "WARN" "  CVI MPI Libs  : NOT BUILT YET (${SDK_DIR}/cvi_mpi/lib)"
+fi
+if [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]]; then
+  log "OK" "  TDL SDK Libs  : Built (${SDK_DIR}/tdl_sdk/lib)"
+else
+  log "WARN" "  TDL SDK Libs  : NOT BUILT YET (${SDK_DIR}/tdl_sdk/lib)"
 fi
 log "INFO" "================================================================="
 log "OK" "Linux/WSL setup completed."
