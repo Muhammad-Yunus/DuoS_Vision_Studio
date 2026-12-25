@@ -294,6 +294,33 @@ function checkLinuxDir(ctx: ResolvedExecContext, dirPath: string) {
   return checkLinuxPath(ctx, dirPath, '-d');
 }
 
+async function findLinuxHeaderDir(
+  ctx: ResolvedExecContext,
+  searchRoot: string,
+  headerName: string,
+  maxDepth = 6
+): Promise<string> {
+  const wrapped = wrapLinuxCommand(ctx, 'find', [
+    searchRoot,
+    '-maxdepth',
+    String(maxDepth),
+    '-type',
+    'f',
+    '-name',
+    headerName,
+  ]);
+  try {
+    const { stdout } = await execFileAsync(wrapped.bin, wrapped.args, { timeout: 8000 });
+    const firstMatch = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('/'));
+    return firstMatch ? path.posix.dirname(firstMatch) : '';
+  } catch {
+    return '';
+  }
+}
+
 async function findExistingLinuxLibDir(
   ctx: ResolvedExecContext,
   candidates: Array<{ dir: string; files: string[] }>
@@ -799,24 +826,46 @@ export async function runProjectBuild(
 
           const candidateIncDirs = [
             freertosIncDir,
-            path.posix.join(safeSdk, 'freertos/Source/portable/GCC/RISC-V'),
             path.posix.join(safeSdk, 'freertos/cvitek/kernel/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/kernel/include/riscv64'),
             path.posix.join(safeSdk, 'freertos/cvitek/arch/riscv64/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/common/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/driver/common/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/driver/mailbox/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/driver/rtos_cmdqu/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/driver/spinlock/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/task/comm/include'),
             path.posix.join(safeSdk, 'freertos/cvitek/hal/cv181x/config'),
             path.posix.join(safeSdk, 'freertos/cvitek/hal/cv181x/common/include'),
           ];
-          const dirChecks = await Promise.all(
-            candidateIncDirs.map(async (dir) => ({ dir, ...(await checkLinuxDir(ctx, dir)) }))
-          );
+          const [dirChecks, cvitekPortDir, mailboxHeaderDir] = await Promise.all([
+            Promise.all(candidateIncDirs.map(async (dir) => ({ dir, ...(await checkLinuxDir(ctx, dir)) }))),
+            findLinuxHeaderDir(ctx, path.posix.join(safeSdk, 'freertos/cvitek'), 'portmacro.h', 6),
+            findLinuxHeaderDir(ctx, path.posix.join(safeSdk, 'freertos'), 'cvi_mailbox.h', 6),
+          ]);
+
+          const incDirs: string[] = [];
+          const pushInc = (dir: string) => {
+            if (dir && !incDirs.includes(dir)) incDirs.push(dir);
+          };
+          // Put core FreeRTOS + CVITEK portmacro (if any) before upstream Source/portable/GCC/RISC-V
+          pushInc(freertosIncDir);
+          if (cvitekPortDir) {
+            pushInc(cvitekPortDir);
+          } else {
+            pushInc(path.posix.join(safeSdk, 'freertos/Source/portable/GCC/RISC-V'));
+            args.push('-DconfigMTIME_BASE_ADDRESS=0', '-DconfigMTIMECMP_BASE_ADDRESS=0');
+          }
           for (const check of dirChecks) {
-            if (check.exists) {
-              args.push(`-I${check.dir}`);
-            }
+            if (check.exists) pushInc(check.dir);
+          }
+          if (mailboxHeaderDir) {
+            pushInc(mailboxHeaderDir);
+          } else {
+            push('WARN', `cvi_mailbox.h not found under ${safeSdk}/freertos (verify FreeRTOS SDK layout).`);
+          }
+          for (const dir of incDirs) {
+            args.push(`-I${dir}`);
           }
         } else {
           push('WARN', `Ignoring non-POSIX SDK directory path: "${ctx.sdkDir}"`);
