@@ -243,7 +243,7 @@ npm run build
 ### 4. Build Embedded Firmware Targets
 
 Click **Build** (or **Tools → Build All Cores**) inside the IDE. Under the hood, the backend verifies available toolchains and invokes:
-- **Big Core (`src/big_core/`)**: `cmake` + `riscv64-unknown-linux-musl-gcc` against `MILKV_DUO_SDK` (`middleware/v2`, plus `tdl_sdk` when a TPU node is present).
+- **Big Core (`src/big_core/`)**: `cmake` + `riscv64-unknown-linux-musl-gcc` against `MILKV_DUO_SDK` (`cvi_mpi`, plus `tdl_sdk` when a TPU node is present).
 - **Little Core (`src/little_core/`)**: `riscv64-unknown-elf-gcc` for FreeRTOS mailbox task compilation.
 - **8051 MCU (`src/mcu_8051/`)**: `sdcc -mmcs51 mcu8051_main.c`.
 

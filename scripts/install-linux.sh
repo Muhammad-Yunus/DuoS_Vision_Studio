@@ -320,10 +320,10 @@ find_compiler() {
 }
 
 if [[ "${SKIP_SDK}" -eq 0 ]]; then
-  if [[ -d "${SDK_DIR}" && -d "${SDK_DIR}/middleware" ]]; then
+  if [[ -d "${SDK_DIR}" && -d "${SDK_DIR}/cvi_mpi" ]]; then
     log "OK" "Found existing Milk-V Duo SDK V2 at ${SDK_DIR}"
   elif [[ -d "${SDK_DIR}" ]]; then
-    log "WARN" "Directory ${SDK_DIR} already exists without middleware/. Reusing path as-is (verify SDK layout)."
+    log "WARN" "Directory ${SDK_DIR} already exists without cvi_mpi/. Reusing path as-is (verify SDK V2 layout)."
   else
     log "INFO" "Cloning Milk-V Duo Buildroot SDK V2 (shallow) into ${SDK_DIR}..."
     run_cmd git clone --depth 1 https://github.com/milkv-duo/duo-buildroot-sdk-v2.git "${SDK_DIR}"

@@ -608,12 +608,26 @@ export async function runProjectBuild(
       if (sdkDir) {
         const safeSdk = sanitizePosixPath(sdkDir);
         if (safeSdk) {
+          const cviIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include');
+          const cviIspIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include/isp/cv181x');
+          const cviLibDir = path.posix.join(safeSdk, 'cvi_mpi/lib');
+          const tdlIncludeDir = path.posix.join(safeSdk, 'tdl_sdk/include');
+          const tdlLibDir = path.posix.join(safeSdk, 'tdl_sdk/lib');
+          const expectedSysHeader = path.posix.join(cviIncludeDir, 'cvi_sys.h');
+          const checkHeader = wrapLinuxCommand(ctx, 'test', ['-f', expectedSysHeader]);
+          try {
+            await execFileAsync(checkHeader.bin, checkHeader.args, { timeout: 8000 });
+          } catch {
+            buildError = `Missing "${expectedSysHeader}" in SDK V2 directory "${safeSdk}". Check actual header location with: find "${safeSdk}" -maxdepth 4 -name cvi_sys.h`;
+            push('ERROR', buildError);
+            break;
+          }
           args.push(
-            `-I${path.posix.join(safeSdk, 'middleware/v2/include')}`,
-            `-I${path.posix.join(safeSdk, 'middleware/v2/include/isp/cv181x')}`,
-            `-I${path.posix.join(safeSdk, 'tdl_sdk/include')}`,
-            `-L${path.posix.join(safeSdk, 'middleware/v2/lib')}`,
-            `-L${path.posix.join(safeSdk, 'tdl_sdk/lib')}`,
+            `-I${cviIncludeDir}`,
+            `-I${cviIspIncludeDir}`,
+            `-I${tdlIncludeDir}`,
+            `-L${cviLibDir}`,
+            `-L${tdlLibDir}`,
             '-lcvi_sys',
             '-lcvi_vb',
             '-lcvi_vi',
