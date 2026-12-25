@@ -80,15 +80,7 @@
 }
 .react-flow__handle {
   border-radius: 0 !important;
-  width: 9px !important;
-  height: 9px !important;
-  border: 1px solid #0F172A !important;
-}
-.react-flow__handle-left {
-  left: -5px !important;
-}
-.react-flow__handle-right {
-  right: -5px !important;
+  box-sizing: border-box !important;
 }
 .react-flow__attribution {
   display: none !important;

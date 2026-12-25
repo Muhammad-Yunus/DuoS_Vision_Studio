@@ -264,17 +264,18 @@ async function hasHostCommandAsync(cmd: string): Promise<boolean> {
   }
 }
 
-async function checkLinuxFile(
+async function checkLinuxPath(
   ctx: ResolvedExecContext,
-  filePath: string
+  targetPath: string,
+  flag: '-f' | '-d'
 ): Promise<{ exists: boolean; error?: string }> {
-  const wrapped = wrapLinuxCommand(ctx, 'test', ['-f', filePath]);
+  const wrapped = wrapLinuxCommand(ctx, 'test', [flag, targetPath]);
   try {
     await execFileAsync(wrapped.bin, wrapped.args, { timeout: 8000 });
     return { exists: true };
   } catch (err) {
     const e = err as { code?: number | string; killed?: boolean; stderr?: string; message?: string };
-    // `test -f` exits with status 1 when the file simply does not exist
+    // `test -f/-d` exits with status 1 when the path simply does not exist
     if (e.code === 1 && !e.killed && !e.stderr?.trim()) {
       return { exists: false };
     }
@@ -283,6 +284,14 @@ async function checkLinuxFile(
       error: e.stderr?.trim() || e.message || String(e.code ?? 'unknown error'),
     };
   }
+}
+
+function checkLinuxFile(ctx: ResolvedExecContext, filePath: string) {
+  return checkLinuxPath(ctx, filePath, '-f');
+}
+
+function checkLinuxDir(ctx: ResolvedExecContext, dirPath: string) {
+  return checkLinuxPath(ctx, dirPath, '-d');
 }
 
 async function findExistingLinuxLibDir(
@@ -775,6 +784,44 @@ export async function runProjectBuild(
       const outFileNative = path.join(buildDir, 'freertos_app.o');
       const outFile = toTargetPath(ctx, outFileNative);
       const args = ['-O2', '-Wall', '-c', srcFile, '-o', outFile];
+      if (ctx.sdkDir) {
+        const safeSdk = sanitizePosixPath(ctx.sdkDir);
+        if (safeSdk) {
+          const freertosIncDir = path.posix.join(safeSdk, 'freertos/Source/include');
+          const expectedFreeRtosHeader = path.posix.join(freertosIncDir, 'FreeRTOS.h');
+          const headerCheck = await checkLinuxFile(ctx, expectedFreeRtosHeader);
+          if (!headerCheck.exists) {
+            const detail = headerCheck.error ? ` (${headerCheck.error})` : '';
+            buildError = `Missing "${expectedFreeRtosHeader}" in SDK V2 directory "${safeSdk}"${detail}. Verify FreeRTOS layout with: find "${safeSdk}/freertos" -maxdepth 4 -name FreeRTOS.h`;
+            push('ERROR', buildError);
+            break;
+          }
+
+          const candidateIncDirs = [
+            freertosIncDir,
+            path.posix.join(safeSdk, 'freertos/Source/portable/GCC/RISC-V'),
+            path.posix.join(safeSdk, 'freertos/cvitek/kernel/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/kernel/include/riscv64'),
+            path.posix.join(safeSdk, 'freertos/cvitek/arch/riscv64/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/driver/common/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/driver/mailbox/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/driver/rtos_cmdqu/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/driver/spinlock/include'),
+            path.posix.join(safeSdk, 'freertos/cvitek/hal/cv181x/config'),
+            path.posix.join(safeSdk, 'freertos/cvitek/hal/cv181x/common/include'),
+          ];
+          const dirChecks = await Promise.all(
+            candidateIncDirs.map(async (dir) => ({ dir, ...(await checkLinuxDir(ctx, dir)) }))
+          );
+          for (const check of dirChecks) {
+            if (check.exists) {
+              args.push(`-I${check.dir}`);
+            }
+          }
+        } else {
+          push('WARN', `Ignoring non-POSIX SDK directory path: "${ctx.sdkDir}"`);
+        }
+      }
       const wrapped = wrapLinuxCommand(ctx, ctx.littleCoreGcc, args);
       push('CMD', `${wrapped.bin} ${wrapped.args.join(' ')}`);
       try {

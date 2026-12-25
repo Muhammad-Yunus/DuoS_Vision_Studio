@@ -39,6 +39,7 @@ export function TopToolbar() {
 
   const editorMode = useStudioStore((s) => s.editorMode);
   const viewMode = useStudioStore((s) => s.viewMode);
+  const projectName = useStudioStore((s) => s.project.name);
   const dirty = useStudioStore((s) => s.dirty);
   const saving = useStudioStore((s) => s.saving);
   const isBuilding = useStudioStore((s) => s.isBuilding);
@@ -106,7 +107,7 @@ export function TopToolbar() {
   ];
 
   const viewItems: Array<{ id: ViewMode; label: string; icon: React.ReactNode }> = [
-    { id: 'graph', label: 'Node Graph', icon: <BranchRegular className="w-3.5 h-3.5" /> },
+    { id: 'graph', label: 'Node', icon: <BranchRegular className="w-3.5 h-3.5" /> },
     { id: 'split', label: 'Split', icon: <PanelLeftContractRegular className="w-3.5 h-3.5" /> },
     { id: 'code', label: 'Code', icon: <CodeRegular className="w-3.5 h-3.5" /> },
     { id: 'train_ml', label: 'Models', icon: <BrainCircuitRegular className="w-3.5 h-3.5" /> },
@@ -117,26 +118,18 @@ export function TopToolbar() {
       ref={menuContainerRef}
       className="shrink-0 bg-gradient-to-b from-[#EDFBF2] to-[#F3FBF6] border-b border-[#D1E8DA] select-none z-40"
     >
-      {/* Thin Title Strip matching mockup */}
-      <div className="h-6 px-3 flex items-center justify-between border-b border-[#E1F1E7]/80">
-        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#064E3B]">
+      {/* Primary Single-Row Action Toolbar */}
+      <div className="h-11 px-3 flex items-center justify-between gap-2">
+        {/* Left: Brand + Menus + Active Project */}
+        <div className="flex items-center gap-2.5 min-w-0">
           <img
             src="/duos-icon.svg"
             alt="DuoS Vision Studio"
-            className="w-4 h-4 shrink-0 block"
+            title="DuoS Vision Studio"
+            className="w-5 h-5 shrink-0 block"
           />
-          <span style={{ fontFamily: 'var(--font-display)' }}>DuoS Vision Studio</span>
-        </div>
-        <div className="text-[10px] font-mono text-slate-400">
-          Milk-V Duo S · SG2000 · Buildroot SDK V2
-        </div>
-      </div>
-
-      {/* Primary Action Toolbar matching mockup */}
-      <div className="h-11 px-3 flex items-center justify-between gap-2">
-        {/* Left: Menus */}
-        <div className="flex items-center gap-2 shrink-0">
-          <nav className="flex items-center gap-1 text-[12.5px] font-medium text-[#1E293B]">
+          <div className="h-4 w-px bg-[#C6E0D0] shrink-0" aria-hidden="true" />
+          <nav className="flex items-center gap-1 text-[12.5px] font-medium text-[#1E293B] shrink-0">
             {(['file', 'edit', 'board', 'tools', 'help'] as const).map((key) => (
               <div key={key} className="relative">
                 <button
@@ -321,12 +314,22 @@ export function TopToolbar() {
               </div>
             ))}
           </nav>
+          <div className="h-4 w-px bg-[#C6E0D0] shrink-0" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => setActiveModal('projects')}
+            title={`Active project: ${projectName} (click to switch/manage)`}
+            className="min-w-0 max-w-[200px] h-7 px-2 rounded-md text-[11.5px] font-medium text-[#064E3B] hover:bg-emerald-100/70 transition-colors flex items-center gap-1.5"
+          >
+            <FolderOpenRegular className="w-3.5 h-3.5 text-[#107C41] shrink-0" />
+            <span className="truncate">{projectName}</span>
+          </button>
         </div>
 
         {/* Center: Segmented Core Mode Switcher + View Switcher */}
         <div className="flex items-center gap-2.5">
           {/* Core Mode Switcher */}
-          <div className="flex items-center bg-white border border-[#C6E0D0] rounded-lg p-0.5 shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+          <div className="flex items-center bg-white border border-[#CBD5E1] rounded-lg overflow-hidden shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
             {modeItems.map((m) => {
               const active = editorMode === m.id;
               return (
@@ -334,14 +337,14 @@ export function TopToolbar() {
                   key={m.id}
                   type="button"
                   onClick={() => setEditorMode(m.id)}
-                  className={`px-2.5 py-0.5 text-[10.5px] leading-[1.15] rounded-md transition-colors whitespace-nowrap flex flex-col items-center ${
+                  className={`h-8 px-2.5 text-[10.5px] leading-[1.1] border-r last:border-r-0 border-slate-200 transition-colors whitespace-nowrap flex flex-col items-center justify-center ${
                     active
                       ? 'bg-[#107C41] text-white font-semibold'
                       : 'text-[#1E293B] hover:bg-[#F0FDF4]'
                   }`}
                 >
                   <span>{m.label}</span>
-                  <span className={`text-[9px] font-normal ${active ? 'text-emerald-100' : 'text-slate-500'}`}>
+                  <span className={`text-[8.5px] font-normal ${active ? 'text-emerald-100' : 'text-slate-500'}`}>
                     {m.sub}
                   </span>
                 </button>
@@ -455,19 +458,27 @@ export function TopToolbar() {
             type="button"
             onClick={() => void saveProjectToServer()}
             disabled={saving}
-            className="h-8 px-2.5 text-[11.5px] font-medium bg-white border border-[#CBD5E1] text-[#1E293B] hover:bg-slate-50 flex items-center gap-1.5 rounded-md whitespace-nowrap shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+            title={saving ? 'Saving...' : dirty ? 'Save project (unsaved changes) — Ctrl+S' : 'Save project — Ctrl+S'}
+            aria-label={saving ? 'Saving' : dirty ? 'Save unsaved changes' : 'Save'}
+            className="relative h-8 w-8 bg-white border border-[#CBD5E1] text-[#1E293B] hover:bg-slate-50 disabled:opacity-60 flex items-center justify-center rounded-md shrink-0 shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
           >
-            <SaveRegular className="w-3.5 h-3.5 text-slate-600" />
-            <span>{saving ? 'Saving...' : dirty ? 'Save*' : 'Save'}</span>
+            <SaveRegular className="w-4 h-4 text-slate-600" />
+            {dirty && !saving && (
+              <span
+                className="w-1.5 h-1.5 rounded-full bg-amber-500 absolute top-1 right-1"
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => setAiDrawerOpen(true)}
+            title="Open AI Assistant"
             className="h-8 px-2.5 text-[11.5px] font-medium bg-white border border-[#CBD5E1] text-[#1E293B] hover:bg-[#F0FDF4] flex items-center gap-1.5 rounded-md whitespace-nowrap shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
           >
             <SparkleRegular className="w-3.5 h-3.5 text-slate-700" />
-            <span>AI Assistant</span>
+            <span>AI</span>
           </button>
 
           <button
@@ -484,10 +495,11 @@ export function TopToolbar() {
             type="button"
             onClick={() => void deployProject()}
             disabled={isDeploying}
+            title="Flash / Deploy to Milk-V Duo S"
             className="h-8 px-3 text-[11.5px] font-semibold bg-[#0D6835] hover:bg-[#084724] disabled:opacity-60 text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
             <FlashRegular className="w-3.5 h-3.5" />
-            <span>{isDeploying ? 'Flashing...' : 'Flash / Deploy'}</span>
+            <span>{isDeploying ? 'Flashing...' : 'Flash'}</span>
           </button>
         </div>
       </div>

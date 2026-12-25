@@ -149,10 +149,11 @@ function computeSmartManhattanPath(params: {
   corridorLane: number;
 }): { path: string; labelX: number; labelY: number } {
   const { srcRect, tgtRect, allRects, sourceLane, targetLane, corridorLane } = params;
-  const sx = snap(params.sx);
-  const sy = snap(params.sy);
-  const tx = snap(params.tx);
-  const ty = snap(params.ty);
+  // Anchor wire endpoints directly to exact handle centers so wires never float off pins
+  const sx = params.sx;
+  const sy = params.sy;
+  const tx = params.tx;
+  const ty = params.ty;
 
   const obstacleRects = allRects.filter(
     (r) => r.id !== srcRect?.id && r.id !== tgtRect?.id
@@ -163,14 +164,15 @@ function computeSmartManhattanPath(params: {
   // 1. Clean forward routing (target lies to the right of source)
   if (dx >= GRID) {
     // Straight horizontal wire when ports sit on the same grid line and path is unobstructed
-    if (sy === ty && !hSegHitsAny(sy, sx + GRID, tx - GRID, obstacleRects, 4)) {
+    if (Math.abs(sy - ty) < 1 && !hSegHitsAny(sy, sx + GRID, tx - GRID, obstacleRects, 4)) {
+      const flatY = Math.round((sy + ty) / 2);
       return {
         path: buildOrthogonalSvg([
-          [sx, sy],
-          [tx, sy],
+          [sx, flatY],
+          [tx, flatY],
         ]),
         labelX: snap((sx + tx) / 2),
-        labelY: sy,
+        labelY: flatY,
       };
     }
 

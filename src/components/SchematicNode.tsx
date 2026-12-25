@@ -330,9 +330,11 @@ export function SchematicNode({ id, data }: NodeProps) {
                 height: 8,
                 transform: 'translate(-50%, -50%)',
                 backgroundColor: '#FFFFFF',
+                borderStyle: 'solid',
                 borderColor: busStyle.color,
                 borderWidth: 1.5,
                 borderRadius: 0,
+                zIndex: 10,
               }}
               title={`${port.label} (${port.busType})`}
             />
@@ -377,9 +379,11 @@ export function SchematicNode({ id, data }: NodeProps) {
                 height: 8,
                 transform: 'translate(50%, -50%)',
                 backgroundColor: '#FFFFFF',
+                borderStyle: 'solid',
                 borderColor: busStyle.color,
                 borderWidth: 1.5,
                 borderRadius: 0,
+                zIndex: 10,
               }}
               title={`${port.label} (${port.busType})`}
             />
