@@ -11,18 +11,33 @@ if (ENV_APP_ROOT && !fs.existsSync(path.resolve(ENV_APP_ROOT))) {
   );
 }
 
+function resolveAppRoot(): { root: string; source: string } {
+  if (ENV_APP_ROOT) {
+    return { root: path.resolve(ENV_APP_ROOT), source: 'DUOS_APP_ROOT' };
+  }
+  const base = path.basename(MODULE_DIR);
+  const parentBase = path.basename(path.dirname(MODULE_DIR));
+  // Unbundled source: <root>/src/server/paths.ts
+  if (base === 'server' && parentBase === 'src') {
+    return { root: path.resolve(MODULE_DIR, '..', '..'), source: 'src/server' };
+  }
+  // Natify bundled entry: <root>/native/server.{js,mjs,cjs}
+  if (base === 'native') {
+    return { root: path.resolve(MODULE_DIR, '..'), source: 'native' };
+  }
+  // Bundled directly at <root>/server.{js,mjs,cjs}
+  return { root: MODULE_DIR, source: 'module-dir' };
+}
+
+const resolved = resolveAppRoot();
+
 /**
  * Single cwd-independent application root.
- * - Uses explicit DUOS_APP_ROOT when provided (e.g. from Natify/desktop launcher copying server files).
- * - Otherwise derives the repository root directly from this module's location (src/server/paths.ts -> ../..).
+ * Uses explicit DUOS_APP_ROOT when provided; otherwise derives deterministically
+ * from the module's own directory layout without guessing or falling back.
  */
-export const APP_ROOT = ENV_APP_ROOT
-  ? path.resolve(ENV_APP_ROOT)
-  : path.resolve(MODULE_DIR, '..', '..');
-
-export const APP_ROOT_SOURCE: 'DUOS_APP_ROOT' | 'module-root' = ENV_APP_ROOT
-  ? 'DUOS_APP_ROOT'
-  : 'module-root';
+export const APP_ROOT = resolved.root;
+export const APP_ROOT_SOURCE = resolved.source;
 
 export const DIST_DIR = path.join(APP_ROOT, 'dist');
 export const DATA_DIR = path.join(APP_ROOT, 'data');
