@@ -264,6 +264,45 @@ async function hasHostCommandAsync(cmd: string): Promise<boolean> {
   }
 }
 
+async function checkLinuxFile(
+  ctx: ResolvedExecContext,
+  filePath: string
+): Promise<{ exists: boolean; error?: string }> {
+  const wrapped = wrapLinuxCommand(ctx, 'test', ['-f', filePath]);
+  try {
+    await execFileAsync(wrapped.bin, wrapped.args, { timeout: 8000 });
+    return { exists: true };
+  } catch (err) {
+    const e = err as { code?: number | string; killed?: boolean; stderr?: string; message?: string };
+    // `test -f` exits with status 1 when the file simply does not exist
+    if (e.code === 1 && !e.killed && !e.stderr?.trim()) {
+      return { exists: false };
+    }
+    return {
+      exists: false,
+      error: e.stderr?.trim() || e.message || String(e.code ?? 'unknown error'),
+    };
+  }
+}
+
+async function findExistingLinuxLibDir(
+  ctx: ResolvedExecContext,
+  candidates: Array<{ dir: string; files: string[] }>
+): Promise<{ dir: string; error?: string }> {
+  let firstError: string | undefined;
+  for (const { dir, files } of candidates) {
+    const results = await Promise.all(
+      files.map((file) => checkLinuxFile(ctx, path.posix.join(dir, file)))
+    );
+    if (results.some((r) => r.exists)) {
+      return { dir };
+    }
+    const err = results.find((r) => r.error)?.error;
+    if (err && !firstError) firstError = err;
+  }
+  return { dir: '', error: firstError };
+}
+
 async function hasLinuxCommandAsync(ctx: ResolvedExecContext, cmdOrPath: string): Promise<boolean> {
   if (ctx.backend === 'native-win32' || !cmdOrPath) return false;
   const isAbsPath = cmdOrPath.startsWith('/');
@@ -630,57 +669,44 @@ export async function runProjectBuild(
           );
           const expectedSysHeader = path.posix.join(cviIncludeDir, 'cvi_sys.h');
 
-          const checkHeader = wrapLinuxCommand(ctx, 'test', ['-f', expectedSysHeader]);
-          try {
-            await execFileAsync(checkHeader.bin, checkHeader.args, { timeout: 8000 });
-          } catch {
-            buildError = `Missing "${expectedSysHeader}" in SDK V2 directory "${safeSdk}". Verify SDK layout with: find "${safeSdk}" -maxdepth 4 -name cvi_sys.h`;
+          const headerCheck = await checkLinuxFile(ctx, expectedSysHeader);
+          if (!headerCheck.exists) {
+            const detail = headerCheck.error ? ` (${headerCheck.error})` : '';
+            buildError = `Missing "${expectedSysHeader}" in SDK V2 directory "${safeSdk}"${detail}. Verify SDK layout with: find "${safeSdk}" -maxdepth 4 -name cvi_sys.h`;
             push('ERROR', buildError);
             break;
           }
 
-          const checkCviLibs = wrapLinuxCommand(ctx, 'bash', [
-            '-c',
-            'test -f "$1/libsys.so" -o -f "$1/libsys.a"',
-            '_',
-            cviLibDir,
+          const cviLibCheck = await findExistingLinuxLibDir(ctx, [
+            { dir: cviLibDir, files: ['libsys.so', 'libsys.a'] },
           ]);
-          try {
-            await execFileAsync(checkCviLibs.bin, checkCviLibs.args, { timeout: 8000 });
-          } catch {
-            buildError = `Milk-V Duo SDK V2 libraries are not built yet in "${cviLibDir}" (missing libsys.so / libsys.a). Build the middleware libraries in WSL first: cd "${safeSdk}" && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware (or re-run scripts/install-windows.ps1).`;
+          if (!cviLibCheck.dir) {
+            const detail = cviLibCheck.error ? ` [probe error: ${cviLibCheck.error}]` : '';
+            buildError = `Milk-V Duo SDK V2 libraries are not built yet in "${cviLibDir}" (missing libsys.so / libsys.a)${detail}. Build the middleware libraries in WSL first: cd "${safeSdk}" && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware (or re-run scripts/install-windows.ps1).`;
             push('ERROR', buildError);
             break;
           }
 
           let resolvedTdlLibDir = '';
           if (usesTdl) {
-            const checkTdlLibs = wrapLinuxCommand(ctx, 'bash', [
-              '-c',
-              'if [ -f "$1/libcvi_tdl.so" -o -f "$1/libcvi_tdl.a" ]; then echo "$1"; elif [ -f "$2/libcvi_tdl.so" -o -f "$2/libcvi_tdl.a" ]; then echo "$2"; else exit 1; fi',
-              '_',
-              tdlInstallLibDir,
-              tdlLegacyLibDir,
+            const tdlLibCheck = await findExistingLinuxLibDir(ctx, [
+              { dir: tdlInstallLibDir, files: ['libcvi_tdl.so', 'libcvi_tdl.a'] },
+              { dir: tdlLegacyLibDir, files: ['libcvi_tdl.so', 'libcvi_tdl.a'] },
             ]);
-            try {
-              const { stdout } = await execFileAsync(checkTdlLibs.bin, checkTdlLibs.args, { timeout: 8000 });
-              resolvedTdlLibDir = stdout.trim();
-            } catch {
-              buildError = `Missing compiled TDL SDK libraries in "${tdlInstallLibDir}" (or "${tdlLegacyLibDir}"). Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk + tdl_sdk.`;
+            if (!tdlLibCheck.dir) {
+              const detail = tdlLibCheck.error ? ` [probe error: ${tdlLibCheck.error}]` : '';
+              buildError = `Missing compiled TDL SDK libraries in "${tdlInstallLibDir}" (or "${tdlLegacyLibDir}")${detail}. Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk + tdl_sdk.`;
               push('ERROR', buildError);
               break;
             }
+            resolvedTdlLibDir = tdlLibCheck.dir;
 
-            const checkTpuLibs = wrapLinuxCommand(ctx, 'bash', [
-              '-c',
-              'test -f "$1/libcviruntime.so" -o -f "$1/libcviruntime.a"',
-              '_',
-              tpuLibDir,
+            const tpuLibCheck = await findExistingLinuxLibDir(ctx, [
+              { dir: tpuLibDir, files: ['libcviruntime.so', 'libcviruntime.a'] },
             ]);
-            try {
-              await execFileAsync(checkTpuLibs.bin, checkTpuLibs.args, { timeout: 8000 });
-            } catch {
-              buildError = `Missing compiled TPU runtime library (libcviruntime.so / .a) in "${tpuLibDir}". Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk.`;
+            if (!tpuLibCheck.dir) {
+              const detail = tpuLibCheck.error ? ` [probe error: ${tpuLibCheck.error}]` : '';
+              buildError = `Missing compiled TPU runtime library (libcviruntime.so / .a) in "${tpuLibDir}"${detail}. Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk.`;
               push('ERROR', buildError);
               break;
             }
