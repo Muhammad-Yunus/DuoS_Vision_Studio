@@ -229,7 +229,7 @@ ensure_cmd sdcc sdcc sdcc sdcc
 
 # Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu
 if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
-  for lib_pkg in ninja-build pkg-config libssl-dev device-tree-compiler rsync cpio unzip xz-utils; do
+  for lib_pkg in ninja-build pkg-config automake autoconf libtool wget bc slib squashfs-tools android-sdk-libsparse-utils jq python3-distutils scons parallel python3-dev python3-pip libssl-dev device-tree-compiler rsync cpio fakeroot libncurses5 flex bison libncurses5-dev genext2fs unzip dosfstools mtools tcl expect python-is-python3 xz-utils xxd; do
     if dpkg -s "${lib_pkg}" >/dev/null 2>&1; then
       log "OK" "Package already installed: ${lib_pkg}"
     else
