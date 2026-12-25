@@ -21,6 +21,12 @@ export interface ToolchainStatus {
   execBackend: ExecBackend;
   wslDistro: string;
   sdkDir: string;
+  configPath: string;
+  configSource: string;
+  configError?: string;
+  bigCoreGccPath: string;
+  littleCoreGccPath: string;
+  sdccPath: string;
   checkedAt: string;
 }
 
@@ -36,6 +42,7 @@ interface DuosRuntimeEnv {
 const VALID_DISTRO_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_POSIX_PATH_RE = /^\/[A-Za-z0-9._+\-/]+$/;
 const TOOLCHAIN_CACHE_TTL_MS = 60_000;
+const ENV_FILE_PATH = path.resolve(process.cwd(), '.duos-env.json');
 let toolchainCache: { ts: number; data: ToolchainStatus } | null = null;
 
 function sanitizeDistro(raw: string | undefined): string {
@@ -56,14 +63,44 @@ export function winPathToWsl(winPath: string): string {
   return `/mnt/${m[1].toLowerCase()}/${m[2]}`;
 }
 
-function readDuosEnvFile(): DuosRuntimeEnv {
+interface LoadedEnvFile {
+  exists: boolean;
+  path: string;
+  env: DuosRuntimeEnv | null;
+  error?: string;
+}
+
+function readDuosEnvFile(): LoadedEnvFile {
+  if (!fs.existsSync(ENV_FILE_PATH)) {
+    return { exists: false, path: ENV_FILE_PATH, env: null };
+  }
   try {
-    const envPath = path.join(process.cwd(), '.duos-env.json');
-    if (!fs.existsSync(envPath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(envPath, 'utf8')) as DuosRuntimeEnv;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
+    const raw = fs.readFileSync(ENV_FILE_PATH, 'utf8');
+    if (raw.charCodeAt(0) === 0xfeff) {
+      return {
+        exists: true,
+        path: ENV_FILE_PATH,
+        env: null,
+        error: `Invalid ${ENV_FILE_PATH}: file starts with a UTF-8 BOM. Re-save as UTF-8 (without BOM) or re-run scripts/install-windows.ps1.`,
+      };
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        exists: true,
+        path: ENV_FILE_PATH,
+        env: null,
+        error: `Invalid ${ENV_FILE_PATH}: expected a JSON object.`,
+      };
+    }
+    return { exists: true, path: ENV_FILE_PATH, env: parsed as DuosRuntimeEnv };
+  } catch (err) {
+    return {
+      exists: true,
+      path: ENV_FILE_PATH,
+      env: null,
+      error: `Failed to parse ${ENV_FILE_PATH}: ${(err as Error).message}`,
+    };
   }
 }
 
@@ -74,59 +111,126 @@ interface ResolvedExecContext {
   bigCoreGcc: string;
   littleCoreGcc: string;
   sdcc: string;
+  configPath: string;
+  configSource: string;
+  configError?: string;
 }
 
-async function resolveExecContext(): Promise<ResolvedExecContext> {
-  const fileEnv = readDuosEnvFile();
-  const sdkDir = process.env.MILKV_DUO_SDK?.trim() || fileEnv.sdkDir?.trim() || '';
-  const bigCoreGcc = sanitizePosixPath(fileEnv.bigCoreGcc) || 'riscv64-unknown-linux-musl-gcc';
-  const littleCoreGcc = sanitizePosixPath(fileEnv.littleCoreGcc) || 'riscv64-unknown-elf-gcc';
-  const sdcc = sanitizePosixPath(fileEnv.sdcc) || 'sdcc';
+function resolveExecContext(): ResolvedExecContext {
+  const cfg = readDuosEnvFile();
+  const errors: string[] = [];
 
-  if (process.platform !== 'win32') {
+  if (cfg.exists && cfg.error) {
+    console.error(`[toolchain] ${cfg.error}`);
     return {
-      backend: 'native-linux',
+      backend: process.platform === 'win32' ? 'native-win32' : 'native-linux',
       wslDistro: '',
-      sdkDir,
-      bigCoreGcc,
-      littleCoreGcc,
-      sdcc,
+      sdkDir: '',
+      bigCoreGcc: '',
+      littleCoreGcc: '',
+      sdcc: '',
+      configPath: cfg.path,
+      configSource: cfg.path,
+      configError: cfg.error,
     };
   }
 
-  let wslDistro = sanitizeDistro(process.env.DUOS_WSL_DISTRO || fileEnv.wslDistro);
-  if (!wslDistro && fileEnv.execBackend !== 'native-win32') {
-    try {
-      const { stdout } = await execFileAsync('wsl.exe', ['-l', '-q'], { timeout: 3000 });
-      const distros = stdout
-        .replace(/\0/g, '')
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter((s) => s && VALID_DISTRO_RE.test(s));
-      wslDistro = distros.find((d) => /^Ubuntu/i.test(d)) || distros[0] || '';
-    } catch {
-      wslDistro = '';
+  if (cfg.exists && cfg.env) {
+    const fileEnv = cfg.env;
+    const rawSdk = process.env.MILKV_DUO_SDK?.trim() || fileEnv.sdkDir?.trim() || '';
+    const sdkDir = rawSdk ? sanitizePosixPath(rawSdk) : '';
+    if (rawSdk && !sdkDir) {
+      errors.push(`Invalid sdkDir "${rawSdk}" in ${cfg.path} (expected absolute POSIX path).`);
     }
-  }
 
-  if (wslDistro) {
+    const rawBig = String(fileEnv.bigCoreGcc ?? '').trim();
+    const bigCoreGcc = sanitizePosixPath(rawBig);
+    if (!bigCoreGcc) {
+      errors.push(`Missing or invalid bigCoreGcc "${rawBig}" in ${cfg.path} (expected absolute POSIX path).`);
+    }
+
+    const rawLittle = String(fileEnv.littleCoreGcc ?? '').trim();
+    const littleCoreGcc = sanitizePosixPath(rawLittle);
+    if (!littleCoreGcc) {
+      errors.push(`Missing or invalid littleCoreGcc "${rawLittle}" in ${cfg.path} (expected absolute POSIX path).`);
+    }
+
+    const rawSdcc = String(fileEnv.sdcc ?? '').trim();
+    const sdcc = sanitizePosixPath(rawSdcc);
+    if (!sdcc) {
+      errors.push(`Missing or invalid sdcc "${rawSdcc}" in ${cfg.path} (expected absolute POSIX path).`);
+    }
+
+    let backend: ExecBackend = process.platform === 'win32' ? 'native-win32' : 'native-linux';
+    let wslDistro = '';
+
+    if (process.platform === 'win32') {
+      if (fileEnv.execBackend === 'native-win32') {
+        backend = 'native-win32';
+      } else {
+        const rawDistro = process.env.DUOS_WSL_DISTRO || fileEnv.wslDistro;
+        wslDistro = sanitizeDistro(rawDistro);
+        if (!wslDistro) {
+          errors.push(`Missing or invalid wslDistro "${String(rawDistro ?? '').trim()}" in ${cfg.path}.`);
+          backend = 'native-win32';
+        } else {
+          backend = 'wsl2';
+        }
+      }
+    }
+
+    const configError = errors.length > 0 ? errors.join(' ') : undefined;
+    if (configError) {
+      console.error(`[toolchain] ${configError}`);
+    }
+
     return {
-      backend: 'wsl2',
+      backend,
       wslDistro,
       sdkDir,
       bigCoreGcc,
       littleCoreGcc,
       sdcc,
+      configPath: cfg.path,
+      configSource: cfg.path,
+      configError,
     };
   }
 
+  // No .duos-env.json at the canonical repo root path
+  if (process.platform === 'win32') {
+    const configError = `Missing ${cfg.path}. Run scripts/install-windows.ps1 from the repository root (and start npm run dev from the repository root).`;
+    console.error(`[toolchain] ${configError}`);
+    return {
+      backend: 'native-win32',
+      wslDistro: '',
+      sdkDir: '',
+      bigCoreGcc: '',
+      littleCoreGcc: '',
+      sdcc: '',
+      configPath: cfg.path,
+      configSource: 'missing',
+      configError,
+    };
+  }
+
+  const rawSdk = process.env.MILKV_DUO_SDK?.trim() || '';
+  const sdkDir = rawSdk ? sanitizePosixPath(rawSdk) : '';
+  const configError =
+    rawSdk && !sdkDir
+      ? `Invalid MILKV_DUO_SDK "${rawSdk}" (expected absolute POSIX path).`
+      : undefined;
+
   return {
-    backend: 'native-win32',
+    backend: 'native-linux',
     wslDistro: '',
     sdkDir,
-    bigCoreGcc,
-    littleCoreGcc,
-    sdcc,
+    bigCoreGcc: 'riscv64-unknown-linux-musl-gcc',
+    littleCoreGcc: 'riscv64-unknown-elf-gcc',
+    sdcc: 'sdcc',
+    configPath: cfg.path,
+    configSource: 'PATH (no .duos-env.json)',
+    configError,
   };
 }
 
@@ -159,24 +263,20 @@ async function hasHostCommandAsync(cmd: string): Promise<boolean> {
 }
 
 async function hasLinuxCommandAsync(ctx: ResolvedExecContext, cmdOrPath: string): Promise<boolean> {
-  if (ctx.backend === 'native-win32') return false;
+  if (ctx.backend === 'native-win32' || !cmdOrPath) return false;
   const isAbsPath = cmdOrPath.startsWith('/');
   const checkCmd = isAbsPath ? 'test' : 'which';
   const checkArgs = isAbsPath ? ['-x', cmdOrPath] : [cmdOrPath];
   const wrapped = wrapLinuxCommand(ctx, checkCmd, checkArgs);
   try {
-    await execFileAsync(wrapped.bin, wrapped.args, { timeout: 4000 });
+    await execFileAsync(wrapped.bin, wrapped.args, { timeout: 8000 });
     return true;
   } catch {
     return false;
   }
 }
 
-export async function detectToolchains(force = false): Promise<ToolchainStatus> {
-  if (!force && toolchainCache && Date.now() - toolchainCache.ts < TOOLCHAIN_CACHE_TTL_MS) {
-    return toolchainCache.data;
-  }
-  const ctx = await resolveExecContext();
+async function probeToolchains(ctx: ResolvedExecContext): Promise<ToolchainStatus> {
   const [bigCoreGcc, littleCoreGcc, sdcc, ssh, scp, ffprobe] = await Promise.all([
     hasLinuxCommandAsync(ctx, ctx.bigCoreGcc),
     hasLinuxCommandAsync(ctx, ctx.littleCoreGcc),
@@ -195,10 +295,24 @@ export async function detectToolchains(force = false): Promise<ToolchainStatus> 
     execBackend: ctx.backend,
     wslDistro: ctx.wslDistro,
     sdkDir: ctx.sdkDir,
+    configPath: ctx.configPath,
+    configSource: ctx.configSource,
+    configError: ctx.configError,
+    bigCoreGccPath: ctx.bigCoreGcc,
+    littleCoreGccPath: ctx.littleCoreGcc,
+    sdccPath: ctx.sdcc,
     checkedAt: new Date().toISOString(),
   };
   toolchainCache = { ts: Date.now(), data };
   return data;
+}
+
+export async function detectToolchains(force = false): Promise<ToolchainStatus> {
+  if (!force && toolchainCache && Date.now() - toolchainCache.ts < TOOLCHAIN_CACHE_TTL_MS) {
+    return toolchainCache.data;
+  }
+  const ctx = resolveExecContext();
+  return probeToolchains(ctx);
 }
 
 export function getCachedToolchains(): ToolchainStatus {
@@ -213,6 +327,11 @@ export function getCachedToolchains(): ToolchainStatus {
       execBackend: process.platform === 'win32' ? 'native-win32' : 'native-linux',
       wslDistro: '',
       sdkDir: '',
+      configPath: ENV_FILE_PATH,
+      configSource: 'uninitialized',
+      bigCoreGccPath: '',
+      littleCoreGccPath: '',
+      sdccPath: '',
       checkedAt: new Date(0).toISOString(),
     }
   );
@@ -415,16 +534,29 @@ export async function runProjectBuild(
   const buildDir = path.join(projectDir, 'build');
   fs.mkdirSync(buildDir, { recursive: true });
 
-  const ctx = await resolveExecContext();
-  const toolchains = await detectToolchains(true);
+  const ctx = resolveExecContext();
   const artifacts: BuildResult['artifacts'] = [];
   const targets: EditorMode[] =
     target === 'all' ? ['big_core', 'little_core', 'mcu_8051'] : [target];
 
   push(
     'INFO',
-    `Starting real build for target=${target} in ./projects/${slug}/ (backend=${ctx.backend}${ctx.wslDistro ? `, distro=${ctx.wslDistro}` : ''})`
+    `Starting real build for target=${target} in ./projects/${slug}/ (backend=${ctx.backend}${ctx.wslDistro ? `, distro=${ctx.wslDistro}` : ''}, config=${ctx.configSource})`
   );
+
+  if (ctx.configError) {
+    push('ERROR', ctx.configError);
+    const durationMs = Date.now() - start;
+    fs.writeFileSync(
+      path.join(buildDir, 'build.log'),
+      logs.map((l) => `[${l.timestamp}] [${l.level}] ${l.text}`).join('\n'),
+      'utf8'
+    );
+    recordBuild({ projectSlug: slug, target, mode: 'check_failed', success: false, durationMs, artifactPath: '' });
+    return { success: false, mode: 'check_failed', target, artifacts, durationMs, logs, error: ctx.configError };
+  }
+
+  const toolchains = await probeToolchains(ctx);
 
   // Step 1: Validate pinmux shell script with real sh -n (native Linux or on-demand WSL 2)
   const pinmuxSh = path.join(projectDir, 'src', 'big_core', 'pinmux_setup.sh');
@@ -463,8 +595,8 @@ export async function runProjectBuild(
       if (!toolchains.bigCoreGcc) {
         buildError =
           ctx.backend === 'native-win32'
-            ? 'Missing WSL 2 distro for Linux RISC-V toolchain. Run scripts/install-windows.ps1 to set up Milk-V Duo SDK V2 inside WSL 2.'
-            : 'Missing cross-compiler "riscv64-unknown-linux-musl-gcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows) and verify MILKV_DUO_SDK.';
+            ? `Missing WSL 2 backend (check ${ctx.configPath}). Run scripts/install-windows.ps1 to configure Milk-V Duo SDK V2.`
+            : `Missing cross-compiler "${ctx.bigCoreGcc}" (source: ${ctx.configSource}). Run scripts/install-linux.sh or scripts/install-windows.ps1.`;
         push('ERROR', buildError);
         break;
       }
@@ -519,8 +651,8 @@ export async function runProjectBuild(
       if (!toolchains.littleCoreGcc) {
         buildError =
           ctx.backend === 'native-win32'
-            ? 'Missing WSL 2 distro for RISC-V FreeRTOS toolchain. Run scripts/install-windows.ps1 first.'
-            : 'Missing cross-compiler "riscv64-unknown-elf-gcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows).';
+            ? `Missing WSL 2 backend (check ${ctx.configPath}). Run scripts/install-windows.ps1 first.`
+            : `Missing cross-compiler "${ctx.littleCoreGcc}" (source: ${ctx.configSource}). Run scripts/install-linux.sh or scripts/install-windows.ps1.`;
         push('ERROR', buildError);
         break;
       }
@@ -549,8 +681,8 @@ export async function runProjectBuild(
       if (!toolchains.sdcc) {
         buildError =
           ctx.backend === 'native-win32'
-            ? 'Missing WSL 2 distro for SDCC compiler. Run scripts/install-windows.ps1 first.'
-            : 'Missing compiler "sdcc". Run scripts/install-linux.sh (or scripts/install-windows.ps1 on Windows).';
+            ? `Missing WSL 2 backend (check ${ctx.configPath}). Run scripts/install-windows.ps1 first.`
+            : `Missing compiler "${ctx.sdcc}" (source: ${ctx.configSource}). Run scripts/install-linux.sh or scripts/install-windows.ps1.`;
         push('ERROR', buildError);
         break;
       }
