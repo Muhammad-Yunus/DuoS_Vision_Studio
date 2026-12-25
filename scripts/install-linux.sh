@@ -418,16 +418,26 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
     run_cmd ln -sfn "${HOST_TOOLS_DIR}" "${SDK_DIR}/host-tools"
   fi
 
-  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + tdl_sdk) when missing
+  # Compile real Milk-V Duo S SDK V2 libraries (cvi_mpi + cvitek_tpu_sdk + tdl_sdk) when missing
+  TPU_SDK_DIR="${SDK_DIR}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk"
   has_cvi_libs=0
+  has_tpu_sdk=0
   has_tdl_libs=0
+  TDL_LIB_DIR=""
   [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]] && has_cvi_libs=1
-  [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]] && has_tdl_libs=1
+  [[ -f "${TPU_SDK_DIR}/lib/libcviruntime.so" || -f "${TPU_SDK_DIR}/lib/libcviruntime.a" ]] && has_tpu_sdk=1
+  if [[ -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.a" ]]; then
+    has_tdl_libs=1
+    TDL_LIB_DIR="${SDK_DIR}/tdl_sdk/install/lib"
+  elif [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]]; then
+    has_tdl_libs=1
+    TDL_LIB_DIR="${SDK_DIR}/tdl_sdk/lib"
+  fi
 
   if [[ "${SKIP_SDK_BUILD}" -eq 1 ]]; then
     log "INFO" "Skipping Milk-V Duo S SDK V2 build (--skip-sdk-build)."
-  elif [[ "${has_cvi_libs}" -eq 1 && "${has_tdl_libs}" -eq 1 ]]; then
-    log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi/lib & tdl_sdk/lib)."
+  elif [[ "${has_cvi_libs}" -eq 1 && "${has_tpu_sdk}" -eq 1 && "${has_tdl_libs}" -eq 1 ]]; then
+    log "OK" "Milk-V Duo S SDK V2 libraries already built (cvi_mpi, cvitek_tpu_sdk & tdl_sdk)."
   elif [[ -z "${BIG_CORE_CC}" || -z "${LITTLE_CORE_CC}" ]]; then
     log "WARN" "Skipping SDK V2 build because RISC-V cross-compilers are missing."
   elif [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
@@ -448,18 +458,20 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
       log "OK" "Milk-V Duo S full OS build_all completed."
     fi
   else
-    log "INFO" "Building modular Milk-V Duo S SDK V2 libraries only (cvi_mpi + tdl_sdk; skipping U-Boot/Linux/Buildroot rootfs)."
+    log "INFO" "Building modular Milk-V Duo S SDK V2 libraries only (cvi_mpi + cvitek_tpu_sdk + tdl_sdk; skipping U-Boot/Linux/Buildroot rootfs)."
     log "INFO" "Tip: pass --build-full-os if you also want a full SD card OS image."
     extra_path="$(dirname "${BIG_CORE_CC}"):$(dirname "${LITTLE_CORE_CC}")"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_tdl_sdk"
+      log "DRY-RUN" "cd ${SDK_DIR} && source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd && build_middleware && build_tpu_sdk && build_tdl_sdk"
     else
       [[ -t 1 ]] && stty onlcr 2>/dev/null || true
       if ! bash -eo pipefail -c '
         cd "$1"
         export PATH="$2:$PATH"
         need_cvi="$3"
-        need_tdl="$4"
+        need_tpu="$4"
+        need_tdl="$5"
+        tpu_sdk_dir="$6"
         set +u
         source build/envsetup_milkv.sh milkv-duos-musl-riscv64-sd
         if [[ "$need_cvi" -eq 1 ]]; then
@@ -471,6 +483,31 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
           echo "[INFO] Running modular target: build_middleware"
           build_middleware
         fi
+        if [[ "$need_tpu" -eq 1 ]]; then
+          tpu_fn=""
+          for cand in build_tpu_sdk build_tpu_sdk_rel build_cviruntime build_tpu build_mlir; do
+            if declare -F "$cand" >/dev/null 2>&1; then
+              tpu_fn="$cand"
+              break
+            fi
+          done
+          if [[ -n "$tpu_fn" ]]; then
+            echo "[INFO] Running modular target: $tpu_fn"
+            "$tpu_fn"
+          elif [[ -x "$1/cviruntime/build_tpu_sdk.sh" ]]; then
+            echo "[INFO] Running TPU SDK helper script: cviruntime/build_tpu_sdk.sh"
+            (cd "$1/cviruntime" && ./build_tpu_sdk.sh)
+          else
+            echo "[ERROR] No TPU SDK build function found in envsetup_milkv.sh (needed for $tpu_sdk_dir)." >&2
+            echo "[ERROR] Available build_* functions:" >&2
+            declare -F | awk "{print \$3}" | grep "^build_" >&2 || true
+            exit 22
+          fi
+          if [[ ! -d "$tpu_sdk_dir" ]]; then
+            echo "[ERROR] TPU SDK build finished, but expected folder is still missing: $tpu_sdk_dir" >&2
+            exit 23
+          fi
+        fi
         if [[ "$need_tdl" -eq 1 ]]; then
           if ! declare -F build_tdl_sdk >/dev/null 2>&1; then
             echo "[ERROR] build_tdl_sdk function not found in envsetup_milkv.sh." >&2
@@ -480,10 +517,10 @@ if [[ "${SKIP_SDK}" -eq 0 ]]; then
           echo "[INFO] Running modular target: build_tdl_sdk"
           build_tdl_sdk
         fi
-      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_tdl_libs))"; then
+      ' _ "${SDK_DIR}" "${extra_path}" "$((1 - has_cvi_libs))" "$((1 - has_tpu_sdk))" "$((1 - has_tdl_libs))" "${TPU_SDK_DIR}"; then
         [[ -t 1 ]] && stty onlcr 2>/dev/null || true
-        log "ERROR" "Modular SDK library build failed (build_middleware / build_tdl_sdk)."
-        log "ERROR" "If this SDK revision requires kernel/osdrv prerequisites before middleware, re-run with --build-full-os (or pass --skip-sdk-build to finish toolchain setup only)."
+        log "ERROR" "Modular SDK library build failed (build_middleware / TPU SDK / build_tdl_sdk)."
+        log "ERROR" "If this SDK revision requires kernel/osdrv prerequisites before TPU/TDL, re-run with --build-full-os (or pass --skip-sdk-build to finish toolchain setup only)."
         exit 1
       fi
       [[ -t 1 ]] && stty onlcr 2>/dev/null || true
@@ -554,10 +591,18 @@ if [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys
 else
   log "WARN" "  CVI MPI Libs  : NOT BUILT YET (${SDK_DIR}/cvi_mpi/lib)"
 fi
-if [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]]; then
+TPU_SDK_CHECK="${SDK_DIR}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk/lib"
+if [[ -f "${TPU_SDK_CHECK}/libcviruntime.so" || -f "${TPU_SDK_CHECK}/libcviruntime.a" ]]; then
+  log "OK" "  TPU SDK Libs  : Built (${TPU_SDK_CHECK})"
+else
+  log "WARN" "  TPU SDK Libs  : NOT BUILT YET (${TPU_SDK_CHECK})"
+fi
+if [[ -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/install/lib/libcvi_tdl.a" ]]; then
+  log "OK" "  TDL SDK Libs  : Built (${SDK_DIR}/tdl_sdk/install/lib)"
+elif [[ -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.so" || -f "${SDK_DIR}/tdl_sdk/lib/libcvi_tdl.a" ]]; then
   log "OK" "  TDL SDK Libs  : Built (${SDK_DIR}/tdl_sdk/lib)"
 else
-  log "WARN" "  TDL SDK Libs  : NOT BUILT YET (${SDK_DIR}/tdl_sdk/lib)"
+  log "WARN" "  TDL SDK Libs  : NOT BUILT YET (${SDK_DIR}/tdl_sdk/install/lib)"
 fi
 log "INFO" "================================================================="
 log "OK" "Linux/WSL setup completed."

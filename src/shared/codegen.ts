@@ -833,7 +833,7 @@ if(NOT DEFINED ENV{MILKV_DUO_SDK})
 endif()
 
 set(CVI_SDK_DIR "$ENV{MILKV_DUO_SDK}/cvi_mpi" CACHE PATH "Sophgo CVI Media SDK V2")
-${tpuNode ? 'set(TDL_SDK_DIR "$ENV{MILKV_DUO_SDK}/tdl_sdk" CACHE PATH "Sophgo TDL SDK")' : ''}
+${tpuNode ? 'set(TDL_SDK_DIR "$ENV{MILKV_DUO_SDK}/tdl_sdk" CACHE PATH "Sophgo TDL SDK")\nset(TPU_SDK_DIR "$ENV{MILKV_DUO_SDK}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk" CACHE PATH "Sophgo TPU Runtime SDK")' : ''}
 
 include_directories(
   \${CVI_SDK_DIR}/include
@@ -844,7 +844,7 @@ ${tpuNode ? '  ${TDL_SDK_DIR}/include' : ''}
 
 link_directories(
   \${CVI_SDK_DIR}/lib
-${tpuNode ? '  ${TDL_SDK_DIR}/lib' : ''}
+${tpuNode ? '  ${TDL_SDK_DIR}/install/lib\n  ${TDL_SDK_DIR}/lib\n  ${TPU_SDK_DIR}/lib' : ''}
 )
 
 add_executable(duos_vision_app main.c)

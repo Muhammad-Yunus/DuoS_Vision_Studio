@@ -622,7 +622,12 @@ export async function runProjectBuild(
           const cviIspIncludeDir = path.posix.join(safeSdk, 'cvi_mpi/include/isp/cv181x');
           const cviLibDir = path.posix.join(safeSdk, 'cvi_mpi/lib');
           const tdlIncludeDir = path.posix.join(safeSdk, 'tdl_sdk/include');
-          const tdlLibDir = path.posix.join(safeSdk, 'tdl_sdk/lib');
+          const tdlInstallLibDir = path.posix.join(safeSdk, 'tdl_sdk/install/lib');
+          const tdlLegacyLibDir = path.posix.join(safeSdk, 'tdl_sdk/lib');
+          const tpuLibDir = path.posix.join(
+            safeSdk,
+            'install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk/lib'
+          );
           const expectedSysHeader = path.posix.join(cviIncludeDir, 'cvi_sys.h');
 
           const checkHeader = wrapLinuxCommand(ctx, 'test', ['-f', expectedSysHeader]);
@@ -648,17 +653,34 @@ export async function runProjectBuild(
             break;
           }
 
+          let resolvedTdlLibDir = '';
           if (usesTdl) {
             const checkTdlLibs = wrapLinuxCommand(ctx, 'bash', [
               '-c',
-              'test -f "$1/libcvi_tdl.so" -o -f "$1/libcvi_tdl.a"',
+              'if [ -f "$1/libcvi_tdl.so" -o -f "$1/libcvi_tdl.a" ]; then echo "$1"; elif [ -f "$2/libcvi_tdl.so" -o -f "$2/libcvi_tdl.a" ]; then echo "$2"; else exit 1; fi',
               '_',
-              tdlLibDir,
+              tdlInstallLibDir,
+              tdlLegacyLibDir,
             ]);
             try {
-              await execFileAsync(checkTdlLibs.bin, checkTdlLibs.args, { timeout: 8000 });
+              const { stdout } = await execFileAsync(checkTdlLibs.bin, checkTdlLibs.args, { timeout: 8000 });
+              resolvedTdlLibDir = stdout.trim();
             } catch {
-              buildError = `Missing compiled TDL SDK libraries in "${tdlLibDir}" (expected libcvi_tdl.so / libcvi_tdl.a, required by #include "cvi_tdl.h"). Build the real TDL/TPU SDK inside "${safeSdk}" first.`;
+              buildError = `Missing compiled TDL SDK libraries in "${tdlInstallLibDir}" (or "${tdlLegacyLibDir}"). Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk + tdl_sdk.`;
+              push('ERROR', buildError);
+              break;
+            }
+
+            const checkTpuLibs = wrapLinuxCommand(ctx, 'bash', [
+              '-c',
+              'test -f "$1/libcviruntime.so" -o -f "$1/libcviruntime.a"',
+              '_',
+              tpuLibDir,
+            ]);
+            try {
+              await execFileAsync(checkTpuLibs.bin, checkTpuLibs.args, { timeout: 8000 });
+            } catch {
+              buildError = `Missing compiled TPU runtime library (libcviruntime.so / .a) in "${tpuLibDir}". Re-run scripts/install-windows.ps1 to build cvitek_tpu_sdk.`;
               push('ERROR', buildError);
               break;
             }
@@ -680,7 +702,8 @@ export async function runProjectBuild(
           if (usesTdl) {
             args.push(
               `-I${tdlIncludeDir}`,
-              `-L${tdlLibDir}`,
+              `-L${resolvedTdlLibDir}`,
+              `-L${tpuLibDir}`,
               '-lcvi_tdl',
               '-lcviruntime'
             );

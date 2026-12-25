@@ -10,6 +10,7 @@ endif()
 
 set(CVI_SDK_DIR "$ENV{MILKV_DUO_SDK}/cvi_mpi" CACHE PATH "Sophgo CVI Media SDK V2")
 set(TDL_SDK_DIR "$ENV{MILKV_DUO_SDK}/tdl_sdk" CACHE PATH "Sophgo TDL SDK")
+set(TPU_SDK_DIR "$ENV{MILKV_DUO_SDK}/install/soc_sg2000_milkv_duos_musl_riscv64_sd/tpu_musl_riscv64/cvitek_tpu_sdk" CACHE PATH "Sophgo TPU Runtime SDK")
 
 include_directories(
   ${CVI_SDK_DIR}/include
@@ -20,7 +21,9 @@ include_directories(
 
 link_directories(
   ${CVI_SDK_DIR}/lib
+  ${TDL_SDK_DIR}/install/lib
   ${TDL_SDK_DIR}/lib
+  ${TPU_SDK_DIR}/lib
 )
 
 add_executable(duos_vision_app main.c)
