@@ -179,6 +179,7 @@ function CameraPreviewTab() {
   const [rtspUrl, setRtspUrl] = useState(defaultRtspUrl);
   const [rtspState, setRtspState] = useState<'idle' | 'connecting' | 'live' | 'reconnecting' | 'offline'>('idle');
   const [rtspDetail, setRtspDetail] = useState<string>('');
+  const [hasVideoFrame, setHasVideoFrame] = useState(false);
   const [liveFps, setLiveFps] = useState<number | null>(null);
   const [liveRes, setLiveRes] = useState<string>('');
   const [isExpanded, setIsExpanded] = useState(false);
@@ -223,6 +224,7 @@ function CameraPreviewTab() {
     if (expandedVideoRef.current) {
       expandedVideoRef.current.srcObject = null;
     }
+    setHasVideoFrame(false);
     setLiveFps(null);
     setLiveRes('');
 
@@ -258,7 +260,7 @@ function CameraPreviewTab() {
   // Measure real decoded FPS from the active <video> element
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || rtspState !== 'live') {
+    if (!video || !hasVideoFrame) {
       setLiveFps(null);
       return;
     }
@@ -313,7 +315,7 @@ function CameraPreviewTab() {
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [rtspState]);
+  }, [hasVideoFrame]);
 
   useEffect(() => {
     const onUnload = () => {
@@ -430,11 +432,9 @@ function CameraPreviewTab() {
           const st = pc.connectionState;
           if (st === 'connected') {
             retryCountRef.current = 0;
-            setRtspState('live');
-            setRtspDetail(
-              `${probeData.codec?.toUpperCase() ?? 'H264'}${probeData.resolution ? ` ${probeData.resolution}` : ''} · WebRTC`
-            );
+            setRtspDetail('WebRTC connected — waiting for first H.264 keyframe...');
           } else if ((st === 'disconnected' || st === 'failed') && wantConnectedRef.current) {
+            setHasVideoFrame(false);
             if (retryCountRef.current < 3) {
               const delayMs = [1500, 3000, 5000][retryCountRef.current] ?? 5000;
               retryCountRef.current += 1;
@@ -516,17 +516,47 @@ function CameraPreviewTab() {
           sdp: answerData.sdp,
         });
 
-        setRtspState('live');
-        setRtspDetail(
-          `${probeData.codec?.toUpperCase() ?? 'H264'}${probeData.resolution ? ` ${probeData.resolution}` : ''} · WebRTC`
-        );
+        setRtspState('connecting');
+        setRtspDetail('ICE connected — waiting for H.264 keyframe...');
         pushConsoleLog({
-          id: `rtsp-${Date.now()}-live`,
+          id: `rtsp-${Date.now()}-neg`,
           timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
           channel: 'build',
-          level: 'OK',
-          text: `WebRTC live connected: ${targetUrl} (${probeData.latencyMs ?? 0}ms${probeData.resolution ? `, ${probeData.resolution}` : ''}).`,
+          level: 'INFO',
+          text: `WebRTC signaling ready for ${targetUrl} (${probeData.latencyMs ?? 0}ms${probeData.resolution ? `, ${probeData.resolution}` : ''}) — waiting for video frames...`,
         });
+
+        // Surface real backend RTP/FFmpeg diagnostics if frames don't arrive within 4s
+        window.setTimeout(async () => {
+          if (pcRef.current !== pc || !wantConnectedRef.current) return;
+          const v = videoRef.current;
+          if (v && v.videoWidth > 0 && v.readyState >= 2) return;
+          try {
+            const stRes = await fetch('/api/stream/webrtc/stats');
+            const stData = (await stRes.json()) as {
+              ingests?: Array<{
+                rtspUrl: string;
+                transport?: string;
+                packetsReceived: number;
+                lastError?: string;
+              }>;
+            };
+            const ing = stData.ingests?.[0];
+            if (ing) {
+              const info = `Waiting for frames (ICE=${pc.iceConnectionState}, RTP=${ing.packetsReceived}, ${ing.transport?.toUpperCase() ?? 'TCP'}${ing.lastError ? `, ${ing.lastError}` : ''})`;
+              setRtspDetail(info);
+              pushConsoleLog({
+                id: `rtsp-${Date.now()}-diag`,
+                timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+                channel: 'build',
+                level: ing.packetsReceived > 0 ? 'INFO' : 'WARN',
+                text: `WebRTC diag: ${info}`,
+              });
+            }
+          } catch {
+            // ignore diagnostic fetch error
+          }
+        }, 4000);
       } catch (err) {
         const msg = (err as Error).message || 'Connection failed';
         stopWebRtcLocal(true);
@@ -607,17 +637,36 @@ function CameraPreviewTab() {
           )}
         </div>
 
-        {/* Video Viewport */}
+        {/* Video Viewport — keep <video> rendered so Chromium never throttles WebRTC decoding */}
         <div className="relative w-full aspect-[16/10] bg-[#0B121B] rounded-md overflow-hidden border border-slate-700/70 flex items-center justify-center">
           <video
             ref={videoRef}
             autoPlay
             playsInline
             muted
-            className={`w-full h-full object-contain bg-black ${rtspState === 'live' ? 'block' : 'hidden'}`}
+            onLoadedData={(e) => {
+              const v = e.currentTarget;
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setLiveRes(`${v.videoWidth}x${v.videoHeight}`);
+              }
+              setHasVideoFrame(true);
+              setRtspState('live');
+              setRtspDetail(`H264${v.videoWidth > 0 ? ` ${v.videoWidth}x${v.videoHeight}` : ''} · WebRTC`);
+            }}
+            onPlaying={(e) => {
+              const v = e.currentTarget;
+              if (v.videoWidth > 0 && v.videoHeight > 0) {
+                setLiveRes(`${v.videoWidth}x${v.videoHeight}`);
+              }
+              setHasVideoFrame(true);
+              setRtspState('live');
+            }}
+            className={`absolute inset-0 w-full h-full object-contain bg-black transition-opacity ${
+              hasVideoFrame ? 'opacity-100' : 'opacity-0'
+            }`}
           />
-          {rtspState !== 'live' && (
-            <div className="flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
+          {!hasVideoFrame && (
+            <div className="relative z-10 flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
               <CameraOffRegular className="w-7 h-7 text-slate-600" />
               <span className="text-[11px] font-medium text-slate-400">
                 {rtspState === 'connecting' || rtspState === 'reconnecting'
@@ -640,7 +689,7 @@ function CameraPreviewTab() {
         />
 
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          {rtspState === 'live' || rtspState === 'reconnecting' ? (
+          {rtspState === 'live' || rtspState === 'connecting' || rtspState === 'reconnecting' ? (
             <button
               type="button"
               onClick={handleDisconnectRtsp}
@@ -652,12 +701,11 @@ function CameraPreviewTab() {
           ) : (
             <button
               type="button"
-              disabled={rtspState === 'connecting'}
               onClick={() => void handleConnectRtsp()}
-              className="h-8 px-3.5 rounded-md bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+              className="h-8 px-3.5 rounded-md bg-[#15803D] hover:bg-[#166534] text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
             >
               <LiveRegular className="w-3.5 h-3.5" />
-              <span>{rtspState === 'connecting' ? 'Connecting...' : 'Connect RTSP'}</span>
+              <span>Connect RTSP</span>
             </button>
           )}
           <span className="text-[11px] font-mono tabular-nums text-slate-300 shrink-0">

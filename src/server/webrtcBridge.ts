@@ -25,6 +25,7 @@ interface RtspIngest {
   stopped: boolean;
   packetsReceived: number;
   lastPacketAt: number;
+  transport: 'tcp' | 'udp';
   lastError?: string;
 }
 
@@ -120,8 +121,7 @@ function startFfmpegForIngest(ingest: RtspIngest) {
   const args = [
     '-hide_banner',
     '-loglevel', 'warning',
-    '-rtsp_transport', 'tcp',
-    '-rw_timeout', '5000000',
+    '-rtsp_transport', ingest.transport,
     '-fflags', '+nobuffer+discardcorrupt',
     '-flags', 'low_delay',
     '-analyzeduration', '500000',
@@ -136,7 +136,10 @@ function startFfmpegForIngest(ingest: RtspIngest) {
     `rtp://127.0.0.1:${ingest.udpPort}?pkt_size=1200`,
   ];
 
-  log('INFO', `Starting FFmpeg H.264 passthrough for ${ingest.rtspUrl} -> 127.0.0.1:${ingest.udpPort}`);
+  log(
+    'INFO',
+    `Starting FFmpeg H.264 passthrough (${ingest.transport.toUpperCase()}) for ${ingest.rtspUrl} -> 127.0.0.1:${ingest.udpPort}`
+  );
   const proc = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
   ingest.ffmpeg = proc;
 
@@ -145,8 +148,7 @@ function startFfmpegForIngest(ingest: RtspIngest) {
     if (!text) return;
     const firstLine = text.split(/\r?\n/)[0];
     ingest.lastError = firstLine;
-    // Suppress noisy non-fatal warnings while keeping real errors visible
-    if (/error|failed|refused|timed out|invalid|unrecognized|not found/i.test(text)) {
+    if (/error|failed|refused|timed out|invalid|unrecognized|not found|unsupported/i.test(text)) {
       log('WARN', `ffmpeg(${ingest.rtspUrl}): ${firstLine}`);
     }
   });
@@ -162,13 +164,22 @@ function startFfmpegForIngest(ingest: RtspIngest) {
     }
     if (ingest.stopped) return;
 
-    log('WARN', `ffmpeg exited for ${ingest.rtspUrl} (code=${code}, signal=${signal})`);
+    log(
+      'WARN',
+      `ffmpeg exited for ${ingest.rtspUrl} (transport=${ingest.transport}, code=${code}, signal=${signal}, packets=${ingest.packetsReceived}${ingest.lastError ? `, err="${ingest.lastError}"` : ''})`
+    );
 
-    // Restart automatically with capped backoff while at least one viewer is subscribed
+    // If TCP yielded zero packets, try UDP once for embedded RTSP servers that prefer UDP
     if (ingest.subscribers.size > 0 && ingest.restartCount < MAX_FFMPEG_RESTARTS) {
+      if (ingest.packetsReceived === 0 && ingest.transport === 'tcp') {
+        ingest.transport = 'udp';
+      }
       const delayMs = FFMPEG_RESTART_BASE_MS * Math.pow(2, ingest.restartCount);
       ingest.restartCount += 1;
-      log('INFO', `Restarting ffmpeg for ${ingest.rtspUrl} in ${delayMs}ms (attempt ${ingest.restartCount}/${MAX_FFMPEG_RESTARTS})`);
+      log(
+        'INFO',
+        `Restarting ffmpeg (${ingest.transport.toUpperCase()}) for ${ingest.rtspUrl} in ${delayMs}ms (attempt ${ingest.restartCount}/${MAX_FFMPEG_RESTARTS})`
+      );
       ingest.restartTimer = setTimeout(() => {
         ingest.restartTimer = null;
         if (!ingest.stopped && ingest.subscribers.size > 0) {
@@ -243,6 +254,7 @@ async function getOrCreateIngest(rtspUrl: string): Promise<RtspIngest> {
     stopped: false,
     packetsReceived: 0,
     lastPacketAt: 0,
+    transport: 'tcp',
   };
 
   udp.on('message', (msg) => {
@@ -255,6 +267,7 @@ async function getOrCreateIngest(rtspUrl: string): Promise<RtspIngest> {
     }
     if (ingest.packetsReceived === 0) {
       ingest.restartCount = 0;
+      log('INFO', `First RTP packet received from ${rtspUrl} (pt=${packet.header.payloadType}, len=${msg.length})`);
     }
     ingest.packetsReceived += 1;
     ingest.lastPacketAt = Date.now();
@@ -373,6 +386,8 @@ export async function createWebRtcAnswer(params: {
       ],
     },
     iceServers: [],
+    // Required so localhost browsers can establish ICE over UDP loopback even with mDNS candidates
+    iceAdditionalHostAddresses: ['127.0.0.1'],
   });
 
   const track = new MediaStreamTrack({ kind: 'video' });
@@ -413,9 +428,14 @@ export async function createWebRtcAnswer(params: {
     ingest.subscribers.add(track);
 
     pc.connectionStateChange.subscribe((state) => {
+      log('INFO', `Session ${sessionId} connectionState=${state} (packets=${ingest.packetsReceived})`);
       if (state === 'closed' || state === 'failed') {
         closeSession(sessionId);
       }
+    });
+
+    pc.iceConnectionStateChange.subscribe((state) => {
+      log('INFO', `Session ${sessionId} iceConnectionState=${state}`);
     });
 
     log('INFO', `Created WebRTC session ${sessionId} for ${valid.url} (viewers=${ingest.subscribers.size})`);
@@ -458,6 +478,7 @@ export function getWebRtcStats() {
     activeIngests: ingestsByUrl.size,
     ingests: Array.from(ingestsByUrl.values()).map((i) => ({
       rtspUrl: i.rtspUrl,
+      transport: i.transport,
       viewers: i.subscribers.size,
       packetsReceived: i.packetsReceived,
       lastPacketAgeMs: i.lastPacketAt ? Date.now() - i.lastPacketAt : null,
