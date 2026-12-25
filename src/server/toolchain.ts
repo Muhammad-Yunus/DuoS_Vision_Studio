@@ -717,8 +717,8 @@ export async function runProjectBuild(
             `-I${cviLinuxIncludeDir}`,
             `-I${cviIspIncludeDir}`,
             `-L${cviLibDir}`,
+            `-Wl,-rpath-link=${cviLibDir}`,
             '-lsys',
-            '-lvb',
             '-lvi',
             '-lisp',
             '-lvpss',
@@ -730,6 +730,8 @@ export async function runProjectBuild(
               `-I${tdlIncludeDir}`,
               `-L${resolvedTdlLibDir}`,
               `-L${tpuLibDir}`,
+              `-Wl,-rpath-link=${resolvedTdlLibDir}`,
+              `-Wl,-rpath-link=${tpuLibDir}`,
               '-lcvi_tdl',
               '-lcviruntime'
             );

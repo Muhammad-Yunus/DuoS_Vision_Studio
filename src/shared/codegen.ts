@@ -851,7 +851,6 @@ add_executable(duos_vision_app main.c)
 target_compile_options(duos_vision_app PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(duos_vision_app
   sys
-  vb
   vi
   isp
   vpss
