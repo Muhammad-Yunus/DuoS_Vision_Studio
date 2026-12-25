@@ -64,7 +64,7 @@ export function NodeGraphCanvas() {
     if (!focusNodeRequest || !rfRef.current) return;
     const node = nodes.find((n) => n.id === focusNodeRequest.nodeId);
     if (node) {
-      rfRef.current.setCenter(node.position.x + 88, node.position.y + 52, {
+      rfRef.current.setCenter(node.position.x + 96, node.position.y + 64, {
         zoom: 1.05,
         duration: 280,
       });
@@ -127,7 +127,10 @@ export function NodeGraphCanvas() {
         x: event.clientX,
         y: event.clientY,
       });
-      addNodeFromTemplate(typeId, { x: Math.round(pos.x - 88), y: Math.round(pos.y - 40) });
+      addNodeFromTemplate(typeId, {
+        x: Math.round((pos.x - 96) / 16) * 16,
+        y: Math.round((pos.y - 64) / 16) * 16,
+      });
     },
     [addNodeFromTemplate]
   );
@@ -211,8 +214,9 @@ export function NodeGraphCanvas() {
         onPaneClick={() => selectNode(null)}
         minZoom={0.35}
         maxZoom={2.0}
+        nodeOrigin={[0, 0]}
         snapToGrid
-        snapGrid={[10, 10]}
+        snapGrid={[16, 16]}
         deleteKeyCode={['Delete', 'Backspace']}
         className="light bg-white"
         style={{ backgroundColor: '#FFFFFF' }}

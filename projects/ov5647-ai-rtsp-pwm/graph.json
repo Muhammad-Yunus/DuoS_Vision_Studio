@@ -4,8 +4,8 @@
       "id": "Cam_1",
       "type": "schematic",
       "position": {
-        "x": 20,
-        "y": 20
+        "x": 48,
+        "y": 48
       },
       "data": {
         "typeId": "ov5647_cam",
@@ -42,8 +42,8 @@
       "id": "VI_0",
       "type": "schematic",
       "position": {
-        "x": 272,
-        "y": 20
+        "x": 304,
+        "y": 48
       },
       "data": {
         "typeId": "vi_input",
@@ -85,8 +85,8 @@
       "id": "ISP_0",
       "type": "schematic",
       "position": {
-        "x": 524,
-        "y": 20
+        "x": 560,
+        "y": 48
       },
       "data": {
         "typeId": "isp_proc",
@@ -132,8 +132,8 @@
       "id": "VPSS_0",
       "type": "schematic",
       "position": {
-        "x": 776,
-        "y": 20
+        "x": 816,
+        "y": 48
       },
       "data": {
         "typeId": "vpss_proc",
@@ -184,8 +184,8 @@
       "id": "TPU_0",
       "type": "schematic",
       "position": {
-        "x": 272,
-        "y": 200
+        "x": 304,
+        "y": 240
       },
       "data": {
         "typeId": "tpu_model",
@@ -228,8 +228,8 @@
       "id": "NMS_0",
       "type": "schematic",
       "position": {
-        "x": 524,
-        "y": 200
+        "x": 560,
+        "y": 240
       },
       "data": {
         "typeId": "nms_postproc",
@@ -277,8 +277,8 @@
       "id": "OSD_0",
       "type": "schematic",
       "position": {
-        "x": 776,
-        "y": 200
+        "x": 816,
+        "y": 240
       },
       "data": {
         "typeId": "osd_overlay",
@@ -327,8 +327,8 @@
       "id": "VENC_0",
       "type": "schematic",
       "position": {
-        "x": 524,
-        "y": 380
+        "x": 560,
+        "y": 432
       },
       "data": {
         "typeId": "venc_enc",
@@ -372,8 +372,8 @@
       "id": "RTSP_0",
       "type": "schematic",
       "position": {
-        "x": 776,
-        "y": 380
+        "x": 816,
+        "y": 432
       },
       "data": {
         "typeId": "rtsp_server",
@@ -407,8 +407,8 @@
       "id": "IPC_Bridge_0",
       "type": "schematic",
       "position": {
-        "x": 272,
-        "y": 560
+        "x": 304,
+        "y": 624
       },
       "data": {
         "typeId": "mailbox_ipc",
@@ -472,8 +472,8 @@
       "id": "Task_LC_0",
       "type": "schematic",
       "position": {
-        "x": 524,
-        "y": 560
+        "x": 560,
+        "y": 624
       },
       "data": {
         "typeId": "freertos_task",
@@ -522,8 +522,8 @@
       "id": "PWM_0",
       "type": "schematic",
       "position": {
-        "x": 776,
-        "y": 560
+        "x": 816,
+        "y": 624
       },
       "data": {
         "typeId": "pwm_out",
@@ -712,10 +712,5 @@
         "label": "PWM_4"
       }
     }
-  ],
-  "viewport": {
-    "x": 0,
-    "y": 0,
-    "zoom": 0.85
-  }
+  ]
 }

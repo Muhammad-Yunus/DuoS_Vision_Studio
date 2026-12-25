@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDownRegular,
   ChevronUpRegular,
@@ -25,9 +25,16 @@ type SerialApi = {
   removeEventListener?(type: 'disconnect', listener: (ev: Event & { target?: unknown }) => void): void;
 };
 
+const DEFAULT_CONSOLE_HEIGHT = 172;
+const MIN_CONSOLE_HEIGHT = 104;
+const MAX_CONSOLE_HEIGHT = 480;
+
 export function BottomConsole() {
   const [command, setCommand] = useState('');
   const [serialConnected, setSerialConnected] = useState(false);
+  const [consoleHeight, setConsoleHeight] = useState(DEFAULT_CONSOLE_HEIGHT);
+  const [isResizing, setIsResizing] = useState(false);
+  const dragStartRef = useRef<{ y: number; height: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const portRef = useRef<SerialPortLike | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
@@ -180,12 +187,61 @@ export function BottomConsole() {
     }
   };
 
+  const handleResizeStart = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      if (consoleCollapsed) {
+        setConsoleCollapsed(false);
+      }
+      dragStartRef.current = { y: e.clientY, height: consoleCollapsed ? DEFAULT_CONSOLE_HEIGHT : consoleHeight };
+      setIsResizing(true);
+    },
+    [consoleCollapsed, consoleHeight, setConsoleCollapsed]
+  );
+
+  useEffect(() => {
+    if (!isResizing) return;
+    const onMove = (e: MouseEvent) => {
+      if (!dragStartRef.current) return;
+      const delta = dragStartRef.current.y - e.clientY;
+      const next = Math.max(MIN_CONSOLE_HEIGHT, Math.min(MAX_CONSOLE_HEIGHT, dragStartRef.current.height + delta));
+      setConsoleHeight(next);
+    };
+    const onUp = () => {
+      dragStartRef.current = null;
+      setIsResizing(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [isResizing]);
+
   return (
     <section
-      className={`shrink-0 bg-white border-t border-slate-200 flex flex-col transition-all duration-150 ${
-        consoleCollapsed ? 'h-9' : 'h-[164px]'
+      style={{ height: consoleCollapsed ? 36 : consoleHeight }}
+      className={`relative shrink-0 bg-white border-t border-slate-200 flex flex-col ${
+        isResizing ? '' : 'transition-[height] duration-150'
       }`}
     >
+      {/* Top drag-resize handle */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize bottom console dock"
+        title="Drag up/down to resize console (double-click to reset)"
+        onMouseDown={handleResizeStart}
+        onDoubleClick={() => setConsoleHeight(DEFAULT_CONSOLE_HEIGHT)}
+        className={`absolute left-0 right-0 top-0 h-1.5 -translate-y-1/2 z-30 cursor-row-resize transition-colors hover:bg-[#107C41]/60 ${
+          isResizing ? 'bg-[#107C41]' : 'bg-transparent'
+        }`}
+      />
       {/* Console Header Bar */}
       <div className="h-9 shrink-0 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1 h-full">
@@ -231,35 +287,39 @@ export function BottomConsole() {
 
         {/* Right Controls */}
         <div className="flex items-center gap-2 shrink-0 text-[11px]">
-          <button
-            type="button"
-            onClick={() => void (serialConnected ? disconnectSerial() : connectSerial())}
-            className={`h-6 px-2 rounded border flex items-center gap-1 whitespace-nowrap ${
-              serialConnected
-                ? 'bg-[#DCFCE7] border-emerald-400 text-[#064E3B] font-semibold'
-                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            {serialConnected ? (
-              <PlugDisconnectedRegular className="w-3 h-3" />
-            ) : (
-              <PlugConnectedRegular className="w-3 h-3" />
-            )}
-            <span>{serialConnected ? 'Disconnect' : 'Connect Serial'}</span>
-          </button>
+          {consoleTab === 'uart' && (
+            <>
+              <button
+                type="button"
+                onClick={() => void (serialConnected ? disconnectSerial() : connectSerial())}
+                className={`h-6 px-2 rounded border flex items-center gap-1 whitespace-nowrap ${
+                  serialConnected
+                    ? 'bg-[#DCFCE7] border-emerald-400 text-[#064E3B] font-semibold'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                {serialConnected ? (
+                  <PlugDisconnectedRegular className="w-3 h-3" />
+                ) : (
+                  <PlugConnectedRegular className="w-3 h-3" />
+                )}
+                <span>{serialConnected ? 'Disconnect' : 'Connect Serial'}</span>
+              </button>
 
-          <select
-            value={baudRate}
-            disabled={serialConnected}
-            onChange={(e) => setBaudRate(Number(e.target.value))}
-            aria-label="UART Baud Rate"
-            className="h-6 px-2 font-mono text-[10.5px] bg-white border border-slate-300 rounded text-slate-700 outline-none disabled:opacity-60"
-          >
-            <option value={9600}>9600 baud</option>
-            <option value={57600}>57600 baud</option>
-            <option value={115200}>115200 baud</option>
-            <option value={921600}>921600 baud</option>
-          </select>
+              <select
+                value={baudRate}
+                disabled={serialConnected}
+                onChange={(e) => setBaudRate(Number(e.target.value))}
+                aria-label="UART Baud Rate"
+                className="h-6 px-2 font-mono text-[10.5px] bg-white border border-slate-300 rounded text-slate-700 outline-none disabled:opacity-60"
+              >
+                <option value={9600}>9600 baud</option>
+                <option value={57600}>57600 baud</option>
+                <option value={115200}>115200 baud</option>
+                <option value={921600}>921600 baud</option>
+              </select>
+            </>
+          )}
 
           <button
             type="button"

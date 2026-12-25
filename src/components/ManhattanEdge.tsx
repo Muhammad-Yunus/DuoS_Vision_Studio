@@ -16,8 +16,13 @@ type MeasuredStudioNode = StudioNode & {
   measured?: { width?: number; height?: number };
 };
 
+const GRID = 16;
 const DEFAULT_NODE_W = 192;
-const DEFAULT_NODE_H = 108;
+const DEFAULT_NODE_H = 128;
+
+function snap(v: number): number {
+  return Math.round(v / GRID) * GRID;
+}
 
 function getNodeRect(n: MeasuredStudioNode): Rect {
   const w = n.measured?.width ?? DEFAULT_NODE_W;
@@ -88,20 +93,21 @@ function findClearCorridorY(
   rects: Rect[],
   directionBias: 1 | -1
 ): number {
-  if (!hSegHitsAny(preferredY, xA, xB, rects, 10)) {
-    return preferredY;
+  const start = snap(preferredY);
+  if (!hSegHitsAny(start, xA, xB, rects, 6)) {
+    return start;
   }
-  for (let step = 12; step <= 480; step += 12) {
-    const first = preferredY + step * directionBias;
-    if (!hSegHitsAny(first, xA, xB, rects, 10)) return first;
-    const second = preferredY - step * directionBias;
-    if (!hSegHitsAny(second, xA, xB, rects, 10)) return second;
+  for (let step = GRID; step <= 640; step += GRID) {
+    const first = start + step * directionBias;
+    if (!hSegHitsAny(first, xA, xB, rects, 6)) return first;
+    const second = start - step * directionBias;
+    if (!hSegHitsAny(second, xA, xB, rects, 6)) return second;
   }
-  return preferredY;
+  return start;
 }
 
 /**
- * Find a clear vertical gutter X between yA and yB that does not cross any node.
+ * Find a clear vertical gutter X between yA and yB snapped to the 16px grid.
  */
 function findClearGutterX(
   preferredX: number,
@@ -110,16 +116,17 @@ function findClearGutterX(
   rects: Rect[],
   directionBias: 1 | -1
 ): number {
-  if (!vSegHitsAny(preferredX, yA, yB, rects, 8)) {
-    return preferredX;
+  const start = snap(preferredX);
+  if (!vSegHitsAny(start, yA, yB, rects, 6)) {
+    return start;
   }
-  for (let step = 12; step <= 320; step += 12) {
-    const first = preferredX + step * directionBias;
-    if (!vSegHitsAny(first, yA, yB, rects, 8)) return first;
-    const second = preferredX - step * directionBias;
-    if (!vSegHitsAny(second, yA, yB, rects, 8)) return second;
+  for (let step = GRID; step <= 480; step += GRID) {
+    const first = start + step * directionBias;
+    if (!vSegHitsAny(first, yA, yB, rects, 6)) return first;
+    const second = start - step * directionBias;
+    if (!vSegHitsAny(second, yA, yB, rects, 6)) return second;
   }
-  return preferredX;
+  return start;
 }
 
 /**
@@ -141,7 +148,12 @@ function computeSmartManhattanPath(params: {
   targetLane: number;
   corridorLane: number;
 }): { path: string; labelX: number; labelY: number } {
-  const { sx, sy, tx, ty, srcRect, tgtRect, allRects, sourceLane, targetLane, corridorLane } = params;
+  const { srcRect, tgtRect, allRects, sourceLane, targetLane, corridorLane } = params;
+  const sx = snap(params.sx);
+  const sy = snap(params.sy);
+  const tx = snap(params.tx);
+  const ty = snap(params.ty);
+
   const obstacleRects = allRects.filter(
     (r) => r.id !== srcRect?.id && r.id !== tgtRect?.id
   );
@@ -149,34 +161,31 @@ function computeSmartManhattanPath(params: {
   const dy = ty - sy;
 
   // 1. Clean forward routing (target lies to the right of source)
-  if (dx >= 4) {
-    // Straight horizontal wire when ports align closely and path is unobstructed
-    if (Math.abs(dy) <= 3 && !hSegHitsAny(sy, sx + 4, tx - 4, obstacleRects, 4)) {
+  if (dx >= GRID) {
+    // Straight horizontal wire when ports sit on the same grid line and path is unobstructed
+    if (sy === ty && !hSegHitsAny(sy, sx + GRID, tx - GRID, obstacleRects, 4)) {
       return {
         path: buildOrthogonalSvg([
           [sx, sy],
           [tx, sy],
         ]),
-        labelX: Math.round((sx + tx) / 2),
-        labelY: Math.round(sy),
+        labelX: snap((sx + tx) / 2),
+        labelY: sy,
       };
     }
 
-    // Standard 3-segment forward Z-route inside the horizontal gutter
-    const gutterSpan = dx;
-    const minStub = Math.min(14, Math.max(4, Math.floor(gutterSpan / 4)));
-    const centerX = Math.round((sx + tx) / 2);
-    const laneOffset = (sourceLane - targetLane) * 8;
-    const candidateMidX = Math.max(
-      sx + minStub,
-      Math.min(tx - minStub, centerX + laneOffset)
+    // Standard 3-segment forward Z-route snapped squarely inside the horizontal gutter
+    const minStub = GRID;
+    const centerX = snap((sx + tx) / 2);
+    const laneOffset = (sourceLane - targetLane) * GRID;
+    const candidateMidX = snap(
+      Math.max(sx + minStub, Math.min(tx - minStub, centerX + laneOffset))
     );
 
-    // Ensure the vertical segment does not pass through an unrelated node
     if (
       !vSegHitsAny(candidateMidX, sy, ty, obstacleRects, 6) &&
-      !hSegHitsAny(sy, sx + 2, candidateMidX, obstacleRects, 4) &&
-      !hSegHitsAny(ty, candidateMidX, tx - 2, obstacleRects, 4)
+      !hSegHitsAny(sy, sx + 4, candidateMidX, obstacleRects, 4) &&
+      !hSegHitsAny(ty, candidateMidX, tx - 4, obstacleRects, 4)
     ) {
       return {
         path: buildOrthogonalSvg([
@@ -186,16 +195,16 @@ function computeSmartManhattanPath(params: {
           [tx, ty],
         ]),
         labelX: candidateMidX,
-        labelY: Math.round((sy + ty) / 2),
+        labelY: snap((sy + ty) / 2),
       };
     }
 
-    // Forward multi-column jump blocked by an intermediate node: use a clear inter-row corridor
-    const exitX = findClearGutterX(sx + 16 + sourceLane * 14, sy, sy + (dy >= 0 ? 40 : -40), obstacleRects, 1);
-    const entryX = findClearGutterX(tx - 16 - targetLane * 14, ty, sy, obstacleRects, -1);
+    // Forward multi-column jump blocked by an intermediate node: use a clear 16px-snapped corridor
+    const exitX = findClearGutterX(sx + GRID * (1 + sourceLane), sy, sy + (dy >= 0 ? 48 : -48), obstacleRects, 1);
+    const entryX = findClearGutterX(tx - GRID * (1 + targetLane), ty, sy, obstacleRects, -1);
     const baseY = dy >= 0
-      ? (srcRect ? srcRect.bottom + 26 + corridorLane * 16 : sy + 48)
-      : (srcRect ? srcRect.top - 26 - corridorLane * 16 : sy - 48);
+      ? (srcRect ? snap(srcRect.bottom) + GRID * (1 + (corridorLane % 3)) : sy + GRID * 4)
+      : (srcRect ? snap(srcRect.top) - GRID * (1 + (corridorLane % 3)) : sy - GRID * 4);
     const corridorY = findClearCorridorY(baseY, exitX, entryX, allRects, dy >= 0 ? 1 : -1);
 
     return {
@@ -207,25 +216,22 @@ function computeSmartManhattanPath(params: {
         [entryX, ty],
         [tx, ty],
       ]),
-      labelX: Math.round((exitX + entryX) / 2),
+      labelX: snap((exitX + entryX) / 2),
       labelY: corridorY,
     };
   }
 
-  // 2. Wrap-around / backward row-to-row routing (target is left of or below/above source)
+  // 2. Wrap-around / backward row-to-row routing snapped to 16px inter-row corridors
   const goingDown = dy >= 0;
   const dir: 1 | -1 = goingDown ? 1 : -1;
 
-  // Exit cleanly to the right of source with lane separation so parallel outputs never merge
-  const exitPreferred = sx + 14 + sourceLane * 14;
-  // Enter cleanly to the left of target with lane separation
-  const entryPreferred = tx - 16 - targetLane * 14;
+  const exitPreferred = sx + GRID * (1 + Math.min(sourceLane, 2));
+  const entryPreferred = tx - GRID * (1 + Math.min(targetLane, 2));
 
-  // Place horizontal bus strictly in the clear gap immediately below (or above) the source row
-  // rather than blindly midway between Row 2 and Row 4 (which used to slice through Row 3!).
+  const laneStep = (corridorLane % 3) + 1;
   const gapAfterSource = goingDown
-    ? (srcRect ? srcRect.bottom + 22 + corridorLane * 16 : sy + 64)
-    : (srcRect ? srcRect.top - 22 - corridorLane * 16 : sy - 64);
+    ? (srcRect ? snap(srcRect.bottom) + GRID * laneStep : sy + GRID * 4)
+    : (srcRect ? snap(srcRect.top) - GRID * laneStep : sy - GRID * 4);
 
   const minXSpan = Math.min(exitPreferred, entryPreferred);
   const maxXSpan = Math.max(exitPreferred, entryPreferred);
@@ -243,7 +249,7 @@ function computeSmartManhattanPath(params: {
       [entryX, ty],
       [tx, ty],
     ]),
-    labelX: Math.round((exitX + entryX) / 2),
+    labelX: snap((exitX + entryX) / 2),
     labelY: corridorY,
   };
 }

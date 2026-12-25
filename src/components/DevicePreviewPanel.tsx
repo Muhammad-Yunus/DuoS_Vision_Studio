@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowSyncRegular, TableRegular } from '@fluentui/react-icons';
+import { ArrowSyncRegular, ChevronLeftRegular, ChevronRightRegular, TableRegular } from '@fluentui/react-icons';
 import { J3_PINS, J4_PINS, PIN_CATEGORY_META } from '../shared/pinout.ts';
 import { PinDefinition } from '../shared/types.ts';
 import { useStudioStore } from '../store/useStudioStore.ts';
 
 export function DevicePreviewPanel() {
+  const [collapsed, setCollapsed] = useState(false);
   const [hoveredPin, setHoveredPin] = useState<PinDefinition | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -102,11 +103,33 @@ export function DevicePreviewPanel() {
     );
   };
 
+  if (collapsed) {
+    return (
+      <aside className="w-8 shrink-0 bg-white border-r border-slate-200 flex flex-col items-center h-full">
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          title="Expand Device Preview & Pinout Configurator"
+          aria-label="Expand Device Preview & Pinout Configurator"
+          className="w-full h-full flex flex-col items-center justify-center gap-2 hover:bg-[#F0FDF4] text-[#0F172A] hover:text-[#107C41] transition-colors cursor-pointer select-none py-3"
+        >
+          <ChevronRightRegular className="w-3.5 h-3.5 shrink-0" />
+          <span
+            className="text-[10.5px] font-semibold tracking-wide whitespace-nowrap"
+            style={{ writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}
+          >
+            Device Preview &amp; Pinout Configurator
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="w-[248px] shrink-0 bg-white border-r border-slate-200 flex flex-col h-full overflow-hidden">
       {/* Header matching mockup */}
-      <div className="px-3.5 pt-3 pb-1 flex items-center justify-between gap-1">
-        <h2 className="text-[12.5px] font-semibold text-[#0F172A] truncate">
+      <div className="px-3 pt-3 pb-1 flex items-center justify-between gap-1">
+        <h2 className="text-[12px] font-semibold text-[#0F172A] truncate">
           Device Preview &amp; Pinout Configurator
         </h2>
         <div className="flex items-center gap-0.5 shrink-0">
@@ -125,6 +148,15 @@ export function DevicePreviewPanel() {
             className="p-1 rounded text-slate-500 hover:bg-slate-100 hover:text-slate-900"
           >
             <ArrowSyncRegular className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            title="Collapse Device Preview & Pinout Configurator"
+            aria-label="Collapse Device Preview & Pinout Configurator"
+            className="p-1 rounded text-slate-400 hover:bg-slate-100 hover:text-slate-900"
+          >
+            <ChevronLeftRegular className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

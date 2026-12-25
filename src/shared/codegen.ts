@@ -71,70 +71,206 @@ export function generateProjectFiles(
   const ion = calculateIonBudget(nodes);
 
   const camNode = sorted.find((n) => n.data.typeId === 'ov5647_cam');
+  const viNode = sorted.find((n) => n.data.typeId === 'vi_input');
   const ispNode = sorted.find((n) => n.data.typeId === 'isp_proc');
   const vpssNode = sorted.find((n) => n.data.typeId === 'vpss_proc');
   const tpuNode = sorted.find(
     (n) => n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector'
   );
   const nmsNode = sorted.find((n) => n.data.typeId === 'nms_postproc');
+  const trackerNode = sorted.find((n) => n.data.typeId === 'object_tracker');
   const osdNode = sorted.find((n) => n.data.typeId === 'osd_overlay');
   const vencNode = sorted.find((n) => n.data.typeId === 'venc_enc');
   const rtspNode = sorted.find((n) => n.data.typeId === 'rtsp_server');
   const ipcNode = sorted.find((n) => n.data.typeId === 'mailbox_ipc');
   const taskNode = sorted.find((n) => n.data.typeId === 'freertos_task');
   const pwmNode = sorted.find((n) => n.data.typeId === 'pwm_out');
+  const gpioNode = sorted.find((n) => n.data.typeId === 'gpio_pin');
+  const i2cNode = sorted.find((n) => n.data.typeId === 'i2c_master');
+  const spiNode = sorted.find((n) => n.data.typeId === 'spi_master');
+  const uartNode = sorted.find((n) => n.data.typeId === 'uart_comm');
+  const adcNode = sorted.find((n) => n.data.typeId === 'adc_read');
   const mcuNode = sorted.find((n) => n.data.typeId === 'mcu8051_loop');
   const periphNodes = sorted.filter((n) => n.data.category === 'peripherals');
 
-  const camRes = parseRes(camNode?.data.config.resolution, 1920, 1080);
+  const sensorName = escapeCString(String(camNode?.data.config.sensor ?? 'OV5647'));
+  const mipiLanes = Math.max(1, Math.min(4, Number(camNode?.data.config.lanes ?? 2)));
+  const camRes = parseRes(
+    viNode?.data.config.resolution ?? camNode?.data.config.resolution,
+    1920,
+    1080
+  );
+  const viDevId = Math.max(0, Math.min(1, Number(viNode?.data.config.viDevId ?? 0)));
+  const viChnId = Math.max(0, Math.min(1, Number(viNode?.data.config.viChnId ?? 0)));
+  const viMirror = viNode?.data.config.mirror ? 1 : 0;
+  const viFlip = viNode?.data.config.flip ? 1 : 0;
+
   const chn0Res = parseRes(vpssNode?.data.config.chn0Resolution, 640, 640);
   const chn1Res = parseRes(vpssNode?.data.config.chn1Resolution, 1920, 1080);
-  const fps = Math.max(1, Math.min(120, Number(camNode?.data.config.fps ?? 30)));
+  const chn2Enabled = Boolean(vpssNode?.data.config.chn2Enabled);
+  const chn2Res = parseRes(vpssNode?.data.config.chn2Resolution, 640, 360);
+  const chn0FormatRaw = String(vpssNode?.data.config.chn0Format ?? 'RGB_888_PLANAR');
+  const chn1FormatRaw = String(vpssNode?.data.config.chn1Format ?? 'NV21');
+  const chn2FormatRaw = String(vpssNode?.data.config.chn2Format ?? 'NV21');
+  const vpssBindMode = String(vpssNode?.data.config.vpssBindMode ?? 'HW_BIND');
+
+  const mapPixelFormat = (fmt: string, fallback: string) => {
+    switch (fmt.toUpperCase()) {
+      case 'NV21':
+        return 'PIXEL_FORMAT_NV21';
+      case 'NV12':
+        return 'PIXEL_FORMAT_NV12';
+      case 'YUV420P':
+        return 'PIXEL_FORMAT_YUV_PLANAR_420';
+      case 'RGB_888_PLANAR':
+      case 'RGB888_PLANAR':
+        return 'PIXEL_FORMAT_RGB_888_PLANAR';
+      case 'RGB_888':
+      case 'RGB888':
+        return 'PIXEL_FORMAT_RGB_888';
+      case 'ARGB1555':
+      case 'ARGB_1555':
+        return 'PIXEL_FORMAT_ARGB_1555';
+      case 'ARGB8888':
+      case 'ARGB_8888':
+        return 'PIXEL_FORMAT_ARGB_8888';
+      default:
+        return fallback;
+    }
+  };
+
+  const viPixFmt = mapPixelFormat(String(viNode?.data.config.pixelFormat ?? 'NV21'), 'PIXEL_FORMAT_NV21');
+  const chn0PixFmt = mapPixelFormat(chn0FormatRaw, 'PIXEL_FORMAT_RGB_888_PLANAR');
+  const chn1PixFmt = mapPixelFormat(chn1FormatRaw, 'PIXEL_FORMAT_NV21');
+  const chn2PixFmt = mapPixelFormat(chn2FormatRaw, 'PIXEL_FORMAT_NV21');
+  const osdPixFmt = mapPixelFormat(
+    String(osdNode?.data.config.pixelFormat ?? 'ARGB_1555'),
+    'PIXEL_FORMAT_ARGB_1555'
+  );
+  const osdPosition = escapeCString(String(osdNode?.data.config.osdPosition ?? 'TOP_LEFT'));
+  const osdFontSize = Math.max(12, Math.min(48, Number(osdNode?.data.config.osdFontSize ?? 20)));
+  const osdShowBbox =
+    osdNode?.data.config.showBbox === false || osdNode?.data.config.drawBoxes === false ? 0 : 1;
+  const osdShowLabels = osdNode?.data.config.drawLabels === false ? 0 : 1;
+  const osdShowHud =
+    osdNode?.data.config.showFpsHud === false || osdNode?.data.config.drawFps === false ? 0 : 1;
+
+  const ispWdrMode = String(ispNode?.data.config.ispWdrMode ?? (ispNode?.data.config.enableHDR ? '2F_HDR' : 'NONE'));
+  const fps = Math.max(
+    1,
+    Math.min(120, Number(vencNode?.data.config.fps ?? viNode?.data.config.fps ?? camNode?.data.config.fps ?? 30))
+  );
   const codec = vencNode?.data.config.codec ?? 'H.264';
+  const rcMode = vencNode?.data.config.rcMode ?? 'CBR';
+  const vencRes = parseRes(vencNode?.data.config.resolution ?? vpssNode?.data.config.chn1Resolution, chn1Res.w, chn1Res.h);
   const payloadType =
     codec === 'H.265' ? 'PT_H265' : codec === 'MJPEG' ? 'PT_MJPEG' : 'PT_H264';
 
-  const conf = Math.max(0.05, Math.min(0.99, Number(nmsNode?.data.config.confidence ?? tpuNode?.data.config.confidence ?? 0.65)));
-  const iou = Math.max(0.05, Math.min(0.99, Number(nmsNode?.data.config.iouThreshold ?? tpuNode?.data.config.iouThreshold ?? 0.45)));
+  const conf = Math.max(
+    0.05,
+    Math.min(0.99, Number(nmsNode?.data.config.confidence ?? tpuNode?.data.config.confidence ?? 0.65))
+  );
+  const iou = Math.max(
+    0.05,
+    Math.min(0.99, Number(nmsNode?.data.config.iouThreshold ?? tpuNode?.data.config.iouThreshold ?? 0.45))
+  );
+  const maxDetections = Math.max(1, Math.min(300, Number(nmsNode?.data.config.maxDetections ?? 50)));
+  const classAwareNms = nmsNode?.data.config.classAwareNms === false ? 0 : 1;
+  const tpuQuant = escapeCString(String(tpuNode?.data.config.quantization ?? 'INT8'));
+  const tpuInputSize = escapeCString(String(tpuNode?.data.config.inputSize ?? '640x640'));
+  const trackerType = escapeCString(String(trackerNode?.data.config.trackerType ?? 'ByteTrack'));
+  const trackerMaxMissed = Math.max(1, Math.min(300, Number(trackerNode?.data.config.maxMissedFrames ?? 30)));
+  const trackerMinHits = Math.max(1, Math.min(30, Number(trackerNode?.data.config.minTrackHits ?? 3)));
+
   const bitrateKbps = Math.max(128, Math.min(16384, Number(vencNode?.data.config.bitrateKbps ?? 2048)));
   const gop = Math.max(1, Math.min(300, Number(vencNode?.data.config.gop ?? 30)));
   const rtspPort = Math.max(1, Math.min(65535, Number(rtspNode?.data.config.rtspPort ?? 554)));
   const rtspPath = escapeCString(String(rtspNode?.data.config.rtspPath ?? '/live'));
-  const modelPath = escapeCString(String(tpuNode?.data.config.modelPath ?? '/mnt/data/models/yolov8n_int8.cvimodel'));
+  const rtspTransport = escapeCString(String(rtspNode?.data.config.rtspTransport ?? 'TCP'));
+  const rtspMaxClients = Math.max(1, Math.min(16, Number(rtspNode?.data.config.maxClients ?? 4)));
+  const modelPath = escapeCString(
+    String(tpuNode?.data.config.modelPath ?? '/mnt/data/models/yolov8n_int8.cvimodel')
+  );
   const safeProjectName = escapeCString(projectName);
 
   const structName = sanitizeCIdent(String(ipcNode?.data.config.structName ?? 'target_msg_t'), 'target_msg_t');
   const cmdId = Math.max(0, Math.min(255, Number(ipcNode?.data.config.cmdId ?? 0x01)));
+  const ipcTimeoutMs = Math.max(0, Math.min(10000, Number(ipcNode?.data.config.ipcTimeoutMs ?? 50)));
+  const ipcBlocking = ipcNode?.data.config.ipcBlocking ? 1 : 0;
 
   const pipelineOrderComment = sorted
     .map((n) => `${n.data.instanceName} (${n.data.title})`)
     .join(' -> ');
 
-  const vencRcConfig =
-    codec === 'H.265'
-      ? `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265CBR;
+  const buildVencRcConfig = () => {
+    if (codec === 'H.265') {
+      if (rcMode === 'VBR') {
+        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265VBR;
+    venc_attr.stRcAttr.stH265Vbr.u32Gop = VENC_GOP;
+    venc_attr.stRcAttr.stH265Vbr.u32StatTime = 2;
+    venc_attr.stRcAttr.stH265Vbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265Vbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265Vbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+      }
+      if (rcMode === 'AVBR') {
+        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265AVBR;
+    venc_attr.stRcAttr.stH265AVbr.u32Gop = VENC_GOP;
+    venc_attr.stRcAttr.stH265AVbr.u32StatTime = 2;
+    venc_attr.stRcAttr.stH265AVbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265AVbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265AVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+      }
+      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265CBR;
     venc_attr.stRcAttr.stH265Cbr.u32Gop = VENC_GOP;
     venc_attr.stRcAttr.stH265Cbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH265Cbr.u32SrcFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stH265Cbr.fr32DstFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stH265Cbr.u32BitRate = VENC_BITRATE_KBPS;`
-      : codec === 'MJPEG'
-        ? `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
+    venc_attr.stRcAttr.stH265Cbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265Cbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH265Cbr.u32BitRate = VENC_BITRATE_KBPS;`;
+    }
+    if (codec === 'MJPEG') {
+      if (rcMode === 'VBR') {
+        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGVBR;
+    venc_attr.stRcAttr.stMjpegVbr.u32StatTime = 2;
+    venc_attr.stRcAttr.stMjpegVbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stMjpegVbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stMjpegVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+      }
+      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
     venc_attr.stRcAttr.stMjpegCbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stMjpegCbr.u32SrcFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stMjpegCbr.fr32DstFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stMjpegCbr.u32BitRate = VENC_BITRATE_KBPS;`
-        : `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+    venc_attr.stRcAttr.stMjpegCbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stMjpegCbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stMjpegCbr.u32BitRate = VENC_BITRATE_KBPS;`;
+    }
+    if (rcMode === 'VBR') {
+      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264VBR;
+    venc_attr.stRcAttr.stH264Vbr.u32Gop = VENC_GOP;
+    venc_attr.stRcAttr.stH264Vbr.u32StatTime = 2;
+    venc_attr.stRcAttr.stH264Vbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264Vbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264Vbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+    }
+    if (rcMode === 'AVBR') {
+      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264AVBR;
+    venc_attr.stRcAttr.stH264AVbr.u32Gop = VENC_GOP;
+    venc_attr.stRcAttr.stH264AVbr.u32StatTime = 2;
+    venc_attr.stRcAttr.stH264AVbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264AVbr.fr32DstFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264AVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+    }
+    return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
     venc_attr.stRcAttr.stH264Cbr.u32Gop = VENC_GOP;
     venc_attr.stRcAttr.stH264Cbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = VI_FPS;
+    venc_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = VENC_FPS;
     venc_attr.stRcAttr.stH264Cbr.u32BitRate = VENC_BITRATE_KBPS;`;
+  };
+  const vencRcConfig = buildVencRcConfig();
 
   const mainC = `/*
  * DuoS Vision Studio — Generated SG2000 Big Core Application
  * Project : ${safeProjectName}
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
+ * Sensor  : ${sensorName} (${mipiLanes}-lane MIPI-CSI)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
  * Order   : ${pipelineOrderComment}
  * ION Est : ${ion.usedMb} MB / ${ion.totalMb} MB (${ion.percentage}%)
@@ -170,23 +306,52 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define MAILBOX_DEV_PATH    "/dev/cvi-rtos-cmdqu"
 #define CMDQU_SEND          _IOW('r', 1, struct cmdqu_t)
 #define IPC_CMD_ID          0x${cmdId.toString(16).padStart(2, '0')}
+#define IPC_TIMEOUT_MS      ${ipcTimeoutMs}
+#define IPC_BLOCKING        ${ipcBlocking}
 
+#define SENSOR_NAME         "${sensorName}"
+#define SENSOR_MIPI_LANES   ${mipiLanes}
+#define VI_DEV_ID           ${viDevId}
+#define VI_CHN_ID           ${viChnId}
 #define VI_WIDTH            ${camRes.w}
 #define VI_HEIGHT           ${camRes.h}
 #define VI_FPS              ${fps}
+#define VI_MIRROR           ${viMirror}
+#define VI_FLIP             ${viFlip}
+#define ISP_WDR_MODE        "${ispWdrMode}"
 #define VPSS_CHN0_W         ${chn0Res.w}
 #define VPSS_CHN0_H         ${chn0Res.h}
 #define VPSS_CHN1_W         ${chn1Res.w}
 #define VPSS_CHN1_H         ${chn1Res.h}
+#define VPSS_CHN2_ENABLED   ${chn2Enabled ? 1 : 0}
+#define VPSS_CHN2_W         ${chn2Res.w}
+#define VPSS_CHN2_H         ${chn2Res.h}
+#define VPSS_BIND_MODE      "${vpssBindMode}"
 #define MODEL_PATH          "${modelPath}"
+#define MODEL_QUANT         "${tpuQuant}"
+#define MODEL_INPUT_SIZE    "${tpuInputSize}"
 #define CONF_THRESHOLD      ${conf.toFixed(2)}f
 #define IOU_THRESHOLD       ${iou.toFixed(2)}f
+#define NMS_MAX_DETECTIONS  ${maxDetections}
+#define NMS_CLASS_AWARE     ${classAwareNms}
+#define TRACKER_TYPE        "${trackerType}"
+#define TRACKER_MAX_MISSED  ${trackerMaxMissed}
+#define TRACKER_MIN_HITS    ${trackerMinHits}
+#define VENC_WIDTH          ${vencRes.w}
+#define VENC_HEIGHT         ${vencRes.h}
+#define VENC_FPS            ${fps}
+#define VENC_RC_MODE        "${rcMode}"
 #define VENC_BITRATE_KBPS   ${bitrateKbps}
 #define VENC_GOP            ${gop}
 #define RTSP_PORT           ${rtspPort}
 #define RTSP_PATH           "${rtspPath}"
-#define OSD_SHOW_BBOX       ${osdNode?.data.config.showBbox === false ? 0 : 1}
-#define OSD_SHOW_HUD        ${osdNode?.data.config.showFpsHud === false ? 0 : 1}
+#define RTSP_TRANSPORT      "${rtspTransport}"
+#define RTSP_MAX_CLIENTS    ${rtspMaxClients}
+#define OSD_POSITION        "${osdPosition}"
+#define OSD_FONT_SIZE       ${osdFontSize}
+#define OSD_SHOW_BBOX       ${osdShowBbox}
+#define OSD_SHOW_LABELS     ${osdShowLabels}
+#define OSD_SHOW_HUD        ${osdShowHud}
 
 /* Exact 32-bit packed mailbox payload shared with FreeRTOS Little Core */
 typedef union {
@@ -274,12 +439,12 @@ static int init_vi_isp_pipeline(void) {
     vi_dev_attr.stSize.u32Height = VI_HEIGHT;
     vi_dev_attr.enInputDataType = VI_DATA_TYPE_RGB;
 
-    s32Ret = CVI_VI_SetDevAttr(0, &vi_dev_attr);
+    s32Ret = CVI_VI_SetDevAttr(VI_DEV_ID, &vi_dev_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_SetDevAttr failed: 0x%x\\n", s32Ret);
         return -1;
     }
-    s32Ret = CVI_VI_EnableDev(0);
+    s32Ret = CVI_VI_EnableDev(VI_DEV_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableDev failed: 0x%x\\n", s32Ret);
         return -1;
@@ -288,23 +453,25 @@ static int init_vi_isp_pipeline(void) {
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;
     vi_chn_attr.stSize.u32Height = VI_HEIGHT;
-    vi_chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
+    vi_chn_attr.enPixelFormat = ${viPixFmt};
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
+    vi_chn_attr.bMirror = ${viMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    vi_chn_attr.bFlip = ${viFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
 
-    s32Ret = CVI_VI_SetChnAttr(0, 0, &vi_chn_attr);
+    s32Ret = CVI_VI_SetChnAttr(VI_DEV_ID, VI_CHN_ID, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_SetChnAttr failed: 0x%x\\n", s32Ret);
         return -1;
     }
-    s32Ret = CVI_VI_EnableChn(0, 0);
+    s32Ret = CVI_VI_EnableChn(VI_DEV_ID, VI_CHN_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableChn failed: 0x%x\\n", s32Ret);
         return -1;
     }
 
-    /* ISP: 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'} */
-    s32Ret = CVI_ISP_Init(0);
+    /* ISP: WDR=${ispWdrMode}, 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, Dehaze=${ispNode?.data.config.enableDehaze ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'}, LDC=${ispNode?.data.config.enableLDC ? 'ON' : 'OFF'} */
+    s32Ret = CVI_ISP_Init(VI_DEV_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_ISP_Init failed: 0x%x\\n", s32Ret);
         return -1;
@@ -320,7 +487,7 @@ static int init_vpss_and_bind(void) {
     memset(&grp_attr, 0, sizeof(grp_attr));
     grp_attr.u32MaxW = VI_WIDTH;
     grp_attr.u32MaxH = VI_HEIGHT;
-    grp_attr.enPixelFormat = PIXEL_FORMAT_NV21;
+    grp_attr.enPixelFormat = ${viPixFmt};
     grp_attr.stFrameRate.s32SrcFrameRate = -1;
     grp_attr.stFrameRate.s32DstFrameRate = -1;
 
@@ -334,7 +501,7 @@ static int init_vpss_and_bind(void) {
     chn_attr.u32Width = VPSS_CHN0_W;
     chn_attr.u32Height = VPSS_CHN0_H;
     chn_attr.enVideoFormat = VIDEO_FORMAT_LINEAR;
-    chn_attr.enPixelFormat = PIXEL_FORMAT_RGB_888_PLANAR;
+    chn_attr.enPixelFormat = ${chn0PixFmt};
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -344,13 +511,27 @@ static int init_vpss_and_bind(void) {
 
     chn_attr.u32Width = VPSS_CHN1_W;
     chn_attr.u32Height = VPSS_CHN1_H;
-    chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
-    chn_attr.u32Depth = 0;
+    chn_attr.enPixelFormat = ${chn1PixFmt};
+    chn_attr.u32Depth = ${vpssBindMode === 'DMA_PULL' ? 1 : 0};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\\n", s32Ret);
         return -1;
     }
+${
+  chn2Enabled
+    ? `
+    chn_attr.u32Width = VPSS_CHN2_W;
+    chn_attr.u32Height = VPSS_CHN2_H;
+    chn_attr.enPixelFormat = ${chn2PixFmt};
+    chn_attr.u32Depth = 1;
+    if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
+        (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] VPSS Chn2 setup failed: 0x%x\\n", s32Ret);
+        return -1;
+    }`
+    : ''
+}
 
     if ((s32Ret = CVI_VPSS_StartGrp(0)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VPSS_StartGrp failed: 0x%x\\n", s32Ret);
@@ -358,7 +539,7 @@ static int init_vpss_and_bind(void) {
     }
     g_vpss_started = 1;
 
-    MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = 0, .s32ChnId = 0 };
+    MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S dst_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
     s32Ret = CVI_SYS_Bind(&src_chn, &dst_chn);
     if (s32Ret != CVI_SUCCESS) {
@@ -376,10 +557,10 @@ ${
     ? `    VENC_CHN_ATTR_S venc_attr;
     memset(&venc_attr, 0, sizeof(venc_attr));
     venc_attr.stVencAttr.enType = ${payloadType};
-    venc_attr.stVencAttr.u32MaxPicWidth = VPSS_CHN1_W;
-    venc_attr.stVencAttr.u32MaxPicHeight = VPSS_CHN1_H;
-    venc_attr.stVencAttr.u32PicWidth = VPSS_CHN1_W;
-    venc_attr.stVencAttr.u32PicHeight = VPSS_CHN1_H;
+    venc_attr.stVencAttr.u32MaxPicWidth = VENC_WIDTH;
+    venc_attr.stVencAttr.u32MaxPicHeight = VENC_HEIGHT;
+    venc_attr.stVencAttr.u32PicWidth = VENC_WIDTH;
+    venc_attr.stVencAttr.u32PicHeight = VENC_HEIGHT;
 ${vencRcConfig}
 
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
@@ -411,7 +592,7 @@ ${
     ? `    RGN_ATTR_S rgn_attr;
     memset(&rgn_attr, 0, sizeof(rgn_attr));
     rgn_attr.enType = OVERLAY_RGN;
-    rgn_attr.unAttr.stOverlay.enPixelFormat = PIXEL_FORMAT_ARGB_1555;
+    rgn_attr.unAttr.stOverlay.enPixelFormat = ${osdPixFmt};
     rgn_attr.unAttr.stOverlay.stSize.u32Width = VPSS_CHN1_W;
     rgn_attr.unAttr.stOverlay.stSize.u32Height = VPSS_CHN1_H;
     s32Ret = CVI_RGN_Create(g_osd_handle, &rgn_attr);
@@ -446,7 +627,8 @@ static int send_mailbox_ipc(${structName} msg) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.ip_id = 0; /* IP_SYSTEM -> Little Core FreeRTOS */
     cmd.cmd_id = IPC_CMD_ID;
-    cmd.block = 0;
+    cmd.block = IPC_BLOCKING;
+    cmd.resv.mstime = IPC_TIMEOUT_MS;
     cmd.param_ptr = msg.raw;
     if (ioctl(g_mailbox_fd, CMDQU_SEND, &cmd) < 0) {
         fprintf(stderr, "[WARN] mailbox ioctl failed: %s\\n", strerror(errno));
@@ -689,7 +871,22 @@ ${tpuNode ? '  cvi_tdl\n  cviruntime' : ''}
     if (!pinLabel || !func) {
       return `echo "[SKIP] ${inst}: missing pin or function assignment"`;
     }
-    return `echo "[PINMUX] ${inst} -> ${pinId} (${pinLabel}) = ${func}"
+    let detail = '';
+    if (n.data.typeId === 'gpio_pin') {
+      detail = `dir=${n.data.config.direction ?? 'OUT'}, pull=${n.data.config.pullMode ?? 'NONE'}, active=${n.data.config.activeLevel ?? 'HIGH'}, default=${n.data.config.defaultState ?? 0}`;
+    } else if (n.data.typeId === 'pwm_out') {
+      detail = `freq=${n.data.config.pwmFreqHz ?? 50}Hz, duty=${n.data.config.pwmDutyPct ?? 7.5}%, polarity=${n.data.config.pwmPolarity ?? 'NORMAL'}`;
+    } else if (n.data.typeId === 'i2c_master') {
+      detail = `bus=${n.data.config.i2cBus ?? '/dev/i2c-2'}, addr=${n.data.config.i2cAddr ?? '0x3C'}, speed=${n.data.config.i2cSpeedHz ?? 400000}Hz`;
+    } else if (n.data.typeId === 'spi_master') {
+      detail = `bus=${n.data.config.spiBus ?? '/dev/spidev2.0'}, clk=${n.data.config.spiClockHz ?? 10000000}Hz, mode=${n.data.config.spiMode ?? 0}, bpw=${n.data.config.spiBitsPerWord ?? 8}`;
+    } else if (n.data.typeId === 'uart_comm') {
+      detail = `dev=${n.data.config.uartDev ?? '/dev/ttyS1'}, baud=${n.data.config.baudRate ?? 115200}, ${n.data.config.uartDataBits ?? 8}${String(n.data.config.uartParity ?? 'NONE')[0]}${n.data.config.uartStopBits ?? 1}`;
+    } else if (n.data.typeId === 'adc_read') {
+      detail = `ch=${n.data.config.adcChannel ?? 'ADC1'}, rate=${n.data.config.sampleRateHz ?? 100}Hz, vref=${n.data.config.adcVrefMv ?? 1800}mV, bits=${n.data.config.adcResolutionBits ?? 12}`;
+    }
+    return `# ${inst}: ${detail || n.data.title}
+echo "[PINMUX] ${inst} -> ${pinId} (${pinLabel}) = ${func}"
 duo-pinmux -w ${pinLabel}/${func}`;
   });
 
@@ -713,10 +910,22 @@ ${
 echo "[OK] Pinmux configuration applied."
 `;
 
+  const queueDepth = Math.max(1, Math.min(64, Number(taskNode?.data.config.queueDepth ?? 8)));
+  const pwmDutyPct = Math.max(0, Math.min(100, Number(pwmNode?.data.config.pwmDutyPct ?? 7.5)));
+  const pwmPolarity = escapeCString(String(pwmNode?.data.config.pwmPolarity ?? 'NORMAL'));
+  const freertosPeripherals = [
+    gpioNode ? `GPIO(${gpioNode.data.config.pinId ?? 'J3-14'}, dir=${gpioNode.data.config.direction ?? 'OUT'}, pull=${gpioNode.data.config.pullMode ?? 'NONE'})` : '',
+    i2cNode ? `I2C(${i2cNode.data.config.i2cBus ?? '/dev/i2c-2'} @ ${i2cNode.data.config.i2cSpeedHz ?? 400000}Hz, addr=${i2cNode.data.config.i2cAddr ?? '0x3C'})` : '',
+    spiNode ? `SPI(${spiNode.data.config.spiBus ?? '/dev/spidev2.0'} @ ${spiNode.data.config.spiClockHz ?? 10000000}Hz, mode=${spiNode.data.config.spiMode ?? 0})` : '',
+    uartNode ? `UART(${uartNode.data.config.uartDev ?? '/dev/ttyS1'} @ ${uartNode.data.config.baudRate ?? 115200}bps)` : '',
+    adcNode ? `ADC(${adcNode.data.config.adcChannel ?? 'ADC1'}, ${adcNode.data.config.sampleRateHz ?? 100}Hz, ${adcNode.data.config.adcVrefMv ?? 1800}mV)` : '',
+  ].filter(Boolean);
+
   const freertosC = `/*
  * DuoS Vision Studio — Generated Little Core FreeRTOS Application
- * Target   : Milk-V Duo S (SG2000, RISC-V C906 @ 700MHz FreeRTOS)
- * Toolchain: riscv64-unknown-elf-gcc
+ * Target      : Milk-V Duo S (SG2000, RISC-V C906 @ 700MHz FreeRTOS)
+ * Toolchain   : riscv64-unknown-elf-gcc
+ * Peripherals : ${freertosPeripherals.length ? freertosPeripherals.join(' | ') : 'None'}
  */
 
 #include <stdio.h>
@@ -730,7 +939,10 @@ echo "[OK] Pinmux configuration applied."
 #define TASK_PRIORITY       (${Math.max(1, Math.min(7, Number(taskNode?.data.config.priority ?? 3)))})
 #define TASK_STACK_WORDS    (${Math.max(256, Math.round(Number(taskNode?.data.config.stackSize ?? 4096) / 4))})
 #define TASK_PERIOD_MS      (${Math.max(1, Number(taskNode?.data.config.periodMs ?? 20))})
+#define QUEUE_DEPTH         (${queueDepth})
 #define PWM_FREQ_HZ         (${Math.max(1, Number(pwmNode?.data.config.pwmFreqHz ?? 50))})
+#define PWM_DUTY_PERMILLE   (${Math.round(pwmDutyPct * 10)})
+#define PWM_POLARITY        "${pwmPolarity}"
 #define PWM_PIN_FUNC        "${escapeCString(String(pwmNode?.data.config.pinFunc ?? 'PWM_4'))}"
 
 /* Matches Big Core 32-bit packed cmdqu_t.param_ptr bit layout */
@@ -761,9 +973,10 @@ static void vVisionControlTask(void *pvParameters) {
     ${structName} rx_msg;
     TickType_t last_wake = xTaskGetTickCount();
 
-    printf("[RTOS] %s started (prio=%d, period=%dms, pwm=%s @ %dHz)\\n",
+    printf("[RTOS] %s started (prio=%d, period=%dms, queue=%d, pwm=%s @ %dHz duty=%d.%d%% pol=%s)\\n",
            "${escapeCString(taskNode?.data.instanceName ?? 'Task_LC_0')}",
-           TASK_PRIORITY, TASK_PERIOD_MS, PWM_PIN_FUNC, PWM_FREQ_HZ);
+           TASK_PRIORITY, TASK_PERIOD_MS, QUEUE_DEPTH, PWM_PIN_FUNC, PWM_FREQ_HZ,
+           PWM_DUTY_PERMILLE / 10, PWM_DUTY_PERMILLE % 10, PWM_POLARITY);
 
     for (;;) {
         if (xQueueReceive(g_ipc_queue, &rx_msg, pdMS_TO_TICKS(TASK_PERIOD_MS)) == pdTRUE) {
@@ -776,7 +989,7 @@ static void vVisionControlTask(void *pvParameters) {
 }
 
 int freertos_user_app_init(void) {
-    g_ipc_queue = xQueueCreate(8, sizeof(${structName}));
+    g_ipc_queue = xQueueCreate(QUEUE_DEPTH, sizeof(${structName}));
     if (g_ipc_queue == NULL) {
         printf("[RTOS][ERROR] Failed to allocate IPC queue\\n");
         return -1;
@@ -794,15 +1007,21 @@ int freertos_user_app_init(void) {
 `;
 
   const mcuLoopHz = Math.max(1, Math.min(1000, Number(mcuNode?.data.config.loopHz ?? 100)));
+  const mcuMode = escapeCString(String(mcuNode?.data.config.mcuMode ?? 'HEARTBEAT'));
+  const mcuWakePin = escapeCString(String(mcuNode?.data.config.wakePin ?? 'J4-47'));
   const mcu8051C = `/*
  * DuoS Vision Studio — Generated SG2000 8051 MCU Firmware
  * Target   : Internal 8051 subsystem (low-power wake / auxiliary IO)
+ * Mode     : ${mcuMode}
+ * Wake Pin : ${mcuWakePin}
  * Compiler : sdcc -mmcs51 mcu8051_main.c
  */
 
 #include <stdint.h>
 
-#define LOOP_HZ   ${mcuLoopHz}
+#define LOOP_HZ     ${mcuLoopHz}
+#define MCU_MODE    "${mcuMode}"
+#define WAKE_PIN    "${mcuWakePin}"
 
 __sfr __at(0x80) P0;
 __sfr __at(0x90) P1;

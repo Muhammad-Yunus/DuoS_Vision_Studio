@@ -70,6 +70,11 @@ export interface NodeConfig {
   fps?: number;
   pixelFormat?: string;
   lanes?: number;
+  viDevId?: number;
+  viChnId?: number;
+  mirror?: boolean;
+  flip?: boolean;
+  ispWdrMode?: 'NONE' | '2F_HDR';
   enable3A?: boolean;
   enable3DNR?: boolean;
   enableDehaze?: boolean;
@@ -80,46 +85,76 @@ export interface NodeConfig {
   chn1Resolution?: string;
   chn1Format?: string;
   chn2Enabled?: boolean;
+  chn2Resolution?: string;
+  chn2Format?: string;
+  vpssBindMode?: 'HW_BIND' | 'DMA_PULL';
   codec?: 'H.264' | 'H.265' | 'MJPEG';
+  rcMode?: 'CBR' | 'VBR' | 'AVBR';
   bitrateKbps?: number;
   gop?: number;
   rtspPort?: number;
   rtspPath?: string;
+  rtspTransport?: 'TCP' | 'UDP' | 'AUTO';
   maxClients?: number;
+  showBbox?: boolean;
+  showFpsHud?: boolean;
   drawBoxes?: boolean;
   drawLabels?: boolean;
   drawFps?: boolean;
+  osdPosition?: 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT';
+  osdFontSize?: number;
   // TPU / AI
   modelPath?: string;
   quantization?: 'INT8' | 'BF16' | 'FP16';
   inputSize?: string;
   confidence?: number;
   iouThreshold?: number;
+  maxDetections?: number;
+  classAwareNms?: boolean;
   classes?: string;
   trackerType?: 'ByteTrack' | 'SORT' | 'IOU';
+  maxMissedFrames?: number;
+  minTrackHits?: number;
   // IPC / FreeRTOS / 8051
   cmdId?: number;
   channelName?: string;
   structName?: string;
   structFields?: IpcField[];
+  ipcTimeoutMs?: number;
+  ipcBlocking?: boolean;
   priority?: number;
   stackSize?: number;
   periodMs?: number;
+  queueDepth?: number;
   loopHz?: number;
+  mcuMode?: 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO';
+  wakePin?: string;
   // Peripherals
   pinId?: string;
   pinFunc?: string;
   pullMode?: 'NONE' | 'UP' | 'DOWN';
+  direction?: 'OUT' | 'IN';
+  defaultState?: 0 | 1;
+  activeLevel?: 'HIGH' | 'LOW';
   pwmFreqHz?: number;
   pwmDutyPct?: number;
+  pwmPolarity?: 'NORMAL' | 'INVERTED';
   i2cBus?: string;
   i2cAddr?: string;
+  i2cSpeedHz?: number;
   spiBus?: string;
   spiClockHz?: number;
+  spiMode?: 0 | 1 | 2 | 3;
+  spiBitsPerWord?: 8 | 16;
   uartDev?: string;
   baudRate?: number;
+  uartDataBits?: 7 | 8;
+  uartParity?: 'NONE' | 'EVEN' | 'ODD';
+  uartStopBits?: 1 | 2;
   adcChannel?: string;
   sampleRateHz?: number;
+  adcVrefMv?: number;
+  adcResolutionBits?: 12;
   [key: string]: unknown;
 }
 
@@ -301,9 +336,12 @@ export interface BuildResult {
   error?: string;
 }
 
+export type PresetLevel = 'simple' | 'intermediate' | 'advance';
+
 export interface PresetDefinition {
   id: string;
   name: string;
+  level: PresetLevel;
   description: string;
   nodes: StudioNode[];
   edges: StudioEdge[];

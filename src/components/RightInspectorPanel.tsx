@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CameraOffRegular,
   CameraRegular,
@@ -11,13 +11,69 @@ import {
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 
+const DEFAULT_PANEL_WIDTH = 320;
+const MIN_PANEL_WIDTH = 280;
+const MAX_PANEL_WIDTH = 640;
+
 export function RightInspectorPanel() {
   const rightTab = useStudioStore((s) => s.rightTab);
   const setRightTab = useStudioStore((s) => s.setRightTab);
   const selectNode = useStudioStore((s) => s.selectNode);
 
+  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
+  const [isResizing, setIsResizing] = useState(false);
+  const dragStartRef = useRef<{ x: number; width: number } | null>(null);
+
+  const handleResizeStart = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      dragStartRef.current = { x: e.clientX, width: panelWidth };
+      setIsResizing(true);
+    },
+    [panelWidth]
+  );
+
+  useEffect(() => {
+    if (!isResizing) return;
+    const onMove = (e: MouseEvent) => {
+      if (!dragStartRef.current) return;
+      const delta = dragStartRef.current.x - e.clientX;
+      const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, dragStartRef.current.width + delta));
+      setPanelWidth(next);
+    };
+    const onUp = () => {
+      dragStartRef.current = null;
+      setIsResizing(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [isResizing]);
+
   return (
-    <aside className="w-[300px] shrink-0 bg-white border-l border-slate-200 flex flex-col h-full overflow-hidden">
+    <aside
+      style={{ width: panelWidth }}
+      className="relative shrink-0 bg-white border-l border-slate-200 flex flex-col h-full overflow-hidden"
+    >
+      {/* Drag-resize handle on left border */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize right inspector panel"
+        title="Drag left/right to resize panel (double-click to reset)"
+        onMouseDown={handleResizeStart}
+        onDoubleClick={() => setPanelWidth(DEFAULT_PANEL_WIDTH)}
+        className={`absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 z-30 cursor-col-resize transition-colors hover:bg-[#107C41]/60 ${
+          isResizing ? 'bg-[#107C41]' : 'bg-transparent'
+        }`}
+      />
       {/* Tabs matching mockup */}
       <div className="h-10 shrink-0 px-2 border-b border-slate-200 bg-white flex items-center justify-between gap-1">
         <div className="flex items-center gap-1 flex-1 min-w-0">
@@ -84,8 +140,12 @@ function CameraPreviewTab() {
   const targetThresholdNode = nmsNode ?? tpuNode;
   const confidencePct = Math.round(Number(targetThresholdNode?.data.config.confidence ?? 0.65) * 100);
   const iouPct = Math.round(Number(targetThresholdNode?.data.config.iouThreshold ?? 0.45) * 100);
-  const showBbox = osdNode ? osdNode.data.config.showBbox !== false : false;
-  const showFpsHud = osdNode ? osdNode.data.config.showFpsHud !== false : false;
+  const showBbox = osdNode
+    ? osdNode.data.config.showBbox !== false && osdNode.data.config.drawBoxes !== false
+    : false;
+  const showFpsHud = osdNode
+    ? osdNode.data.config.showFpsHud !== false && osdNode.data.config.drawFps !== false
+    : false;
 
   const defaultRtspUrl = useMemo(() => {
     const port = Number(rtspNode?.data.config.rtspPort ?? 554);
@@ -322,13 +382,13 @@ function CameraPreviewTab() {
             label={`Bounding Box${osdNode ? '' : ' (no OSD node)'}`}
             checked={showBbox}
             disabled={!osdNode}
-            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showBbox: v })}
+            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showBbox: v, drawBoxes: v })}
           />
           <CheckToggle
             label={`FPS / Latency HUD${osdNode ? '' : ' (no OSD node)'}`}
             checked={showFpsHud}
             disabled={!osdNode}
-            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showFpsHud: v })}
+            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showFpsHud: v, drawFps: v })}
           />
         </div>
       </div>
@@ -479,126 +539,502 @@ function NodePropertiesTab() {
         />
       </Field>
 
-      {(node.data.typeId === 'ov5647_cam' ||
-        node.data.typeId === 'vi_input' ||
-        node.data.typeId === 'isp_proc') && (
+      {node.data.typeId === 'ov5647_cam' && (
         <>
+          <SectionTitle label="Sensor & MIPI-CSI" />
+          <Field label="Sensor Model">
+            <select
+              value={String(cfg.sensor ?? 'OV5647')}
+              onChange={(e) => updateNodeConfig(node.id, { sensor: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="OV5647">OV5647 (5MP Milk-V Duo S)</option>
+              <option value="GC2083">GC2083 (2MP Low-light)</option>
+              <option value="GC4653">GC4653 (4MP QHD)</option>
+              <option value="IMX307">IMX307 (2MP Starvis)</option>
+              <option value="IMX335">IMX335 (5MP HDR)</option>
+            </select>
+          </Field>
           <Field label="Resolution">
             <select
               value={String(cfg.resolution ?? '1920x1080')}
               onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
-              className="w-full h-7 px-2 text-[11.5px] border border-slate-300 rounded bg-white outline-none focus:border-[#107C41]"
+              className={SELECT_CLS}
             >
-              <option value="1920x1080">1920×1080 (1080p)</option>
-              <option value="1280x720">1280×720 (720p)</option>
-              <option value="2592x1944">2592×1944 (5MP OV5647)</option>
               <option value="640x480">640×480 (VGA)</option>
+              <option value="1280x720">1280×720 (720p)</option>
+              <option value="1920x1080">1920×1080 (1080p)</option>
+              <option value="2592x1944">2592×1944 (5MP OV5647)</option>
             </select>
           </Field>
-          {node.data.typeId !== 'isp_proc' && (
-            <Field label="Frame Rate (FPS)">
-              <input
-                type="number"
-                min={5}
-                max={60}
-                value={Number(cfg.fps ?? 30)}
-                onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
-                className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded outline-none focus:border-[#107C41]"
-              />
+          <Field label="Frame Rate (FPS)">
+            <select
+              value={Number(cfg.fps ?? 30)}
+              onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
+              className={SELECT_CLS}
+            >
+              <option value={10}>10 FPS</option>
+              <option value={15}>15 FPS</option>
+              <option value={25}>25 FPS</option>
+              <option value={30}>30 FPS</option>
+              <option value={60}>60 FPS</option>
+            </select>
+          </Field>
+          <Field label="MIPI-CSI Lanes">
+            <select
+              value={Number(cfg.lanes ?? 2)}
+              onChange={(e) => updateNodeConfig(node.id, { lanes: Number(e.target.value) })}
+              className={SELECT_CLS}
+            >
+              <option value={2}>2-Lane MIPI-CSI</option>
+              <option value={4}>4-Lane MIPI-CSI</option>
+            </select>
+          </Field>
+          <Field label="Raw Pixel Format">
+            <select
+              value={String(cfg.pixelFormat ?? 'RAW10')}
+              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="RAW10">BAYER RAW10</option>
+              <option value="RAW12">BAYER RAW12</option>
+              <option value="NV21">NV21 (YUV420SP)</option>
+            </select>
+          </Field>
+        </>
+      )}
+
+      {node.data.typeId === 'vi_input' && (
+        <>
+          <SectionTitle label="Video Input (VI)" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="VI Dev ID">
+              <select
+                value={Number(cfg.viDevId ?? 0)}
+                onChange={(e) => updateNodeConfig(node.id, { viDevId: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={0}>Dev 0</option>
+                <option value={1}>Dev 1</option>
+              </select>
             </Field>
-          )}
+            <Field label="VI Chn ID">
+              <select
+                value={Number(cfg.viChnId ?? 0)}
+                onChange={(e) => updateNodeConfig(node.id, { viChnId: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={0}>Chn 0</option>
+                <option value={1}>Chn 1</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="Resolution">
+            <select
+              value={String(cfg.resolution ?? '1920x1080')}
+              onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="640x480">640×480 (VGA)</option>
+              <option value="1280x720">1280×720 (720p)</option>
+              <option value="1920x1080">1920×1080 (1080p)</option>
+              <option value="2592x1944">2592×1944 (5MP)</option>
+            </select>
+          </Field>
+          <Field label="Frame Rate (FPS)">
+            <select
+              value={Number(cfg.fps ?? 30)}
+              onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
+              className={SELECT_CLS}
+            >
+              <option value={10}>10 FPS</option>
+              <option value={15}>15 FPS</option>
+              <option value={25}>25 FPS</option>
+              <option value={30}>30 FPS</option>
+              <option value={60}>60 FPS</option>
+            </select>
+          </Field>
+          <Field label="Pixel Format">
+            <select
+              value={String(cfg.pixelFormat ?? 'NV21')}
+              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="NV21">NV21 (YUV420SP)</option>
+              <option value="NV12">NV12 (YUV420SP)</option>
+              <option value="YUV420P">YUV420P (Planar)</option>
+            </select>
+          </Field>
+          <div className="space-y-1.5 pt-1">
+            <CheckToggle
+              label="Horizontal Mirror"
+              checked={Boolean(cfg.mirror)}
+              onChange={(v) => updateNodeConfig(node.id, { mirror: v })}
+            />
+            <CheckToggle
+              label="Vertical Flip"
+              checked={Boolean(cfg.flip)}
+              onChange={(v) => updateNodeConfig(node.id, { flip: v })}
+            />
+          </div>
         </>
       )}
 
       {node.data.typeId === 'isp_proc' && (
-        <div className="space-y-1.5 pt-1">
-          <div className="text-[10.5px] font-semibold text-slate-600 uppercase tracking-wider">
-            ISP Blocks
+        <>
+          <SectionTitle label="ISP Configuration" />
+          <Field label="Resolution">
+            <select
+              value={String(cfg.resolution ?? '1920x1080')}
+              onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="1280x720">1280×720 (720p)</option>
+              <option value="1920x1080">1920×1080 (1080p)</option>
+              <option value="2592x1944">2592×1944 (5MP)</option>
+            </select>
+          </Field>
+          <Field label="Output Pixel Format">
+            <select
+              value={String(cfg.pixelFormat ?? 'NV21')}
+              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
+              className={SELECT_CLS}
+            >
+              <option value="NV21">NV21 (Recommended)</option>
+              <option value="NV12">NV12</option>
+              <option value="YUV420P">YUV420P</option>
+            </select>
+          </Field>
+          <Field label="WDR / Dynamic Range">
+            <select
+              value={String(cfg.ispWdrMode ?? (cfg.enableHDR ? '2F_HDR' : 'NONE'))}
+              onChange={(e) =>
+                updateNodeConfig(node.id, {
+                  ispWdrMode: e.target.value as 'NONE' | '2F_HDR',
+                  enableHDR: e.target.value === '2F_HDR',
+                })
+              }
+              className={SELECT_CLS}
+            >
+              <option value="NONE">Linear (SDR)</option>
+              <option value="2F_HDR">2-Frame HDR (+8 MB ION)</option>
+            </select>
+          </Field>
+          <div className="space-y-1.5 pt-1">
+            <div className="text-[10.5px] font-semibold text-slate-600 uppercase tracking-wider">
+              ISP Blocks
+            </div>
+            <CheckToggle label="3A (AE / AWB / AF)" checked={cfg.enable3A !== false} onChange={(v) => updateNodeConfig(node.id, { enable3A: v })} />
+            <CheckToggle label="3DNR Noise Reduction" checked={cfg.enable3DNR !== false} onChange={(v) => updateNodeConfig(node.id, { enable3DNR: v })} />
+            <CheckToggle label="Dehaze Filter" checked={Boolean(cfg.enableDehaze)} onChange={(v) => updateNodeConfig(node.id, { enableDehaze: v })} />
+            <CheckToggle label="Lens Distortion Correction (LDC)" checked={Boolean(cfg.enableLDC)} onChange={(v) => updateNodeConfig(node.id, { enableLDC: v })} />
           </div>
-          <CheckToggle label="3A (AE / AWB / AF)" checked={Boolean(cfg.enable3A)} onChange={(v) => updateNodeConfig(node.id, { enable3A: v })} />
-          <CheckToggle label="3DNR Noise Reduction" checked={Boolean(cfg.enable3DNR)} onChange={(v) => updateNodeConfig(node.id, { enable3DNR: v })} />
-          <CheckToggle label="Dehaze Filter" checked={Boolean(cfg.enableDehaze)} onChange={(v) => updateNodeConfig(node.id, { enableDehaze: v })} />
-          <CheckToggle label="2F-HDR (+8 MB ION)" checked={Boolean(cfg.enableHDR)} onChange={(v) => updateNodeConfig(node.id, { enableHDR: v })} />
-          <CheckToggle label="Lens Distortion Correction (LDC)" checked={Boolean(cfg.enableLDC)} onChange={(v) => updateNodeConfig(node.id, { enableLDC: v })} />
-        </div>
+        </>
       )}
 
       {node.data.typeId === 'vpss_proc' && (
         <>
-          <Field label="Chn0 (TPU DMA) Resolution">
+          <SectionTitle label="VPSS Multi-Channel" />
+          <Field label="Bind Mode">
             <select
-              value={String(cfg.chn0Resolution ?? '640x640')}
-              onChange={(e) => updateNodeConfig(node.id, { chn0Resolution: e.target.value })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded bg-white"
+              value={String(cfg.vpssBindMode ?? 'HW_BIND')}
+              onChange={(e) => updateNodeConfig(node.id, { vpssBindMode: e.target.value as 'HW_BIND' | 'DMA_PULL' })}
+              className={SELECT_CLS}
             >
-              <option value="320x320">320×320 RGB888</option>
-              <option value="640x640">640×640 RGB888</option>
-              <option value="1280x720">1280×720 RGB888</option>
+              <option value="HW_BIND">HW_BIND (Zero-copy online)</option>
+              <option value="DMA_PULL">DMA_PULL (Offline buffer)</option>
             </select>
           </Field>
-          <Field label="Chn1 (Video/OSD) Resolution">
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Chn0 (AI) Res">
+              <select
+                value={String(cfg.chn0Resolution ?? '640x640')}
+                onChange={(e) => updateNodeConfig(node.id, { chn0Resolution: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="320x320">320×320</option>
+                <option value="416x416">416×416</option>
+                <option value="640x640">640×640</option>
+                <option value="1280x720">1280×720</option>
+              </select>
+            </Field>
+            <Field label="Chn0 Format">
+              <select
+                value={String(cfg.chn0Format ?? 'RGB_888_PLANAR')}
+                onChange={(e) => updateNodeConfig(node.id, { chn0Format: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="RGB_888_PLANAR">RGB888P</option>
+                <option value="RGB_888">RGB888</option>
+                <option value="NV21">NV21</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Chn1 (Video) Res">
+              <select
+                value={String(cfg.chn1Resolution ?? '1920x1080')}
+                onChange={(e) => updateNodeConfig(node.id, { chn1Resolution: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="640x480">640×480</option>
+                <option value="1280x720">1280×720</option>
+                <option value="1920x1080">1920×1080</option>
+                <option value="2592x1944">2592×1944</option>
+              </select>
+            </Field>
+            <Field label="Chn1 Format">
+              <select
+                value={String(cfg.chn1Format ?? 'NV21')}
+                onChange={(e) => updateNodeConfig(node.id, { chn1Format: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="NV21">NV21</option>
+                <option value="NV12">NV12</option>
+                <option value="YUV420P">YUV420P</option>
+              </select>
+            </Field>
+          </div>
+          <CheckToggle
+            label="Enable Chn2 Substream (+10 MB ION)"
+            checked={Boolean(cfg.chn2Enabled)}
+            onChange={(v) => updateNodeConfig(node.id, { chn2Enabled: v })}
+          />
+          {Boolean(cfg.chn2Enabled) && (
+            <div className="grid grid-cols-2 gap-2">
+              <Field label="Chn2 Res">
+                <select
+                  value={String(cfg.chn2Resolution ?? '640x360')}
+                  onChange={(e) => updateNodeConfig(node.id, { chn2Resolution: e.target.value })}
+                  className={SELECT_CLS}
+                >
+                  <option value="320x240">320×240</option>
+                  <option value="640x360">640×360</option>
+                  <option value="640x480">640×480</option>
+                  <option value="1280x720">1280×720</option>
+                </select>
+              </Field>
+              <Field label="Chn2 Format">
+                <select
+                  value={String(cfg.chn2Format ?? 'NV21')}
+                  onChange={(e) => updateNodeConfig(node.id, { chn2Format: e.target.value })}
+                  className={SELECT_CLS}
+                >
+                  <option value="NV21">NV21</option>
+                  <option value="NV12">NV12</option>
+                </select>
+              </Field>
+            </div>
+          )}
+        </>
+      )}
+
+      {node.data.typeId === 'osd_overlay' && (
+        <>
+          <SectionTitle label="OSD / Region Overlay" />
+          <Field label="Overlay Pixel Format">
             <select
-              value={String(cfg.chn1Resolution ?? '1920x1080')}
-              onChange={(e) => updateNodeConfig(node.id, { chn1Resolution: e.target.value })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded bg-white"
+              value={String(cfg.pixelFormat ?? 'ARGB_1555')}
+              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
+              className={SELECT_CLS}
             >
-              <option value="1920x1080">1920×1080 NV21</option>
-              <option value="1280x720">1280×720 NV21</option>
-              <option value="2592x1944">2592×1944 NV21 (High ION)</option>
+              <option value="ARGB_1555">ARGB1555 (Low ION)</option>
+              <option value="ARGB_8888">ARGB8888 (Smooth Alpha)</option>
             </select>
           </Field>
-          <CheckToggle label="Enable Chn2 Substream (+10 MB ION)" checked={Boolean(cfg.chn2Enabled)} onChange={(v) => updateNodeConfig(node.id, { chn2Enabled: v })} />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="HUD Position">
+              <select
+                value={String(cfg.osdPosition ?? 'TOP_LEFT')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    osdPosition: e.target.value as 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT',
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="TOP_LEFT">Top Left</option>
+                <option value="TOP_RIGHT">Top Right</option>
+                <option value="BOTTOM_LEFT">Bottom Left</option>
+                <option value="BOTTOM_RIGHT">Bottom Right</option>
+              </select>
+            </Field>
+            <Field label="Font Size">
+              <select
+                value={Number(cfg.osdFontSize ?? 20)}
+                onChange={(e) => updateNodeConfig(node.id, { osdFontSize: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={14}>14 px</option>
+                <option value={16}>16 px</option>
+                <option value={20}>20 px</option>
+                <option value={24}>24 px</option>
+                <option value={32}>32 px</option>
+              </select>
+            </Field>
+          </div>
+          <div className="space-y-1.5 pt-1">
+            <CheckToggle
+              label="Draw Bounding Boxes"
+              checked={cfg.showBbox !== false && cfg.drawBoxes !== false}
+              onChange={(v) => updateNodeConfig(node.id, { showBbox: v, drawBoxes: v })}
+            />
+            <CheckToggle
+              label="Draw Class Labels & Score"
+              checked={cfg.drawLabels !== false}
+              onChange={(v) => updateNodeConfig(node.id, { drawLabels: v })}
+            />
+            <CheckToggle
+              label="Draw FPS / Latency HUD"
+              checked={cfg.showFpsHud !== false && cfg.drawFps !== false}
+              onChange={(v) => updateNodeConfig(node.id, { showFpsHud: v, drawFps: v })}
+            />
+          </div>
         </>
       )}
 
       {node.data.typeId === 'venc_enc' && (
         <>
-          <Field label="Codec">
-            <select
-              value={String(cfg.codec ?? 'H.264')}
-              onChange={(e) => updateNodeConfig(node.id, { codec: e.target.value as 'H.264' | 'H.265' | 'MJPEG' })}
-              className="w-full h-7 px-2 text-[11.5px] border border-slate-300 rounded bg-white"
-            >
-              <option value="H.264">H.264 (AVC)</option>
-              <option value="H.265">H.265 (HEVC)</option>
-              <option value="MJPEG">MJPEG</option>
-            </select>
-          </Field>
-          <Field label="Bitrate (kbps)">
-            <input
-              type="number"
-              step={256}
-              value={Number(cfg.bitrateKbps ?? 2048)}
-              onChange={(e) => updateNodeConfig(node.id, { bitrateKbps: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
-          </Field>
+          <SectionTitle label="Hardware Video Encoder" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Codec">
+              <select
+                value={String(cfg.codec ?? 'H.264')}
+                onChange={(e) => updateNodeConfig(node.id, { codec: e.target.value as 'H.264' | 'H.265' | 'MJPEG' })}
+                className={SELECT_CLS}
+              >
+                <option value="H.264">H.264 (AVC)</option>
+                <option value="H.265">H.265 (HEVC)</option>
+                <option value="MJPEG">MJPEG</option>
+              </select>
+            </Field>
+            <Field label="Rate Control">
+              <select
+                value={String(cfg.rcMode ?? 'CBR')}
+                onChange={(e) => updateNodeConfig(node.id, { rcMode: e.target.value as 'CBR' | 'VBR' | 'AVBR' })}
+                className={SELECT_CLS}
+              >
+                <option value="CBR">CBR (Constant)</option>
+                <option value="VBR">VBR (Variable)</option>
+                <option value="AVBR">AVBR (Adaptive)</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Resolution">
+              <select
+                value={String(cfg.resolution ?? '1920x1080')}
+                onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="640x480">640×480</option>
+                <option value="1280x720">1280×720</option>
+                <option value="1920x1080">1920×1080</option>
+                <option value="2592x1944">2592×1944</option>
+              </select>
+            </Field>
+            <Field label="Target FPS">
+              <select
+                value={Number(cfg.fps ?? 30)}
+                onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={10}>10 FPS</option>
+                <option value={15}>15 FPS</option>
+                <option value={25}>25 FPS</option>
+                <option value={30}>30 FPS</option>
+                <option value={60}>60 FPS</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Bitrate (kbps)">
+              <select
+                value={Number(cfg.bitrateKbps ?? 2048)}
+                onChange={(e) => updateNodeConfig(node.id, { bitrateKbps: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={512}>512 kbps</option>
+                <option value={1024}>1024 kbps</option>
+                <option value={1536}>1536 kbps</option>
+                <option value={2048}>2048 kbps</option>
+                <option value={3072}>3072 kbps</option>
+                <option value={4096}>4096 kbps</option>
+                <option value={6144}>6144 kbps</option>
+                <option value={8192}>8192 kbps</option>
+              </select>
+            </Field>
+            <Field label="GOP (frames)">
+              <select
+                value={Number(cfg.gop ?? 30)}
+                onChange={(e) => updateNodeConfig(node.id, { gop: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={1}>1 (All-I)</option>
+                <option value={15}>15</option>
+                <option value={30}>30</option>
+                <option value={60}>60</option>
+                <option value={90}>90</option>
+              </select>
+            </Field>
+          </div>
         </>
       )}
 
       {node.data.typeId === 'rtsp_server' && (
         <>
-          <Field label="RTSP Port">
-            <input
-              type="number"
-              value={Number(cfg.rtspPort ?? 554)}
-              onChange={(e) => updateNodeConfig(node.id, { rtspPort: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
-          </Field>
+          <SectionTitle label="RTSP Streaming Server" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="RTSP Port">
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={Number(cfg.rtspPort ?? 554)}
+                onChange={(e) => updateNodeConfig(node.id, { rtspPort: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="Transport">
+              <select
+                value={String(cfg.rtspTransport ?? 'TCP')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { rtspTransport: e.target.value as 'TCP' | 'UDP' | 'AUTO' })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="TCP">TCP (Interleaved)</option>
+                <option value="UDP">UDP (Low latency)</option>
+                <option value="AUTO">AUTO</option>
+              </select>
+            </Field>
+          </div>
           <Field label="Stream Path">
             <input
               type="text"
               value={String(cfg.rtspPath ?? '/live')}
               onChange={(e) => updateNodeConfig(node.id, { rtspPath: e.target.value })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
+              className={INPUT_CLS}
             />
+          </Field>
+          <Field label="Max Concurrent Clients">
+            <select
+              value={Number(cfg.maxClients ?? 4)}
+              onChange={(e) => updateNodeConfig(node.id, { maxClients: Number(e.target.value) })}
+              className={SELECT_CLS}
+            >
+              <option value={1}>1 client</option>
+              <option value={2}>2 clients</option>
+              <option value={4}>4 clients</option>
+              <option value={8}>8 clients</option>
+            </select>
           </Field>
         </>
       )}
 
       {(node.data.typeId === 'tpu_model' || node.data.typeId === 'yolov8_detector') && (
         <>
+          <SectionTitle label="TPU Inference Model" />
           <Field label="Model Path (.cvimodel)">
             {(() => {
               const currentModelPath = String(cfg.modelPath ?? '/mnt/data/models/yolov8n_int8.cvimodel');
@@ -607,7 +1043,7 @@ function NodePropertiesTab() {
                 <select
                   value={currentModelPath}
                   onChange={(e) => updateNodeConfig(node.id, { modelPath: e.target.value })}
-                  className="w-full h-7 px-2 font-mono text-[10.5px] border border-slate-300 rounded bg-white"
+                  className={SELECT_CLS}
                 >
                   {!existsInList && (
                     <option value={currentModelPath}>
@@ -623,15 +1059,67 @@ function NodePropertiesTab() {
               );
             })()}
           </Field>
-          <Field label="Quantization">
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Quantization">
+              <select
+                value={String(cfg.quantization ?? 'INT8')}
+                onChange={(e) => updateNodeConfig(node.id, { quantization: e.target.value as 'INT8' | 'BF16' | 'FP16' })}
+                className={SELECT_CLS}
+              >
+                <option value="INT8">INT8 (0.5 TOPS)</option>
+                <option value="BF16">BF16</option>
+                <option value="FP16">FP16</option>
+              </select>
+            </Field>
+            <Field label="Input Tensor">
+              <select
+                value={String(cfg.inputSize ?? '640x640')}
+                onChange={(e) => updateNodeConfig(node.id, { inputSize: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="224x224">224×224</option>
+                <option value="320x320">320×320</option>
+                <option value="416x416">416×416</option>
+                <option value="640x640">640×640</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Confidence">
+              <input
+                type="number"
+                step={0.05}
+                min={0.05}
+                max={0.99}
+                value={Number(cfg.confidence ?? 0.65)}
+                onChange={(e) => updateNodeConfig(node.id, { confidence: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="IoU Threshold">
+              <input
+                type="number"
+                step={0.05}
+                min={0.05}
+                max={0.99}
+                value={Number(cfg.iouThreshold ?? 0.45)}
+                onChange={(e) => updateNodeConfig(node.id, { iouThreshold: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+          <Field label="Classes Filter">
             <select
-              value={String(cfg.quantization ?? 'INT8')}
-              onChange={(e) => updateNodeConfig(node.id, { quantization: e.target.value as 'INT8' | 'BF16' | 'FP16' })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded bg-white"
+              value={String(cfg.classes ?? 'person,car,bottle')}
+              onChange={(e) => updateNodeConfig(node.id, { classes: e.target.value })}
+              className={SELECT_CLS}
             >
-              <option value="INT8">INT8 (0.5 TOPS native)</option>
-              <option value="BF16">BF16</option>
-              <option value="FP16">FP16</option>
+              <option value="person,car,bottle">person, car, bottle</option>
+              <option value="person">person only</option>
+              <option value="car,truck,bus,motorcycle">vehicles (COCO)</option>
+              <option value="face">face detection</option>
+              <option value="defect,scratch,dent">industrial defects</option>
+              <option value="all">all (80 COCO classes)</option>
             </select>
           </Field>
         </>
@@ -639,64 +1127,260 @@ function NodePropertiesTab() {
 
       {node.data.typeId === 'nms_postproc' && (
         <>
-          <Field label="Confidence Threshold">
-            <input
-              type="number"
-              step={0.05}
-              min={0.1}
-              max={0.99}
-              value={Number(cfg.confidence ?? 0.65)}
-              onChange={(e) => updateNodeConfig(node.id, { confidence: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
+          <SectionTitle label="NMS Post-Processing" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Confidence Threshold">
+              <input
+                type="number"
+                step={0.05}
+                min={0.05}
+                max={0.99}
+                value={Number(cfg.confidence ?? 0.65)}
+                onChange={(e) => updateNodeConfig(node.id, { confidence: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="IoU Threshold">
+              <input
+                type="number"
+                step={0.05}
+                min={0.05}
+                max={0.99}
+                value={Number(cfg.iouThreshold ?? 0.45)}
+                onChange={(e) => updateNodeConfig(node.id, { iouThreshold: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+          <Field label="Max Detections">
+            <select
+              value={Number(cfg.maxDetections ?? 50)}
+              onChange={(e) => updateNodeConfig(node.id, { maxDetections: Number(e.target.value) })}
+              className={SELECT_CLS}
+            >
+              <option value={10}>10 boxes</option>
+              <option value={25}>25 boxes</option>
+              <option value={50}>50 boxes</option>
+              <option value={100}>100 boxes</option>
+              <option value={200}>200 boxes</option>
+            </select>
           </Field>
-          <Field label="IoU Threshold">
-            <input
-              type="number"
-              step={0.05}
-              min={0.1}
-              max={0.99}
-              value={Number(cfg.iouThreshold ?? 0.45)}
-              onChange={(e) => updateNodeConfig(node.id, { iouThreshold: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
+          <CheckToggle
+            label="Class-Aware NMS"
+            checked={cfg.classAwareNms !== false}
+            onChange={(v) => updateNodeConfig(node.id, { classAwareNms: v })}
+          />
+        </>
+      )}
+
+      {node.data.typeId === 'object_tracker' && (
+        <>
+          <SectionTitle label="Multi-Object Tracker" />
+          <Field label="Tracker Algorithm">
+            <select
+              value={String(cfg.trackerType ?? 'ByteTrack')}
+              onChange={(e) =>
+                updateNodeConfig(node.id, { trackerType: e.target.value as 'ByteTrack' | 'SORT' | 'IOU' })
+              }
+              className={SELECT_CLS}
+            >
+              <option value="ByteTrack">ByteTrack (Recommended)</option>
+              <option value="SORT">SORT (Kalman + Hungarian)</option>
+              <option value="IOU">IOU Fast Matcher</option>
+            </select>
           </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Max Missed Frames">
+              <select
+                value={Number(cfg.maxMissedFrames ?? 30)}
+                onChange={(e) => updateNodeConfig(node.id, { maxMissedFrames: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={10}>10 frames</option>
+                <option value={20}>20 frames</option>
+                <option value={30}>30 frames</option>
+                <option value={60}>60 frames</option>
+              </select>
+            </Field>
+            <Field label="Min Track Hits">
+              <select
+                value={Number(cfg.minTrackHits ?? 3)}
+                onChange={(e) => updateNodeConfig(node.id, { minTrackHits: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={1}>1 hit</option>
+                <option value={2}>2 hits</option>
+                <option value={3}>3 hits</option>
+                <option value={5}>5 hits</option>
+              </select>
+            </Field>
+          </div>
         </>
       )}
 
       {node.data.typeId === 'freertos_task' && (
         <>
-          <Field label="Task Priority (1..7)">
-            <input
-              type="number"
-              min={1}
-              max={7}
-              value={Number(cfg.priority ?? 3)}
-              onChange={(e) => updateNodeConfig(node.id, { priority: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
+          <SectionTitle label="FreeRTOS Task (Little Core)" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Priority">
+              <select
+                value={Number(cfg.priority ?? 3)}
+                onChange={(e) => updateNodeConfig(node.id, { priority: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                {[1, 2, 3, 4, 5, 6, 7].map((p) => (
+                  <option key={p} value={p}>
+                    P{p} {p === 1 ? '(Idle+1)' : p === 7 ? '(Highest)' : ''}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Stack Size">
+              <select
+                value={Number(cfg.stackSize ?? 4096)}
+                onChange={(e) => updateNodeConfig(node.id, { stackSize: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={1024}>1 KB</option>
+                <option value={2048}>2 KB</option>
+                <option value={4096}>4 KB</option>
+                <option value={8192}>8 KB</option>
+                <option value={16384}>16 KB</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Loop Period">
+              <select
+                value={Number(cfg.periodMs ?? 20)}
+                onChange={(e) => updateNodeConfig(node.id, { periodMs: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={5}>5 ms (200 Hz)</option>
+                <option value={10}>10 ms (100 Hz)</option>
+                <option value={20}>20 ms (50 Hz)</option>
+                <option value={50}>50 ms (20 Hz)</option>
+                <option value={100}>100 ms (10 Hz)</option>
+                <option value={500}>500 ms (2 Hz)</option>
+                <option value={1000}>1000 ms (1 Hz)</option>
+              </select>
+            </Field>
+            <Field label="IPC Queue Depth">
+              <select
+                value={Number(cfg.queueDepth ?? 8)}
+                onChange={(e) => updateNodeConfig(node.id, { queueDepth: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={4}>4 msgs</option>
+                <option value={8}>8 msgs</option>
+                <option value={16}>16 msgs</option>
+                <option value={32}>32 msgs</option>
+              </select>
+            </Field>
+          </div>
+        </>
+      )}
+
+      {node.data.typeId === 'mcu8051_loop' && (
+        <>
+          <SectionTitle label="8051 Subsystem" />
+          <Field label="Operating Mode">
+            <select
+              value={String(cfg.mcuMode ?? 'HEARTBEAT')}
+              onChange={(e) =>
+                updateNodeConfig(node.id, {
+                  mcuMode: e.target.value as 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO',
+                })
+              }
+              className={SELECT_CLS}
+            >
+              <option value="HEARTBEAT">HEARTBEAT (LED / Watchdog)</option>
+              <option value="LOW_POWER_WAKE">LOW_POWER_WAKE (Deep Sleep)</option>
+              <option value="POLL_IO">POLL_IO (Sensor Scan)</option>
+            </select>
           </Field>
-          <Field label="Loop Period (ms)">
-            <input
-              type="number"
-              value={Number(cfg.periodMs ?? 20)}
-              onChange={(e) => updateNodeConfig(node.id, { periodMs: Number(e.target.value) })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
-            />
-          </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Loop Rate">
+              <select
+                value={Number(cfg.loopHz ?? 100)}
+                onChange={(e) => updateNodeConfig(node.id, { loopHz: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={1}>1 Hz</option>
+                <option value={2}>2 Hz</option>
+                <option value={10}>10 Hz</option>
+                <option value={50}>50 Hz</option>
+                <option value={100}>100 Hz</option>
+                <option value={250}>250 Hz</option>
+                <option value={500}>500 Hz</option>
+                <option value={1000}>1000 Hz</option>
+              </select>
+            </Field>
+            <Field label="Wake Pin">
+              <select
+                value={String(cfg.wakePin ?? 'J4-47')}
+                onChange={(e) => updateNodeConfig(node.id, { wakePin: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="J4-47">J4-47 (PWR_GPIO_0)</option>
+                <option value="J4-48">J4-48 (PWR_GPIO_1)</option>
+                <option value="J4-49">J4-49 (PWR_GPIO_2)</option>
+                <option value="J4-50">J4-50 (PWR_GPIO_3)</option>
+              </select>
+            </Field>
+          </div>
         </>
       )}
 
       {node.data.typeId === 'mailbox_ipc' && (
         <div className="space-y-2">
+          <SectionTitle label="Mailbox IPC Bridge" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Command ID (Hex)">
+              <input
+                type="number"
+                min={0}
+                max={255}
+                value={Number(cfg.cmdId ?? 1)}
+                onChange={(e) => updateNodeConfig(node.id, { cmdId: Number(e.target.value) })}
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="Timeout (ms)">
+              <select
+                value={Number(cfg.ipcTimeoutMs ?? 50)}
+                onChange={(e) => updateNodeConfig(node.id, { ipcTimeoutMs: Number(e.target.value) })}
+                className={SELECT_CLS}
+              >
+                <option value={0}>0 ms (Async)</option>
+                <option value={10}>10 ms</option>
+                <option value={50}>50 ms</option>
+                <option value={100}>100 ms</option>
+                <option value={500}>500 ms</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="Channel Name">
+            <input
+              type="text"
+              value={String(cfg.channelName ?? 'vision_ctrl')}
+              onChange={(e) => updateNodeConfig(node.id, { channelName: e.target.value })}
+              className={INPUT_CLS}
+            />
+          </Field>
           <Field label="C Struct Name">
             <input
               type="text"
               value={String(cfg.structName ?? 'target_msg_t')}
               onChange={(e) => updateNodeConfig(node.id, { structName: e.target.value })}
-              className="w-full h-7 px-2 font-mono text-[11.5px] border border-slate-300 rounded"
+              className={INPUT_CLS}
             />
           </Field>
+          <CheckToggle
+            label="Blocking Send (Wait ACK)"
+            checked={Boolean(cfg.ipcBlocking)}
+            onChange={(v) => updateNodeConfig(node.id, { ipcBlocking: v })}
+          />
           <div className="border border-slate-200 rounded bg-slate-50 p-2 font-mono text-[10px] space-y-0.5 text-slate-700">
             <div className="text-slate-500">typedef struct {'{'}</div>
             {(cfg.structFields ?? []).map((f, idx) => (
@@ -711,6 +1395,7 @@ function NodePropertiesTab() {
 
       {node.data.category === 'peripherals' && (
         <>
+          <SectionTitle label="Pinmux & Peripheral Config" />
           <Field label="J3 / J4 Physical Pin">
             <select
               value={String(cfg.pinId ?? '')}
@@ -721,7 +1406,7 @@ function NodePropertiesTab() {
                   pinFunc: nextPin?.altFunctions[0] ?? nextPin?.defaultFunc ?? 'GPIO',
                 });
               }}
-              className="w-full h-7 px-2 font-mono text-[11px] border border-slate-300 rounded bg-white"
+              className={SELECT_CLS}
             >
               {availPins.map((p) => {
                 const inUse = (pinAllocations[p.id] ?? []).some((a) => a.nodeId !== node.id);
@@ -740,7 +1425,7 @@ function NodePropertiesTab() {
               <select
                 value={String(cfg.pinFunc ?? currentPinDef.defaultFunc)}
                 onChange={(e) => updateNodeConfig(node.id, { pinFunc: e.target.value })}
-                className="w-full h-7 px-2 font-mono text-[11px] border border-slate-300 rounded bg-white"
+                className={SELECT_CLS}
               >
                 {currentPinDef.altFunctions.map((fn) => (
                   <option key={fn} value={fn}>
@@ -750,8 +1435,327 @@ function NodePropertiesTab() {
               </select>
             </Field>
           )}
+
+          {node.data.typeId === 'gpio_pin' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Direction">
+                  <select
+                    value={String(cfg.direction ?? 'OUT')}
+                    onChange={(e) => updateNodeConfig(node.id, { direction: e.target.value as 'OUT' | 'IN' })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="OUT">Output</option>
+                    <option value="IN">Input</option>
+                  </select>
+                </Field>
+                <Field label="Pull Resistor">
+                  <select
+                    value={String(cfg.pullMode ?? 'NONE')}
+                    onChange={(e) => updateNodeConfig(node.id, { pullMode: e.target.value as 'NONE' | 'UP' | 'DOWN' })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="NONE">None (Floating)</option>
+                    <option value="UP">Pull-Up</option>
+                    <option value="DOWN">Pull-Down</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Active Level">
+                  <select
+                    value={String(cfg.activeLevel ?? 'HIGH')}
+                    onChange={(e) => updateNodeConfig(node.id, { activeLevel: e.target.value as 'HIGH' | 'LOW' })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="HIGH">Active HIGH</option>
+                    <option value="LOW">Active LOW</option>
+                  </select>
+                </Field>
+                <Field label="Default State">
+                  <select
+                    value={Number(cfg.defaultState ?? 0)}
+                    onChange={(e) => updateNodeConfig(node.id, { defaultState: Number(e.target.value) as 0 | 1 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={0}>0 (LOW)</option>
+                    <option value={1}>1 (HIGH)</option>
+                  </select>
+                </Field>
+              </div>
+            </>
+          )}
+
+          {node.data.typeId === 'pwm_out' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Frequency">
+                  <select
+                    value={Number(cfg.pwmFreqHz ?? 50)}
+                    onChange={(e) => updateNodeConfig(node.id, { pwmFreqHz: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={50}>50 Hz (Servo)</option>
+                    <option value={100}>100 Hz</option>
+                    <option value={500}>500 Hz</option>
+                    <option value={1000}>1 kHz (LED/Motor)</option>
+                    <option value={5000}>5 kHz</option>
+                    <option value={10000}>10 kHz</option>
+                    <option value={25000}>25 kHz (Fan)</option>
+                  </select>
+                </Field>
+                <Field label="Polarity">
+                  <select
+                    value={String(cfg.pwmPolarity ?? 'NORMAL')}
+                    onChange={(e) => updateNodeConfig(node.id, { pwmPolarity: e.target.value as 'NORMAL' | 'INVERTED' })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="NORMAL">Normal</option>
+                    <option value="INVERTED">Inverted</option>
+                  </select>
+                </Field>
+              </div>
+              <Field label={`Duty Cycle (${Number(cfg.pwmDutyPct ?? 7.5)}%)`}>
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  max={100}
+                  value={Number(cfg.pwmDutyPct ?? 7.5)}
+                  onChange={(e) => updateNodeConfig(node.id, { pwmDutyPct: Number(e.target.value) })}
+                  className={INPUT_CLS}
+                />
+              </Field>
+            </>
+          )}
+
+          {node.data.typeId === 'i2c_master' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="I2C Bus">
+                  <select
+                    value={String(cfg.i2cBus ?? '/dev/i2c-2')}
+                    onChange={(e) => updateNodeConfig(node.id, { i2cBus: e.target.value })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="/dev/i2c-0">/dev/i2c-0</option>
+                    <option value="/dev/i2c-1">/dev/i2c-1</option>
+                    <option value="/dev/i2c-2">/dev/i2c-2</option>
+                    <option value="/dev/i2c-3">/dev/i2c-3</option>
+                  </select>
+                </Field>
+                <Field label="Bus Speed">
+                  <select
+                    value={Number(cfg.i2cSpeedHz ?? 400000)}
+                    onChange={(e) => updateNodeConfig(node.id, { i2cSpeedHz: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={100000}>100 kHz (Standard)</option>
+                    <option value={400000}>400 kHz (Fast)</option>
+                    <option value={1000000}>1 MHz (Fast+)</option>
+                  </select>
+                </Field>
+              </div>
+              <Field label="Slave Address (7-bit Hex)">
+                <input
+                  type="text"
+                  value={String(cfg.i2cAddr ?? '0x3C')}
+                  onChange={(e) => updateNodeConfig(node.id, { i2cAddr: e.target.value })}
+                  placeholder="0x3C"
+                  className={INPUT_CLS}
+                />
+              </Field>
+            </>
+          )}
+
+          {node.data.typeId === 'spi_master' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="SPI Device">
+                  <select
+                    value={String(cfg.spiBus ?? '/dev/spidev2.0')}
+                    onChange={(e) => updateNodeConfig(node.id, { spiBus: e.target.value })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="/dev/spidev1.0">/dev/spidev1.0</option>
+                    <option value="/dev/spidev2.0">/dev/spidev2.0</option>
+                    <option value="/dev/spidev3.0">/dev/spidev3.0</option>
+                  </select>
+                </Field>
+                <Field label="Clock Speed">
+                  <select
+                    value={Number(cfg.spiClockHz ?? 10000000)}
+                    onChange={(e) => updateNodeConfig(node.id, { spiClockHz: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={1000000}>1 MHz</option>
+                    <option value={4000000}>4 MHz</option>
+                    <option value={10000000}>10 MHz</option>
+                    <option value={20000000}>20 MHz</option>
+                    <option value={40000000}>40 MHz</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="SPI Mode">
+                  <select
+                    value={Number(cfg.spiMode ?? 0)}
+                    onChange={(e) => updateNodeConfig(node.id, { spiMode: Number(e.target.value) as 0 | 1 | 2 | 3 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={0}>Mode 0 (CPOL=0, CPHA=0)</option>
+                    <option value={1}>Mode 1 (CPOL=0, CPHA=1)</option>
+                    <option value={2}>Mode 2 (CPOL=1, CPHA=0)</option>
+                    <option value={3}>Mode 3 (CPOL=1, CPHA=1)</option>
+                  </select>
+                </Field>
+                <Field label="Bits / Word">
+                  <select
+                    value={Number(cfg.spiBitsPerWord ?? 8)}
+                    onChange={(e) => updateNodeConfig(node.id, { spiBitsPerWord: Number(e.target.value) as 8 | 16 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={8}>8-bit</option>
+                    <option value={16}>16-bit</option>
+                  </select>
+                </Field>
+              </div>
+            </>
+          )}
+
+          {node.data.typeId === 'uart_comm' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="UART Device">
+                  <select
+                    value={String(cfg.uartDev ?? '/dev/ttyS1')}
+                    onChange={(e) => updateNodeConfig(node.id, { uartDev: e.target.value })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="/dev/ttyS1">/dev/ttyS1</option>
+                    <option value="/dev/ttyS2">/dev/ttyS2</option>
+                    <option value="/dev/ttyS3">/dev/ttyS3</option>
+                    <option value="/dev/ttyS4">/dev/ttyS4</option>
+                  </select>
+                </Field>
+                <Field label="Baud Rate">
+                  <select
+                    value={Number(cfg.baudRate ?? 115200)}
+                    onChange={(e) => updateNodeConfig(node.id, { baudRate: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={9600}>9600</option>
+                    <option value={19200}>19200</option>
+                    <option value={38400}>38400</option>
+                    <option value={57600}>57600</option>
+                    <option value={115200}>115200</option>
+                    <option value={921600}>921600</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <Field label="Data Bits">
+                  <select
+                    value={Number(cfg.uartDataBits ?? 8)}
+                    onChange={(e) => updateNodeConfig(node.id, { uartDataBits: Number(e.target.value) as 7 | 8 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={7}>7</option>
+                    <option value={8}>8</option>
+                  </select>
+                </Field>
+                <Field label="Parity">
+                  <select
+                    value={String(cfg.uartParity ?? 'NONE')}
+                    onChange={(e) => updateNodeConfig(node.id, { uartParity: e.target.value as 'NONE' | 'EVEN' | 'ODD' })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="NONE">None</option>
+                    <option value="EVEN">Even</option>
+                    <option value="ODD">Odd</option>
+                  </select>
+                </Field>
+                <Field label="Stop Bits">
+                  <select
+                    value={Number(cfg.uartStopBits ?? 1)}
+                    onChange={(e) => updateNodeConfig(node.id, { uartStopBits: Number(e.target.value) as 1 | 2 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={1}>1</option>
+                    <option value={2}>2</option>
+                  </select>
+                </Field>
+              </div>
+            </>
+          )}
+
+          {node.data.typeId === 'adc_read' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="ADC Channel">
+                  <select
+                    value={String(cfg.adcChannel ?? 'ADC1')}
+                    onChange={(e) => updateNodeConfig(node.id, { adcChannel: e.target.value })}
+                    className={SELECT_CLS}
+                  >
+                    <option value="ADC1">ADC1 (GP10)</option>
+                    <option value="ADC2">ADC2 (GP11)</option>
+                    <option value="ADC3">ADC3 (GP26)</option>
+                  </select>
+                </Field>
+                <Field label="Sample Rate">
+                  <select
+                    value={Number(cfg.sampleRateHz ?? 100)}
+                    onChange={(e) => updateNodeConfig(node.id, { sampleRateHz: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={1}>1 Hz</option>
+                    <option value={10}>10 Hz</option>
+                    <option value={50}>50 Hz</option>
+                    <option value={100}>100 Hz</option>
+                    <option value={500}>500 Hz</option>
+                    <option value={1000}>1 kHz</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Vref (mV)">
+                  <select
+                    value={Number(cfg.adcVrefMv ?? 1800)}
+                    onChange={(e) => updateNodeConfig(node.id, { adcVrefMv: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={1800}>1800 mV (SG2000)</option>
+                    <option value={3300}>3300 mV (Divider)</option>
+                  </select>
+                </Field>
+                <Field label="Resolution">
+                  <select
+                    value={Number(cfg.adcResolutionBits ?? 12)}
+                    onChange={() => updateNodeConfig(node.id, { adcResolutionBits: 12 })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={12}>12-bit SAR</option>
+                  </select>
+                </Field>
+              </div>
+            </>
+          )}
         </>
       )}
+    </div>
+  );
+}
+
+const SELECT_CLS =
+  'w-full h-7 px-2 font-mono text-[11px] border border-slate-300 rounded bg-white outline-none focus:border-[#107C41]';
+const INPUT_CLS =
+  'w-full h-7 px-2 font-mono text-[11px] border border-slate-300 rounded outline-none focus:border-[#107C41]';
+
+function SectionTitle({ label }: { label: string }) {
+  return (
+    <div className="pt-1 pb-0.5 text-[10px] font-semibold text-slate-500 uppercase tracking-wider border-b border-slate-100">
+      {label}
     </div>
   );
 }

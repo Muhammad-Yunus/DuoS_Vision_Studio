@@ -159,6 +159,27 @@ function SchematicSymbol({ symbol, color }: { symbol: SchematicSymbolId; color: 
   }
 }
 
+const NODE_W = 192; // 12 * 16
+const HEADER_H = 32; // 2 * 16
+const BODY_H = 96; // 6 * 16
+const NODE_H = HEADER_H + BODY_H; // 128 = 8 * 16
+
+/**
+ * Compute exact 16px-grid-snapped vertical handle center offsets from the node top edge.
+ * - 1 port  -> [80] (exact center of 96px body)
+ * - 2 ports -> [64, 96] (32px top, 32px gap, 32px bottom)
+ * - 3 ports -> [48, 80, 112] (16px top, 32px gap, 16px bottom)
+ */
+function getPortYPositions(count: number): number[] {
+  if (count <= 0) return [];
+  if (count === 1) return [80];
+  if (count === 2) return [64, 96];
+  if (count === 3) return [48, 80, 112];
+  const step = Math.max(16, Math.floor((BODY_H - 16) / (count - 1) / 16) * 16);
+  const startY = HEADER_H + Math.round(((BODY_H - step * (count - 1)) / 2) / 16) * 16;
+  return Array.from({ length: count }, (_, i) => startY + i * step);
+}
+
 export function SchematicNode({ id, data }: NodeProps) {
   const nodeData = data as StudioNodeData;
   const editorMode = useStudioStore((s) => s.editorMode);
@@ -172,8 +193,8 @@ export function SchematicNode({ id, data }: NodeProps) {
     nodeData.domain === 'shared' || nodeData.domain === editorMode;
   const isGhost = !isInActiveMode && nodeData.typeId !== 'mailbox_ipc';
 
-  const maxPorts = Math.max(nodeData.inputs.length, nodeData.outputs.length, 1);
-  const bodyMinHeight = showNodePreviews ? 96 : Math.max(66, maxPorts * 26 + 24);
+  const inputYs = getPortYPositions(nodeData.inputs.length);
+  const outputYs = getPortYPositions(nodeData.outputs.length);
 
   // Subtle summary label shown when Node Previews toggle is active
   const previewDetail = (() => {
@@ -199,6 +220,9 @@ export function SchematicNode({ id, data }: NodeProps) {
     if (nodeData.typeId === 'freertos_task') {
       return `P${cfg.priority ?? 3} · ${cfg.periodMs ?? 20}ms`;
     }
+    if (nodeData.typeId === 'mcu8051_loop') {
+      return `${cfg.loopHz ?? 100}Hz · ${cfg.mcuMode ?? 'HEARTBEAT'}`;
+    }
     if (nodeData.typeId === 'mailbox_ipc') {
       return `CMD 0x${Number(cfg.cmdId ?? 1).toString(16).padStart(2, '0')} · ${cfg.structName ?? 'msg_t'}`;
     }
@@ -213,131 +237,155 @@ export function SchematicNode({ id, data }: NodeProps) {
 
   return (
     <div
-      className="select-none transition-opacity duration-150"
+      className="relative select-none transition-opacity duration-150"
       style={{
-        width: 192,
+        width: NODE_W,
+        height: NODE_H,
         borderRadius: 0,
-        border: `1.25px solid ${resolvedBorderColor}`,
+        boxSizing: 'border-box',
         backgroundColor: nodeData.bodyTint || '#FFFFFF',
         opacity: isGhost ? 0.38 : 1,
         boxShadow: hasError
-          ? '0 0 0 1px rgba(220, 38, 38, 0.25)'
-          : 'none',
+          ? `inset 0 0 0 1.5px ${resolvedBorderColor}, 0 0 0 1px rgba(220, 38, 38, 0.25)`
+          : `inset 0 0 0 1.25px ${resolvedBorderColor}`,
       }}
     >
-      {/* Flat color-coded header bar matching mockup */}
+      {/* Fixed 32px color-coded header bar (2 grid units) */}
       <div
-        className="px-2 py-1 flex items-center justify-between gap-1"
+        className="px-2 flex items-center justify-between gap-1 overflow-hidden"
         style={{
+          height: HEADER_H,
           backgroundColor: nodeData.headerBg,
           color: nodeData.headerText,
-          borderBottom: `1px solid ${resolvedBorderColor}`,
+          boxShadow: `inset 0 1.25px 0 0 ${resolvedBorderColor}, inset 1.25px 0 0 0 ${resolvedBorderColor}, inset -1.25px 0 0 0 ${resolvedBorderColor}, inset 0 -1px 0 0 ${resolvedBorderColor}`,
         }}
       >
         <div className="min-w-0 flex-1">
-          <div className="text-[10.5px] font-semibold leading-tight truncate">
+          <div className="text-[10.5px] font-semibold leading-[1.15] truncate">
             {nodeData.title}
           </div>
-          <div className="text-[9.5px] font-mono leading-tight opacity-85 truncate">
+          <div className="text-[9px] font-mono leading-[1.15] opacity-85 truncate">
             {nodeData.instanceName}
           </div>
         </div>
+        {(hasError || hasWarn) && (
+          <span
+            className={`shrink-0 px-1 py-0.5 text-[7.5px] font-bold uppercase tracking-tight border leading-none ${
+              hasError
+                ? 'bg-red-50 text-red-700 border-red-400'
+                : 'bg-amber-50 text-amber-800 border-amber-400'
+            }`}
+            title={hasError ? 'DRC Error' : 'DRC Warning'}
+          >
+            {hasError ? 'ERR' : 'WARN'}
+          </span>
+        )}
       </div>
 
-      {/* Main Schematic Body with Left Inputs / Centered SVG / Right Outputs */}
+      {/* Fixed 96px schematic body (6 grid units) */}
       <div
-        className="relative flex flex-col items-center justify-center px-1.5 py-2"
-        style={{ minHeight: bodyMinHeight }}
+        className="relative flex flex-col items-center justify-center px-6 overflow-hidden"
+        style={{ height: BODY_H }}
       >
-        {/* Centered Schematic Hardware Symbol or VPSS summary matching mockup */}
         {nodeData.typeId === 'vpss_proc' ? (
-          <div className="flex flex-col items-center justify-center text-center pointer-events-none px-8 py-0.5">
+          <div className="flex flex-col items-center justify-center text-center pointer-events-none">
             <SchematicSymbol symbol={nodeData.symbol} color={nodeData.headerText} />
-            <div className="mt-1 text-[8px] font-mono text-slate-600 leading-tight whitespace-nowrap">
-              <div>{String(nodeData.config.chn0Resolution ?? '640x640')} RGB</div>
-              <div>{String(nodeData.config.chn1Resolution ?? '1920x1080')} NV21</div>
+            <div className="mt-1 text-[7.5px] font-mono text-slate-600 leading-tight whitespace-nowrap">
+              <div>{String(nodeData.config.chn0Resolution ?? '640x640')} {String(nodeData.config.chn0Format ?? 'RGB').split('_')[0]}</div>
+              <div>{String(nodeData.config.chn1Resolution ?? '1920x1080')} {String(nodeData.config.chn1Format ?? 'NV21')}</div>
             </div>
           </div>
         ) : (
-          <div className="flex flex-col items-center justify-center pointer-events-none px-6">
+          <div className="flex flex-col items-center justify-center pointer-events-none">
             <SchematicSymbol symbol={nodeData.symbol} color={nodeData.headerText} />
             {nodeData.typeId === 'rtsp_server' && (
-              <div className="mt-1 text-[8.5px] font-mono text-slate-600 truncate max-w-[144px]">
-                rtsp://192.168.42.1:{String(nodeData.config.rtspPort ?? 554)}{String(nodeData.config.rtspPath ?? '/live')}
+              <div className="mt-1 text-[7.5px] font-mono text-slate-600 truncate max-w-[140px]">
+                :{String(nodeData.config.rtspPort ?? 554)}{String(nodeData.config.rtspPath ?? '/live')}
               </div>
             )}
             {showNodePreviews && nodeData.typeId !== 'rtsp_server' && (
-              <div className="mt-1 px-1.5 py-0.5 bg-white/90 border border-slate-300 text-[8.5px] font-mono text-slate-700 max-w-[146px] truncate tabular-nums">
+              <div className="mt-1 px-1.5 py-0.5 bg-white/95 border border-slate-300 text-[7.5px] font-mono text-slate-700 max-w-[136px] truncate tabular-nums leading-none">
                 {previewDetail}
               </div>
             )}
           </div>
         )}
-
-        {/* Left Input Pin Terminals */}
-        <div className="absolute left-0 top-0 bottom-0 flex flex-col justify-around py-1.5 pointer-events-none">
-          {nodeData.inputs.map((port) => {
-            const busStyle = BUS_STYLE_META[port.busType];
-            return (
-              <div key={port.id} className="relative flex items-center h-5 pointer-events-auto">
-                <Handle
-                  type="target"
-                  position={Position.Left}
-                  id={port.id}
-                  style={{
-                    backgroundColor: '#FFFFFF',
-                    borderColor: busStyle.color,
-                    borderWidth: 1.5,
-                    borderRadius: 0,
-                  }}
-                  title={`${port.label} (${port.busType})`}
-                />
-                <span className="ml-2 text-[8.5px] font-mono text-slate-700 bg-white/90 px-0.5 leading-none whitespace-nowrap">
-                  {port.label}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Right Output Pin Terminals */}
-        <div className="absolute right-0 top-0 bottom-0 flex flex-col justify-around py-1.5 items-end pointer-events-none">
-          {nodeData.outputs.map((port) => {
-            const busStyle = BUS_STYLE_META[port.busType];
-            return (
-              <div key={port.id} className="relative flex items-center justify-end h-5 pointer-events-auto">
-                <span className="mr-2 text-[8.5px] font-mono text-slate-700 bg-white/90 px-0.5 leading-none whitespace-nowrap">
-                  {port.label}
-                </span>
-                <Handle
-                  type="source"
-                  position={Position.Right}
-                  id={port.id}
-                  style={{
-                    backgroundColor: '#FFFFFF',
-                    borderColor: busStyle.color,
-                    borderWidth: 1.5,
-                    borderRadius: 0,
-                  }}
-                  title={`${port.label} (${port.busType})`}
-                />
-              </div>
-            );
-          })}
-        </div>
       </div>
 
-      {(hasError || hasWarn) && (
-        <div
-          className={`px-1.5 py-0.5 text-[9px] font-medium flex items-center gap-1 border-t ${
-            hasError
-              ? 'bg-red-50 text-red-700 border-red-300'
-              : 'bg-amber-50 text-amber-800 border-amber-300'
-          }`}
-        >
-          <span>{hasError ? 'DRC Error' : 'DRC Warning'}</span>
-        </div>
-      )}
+      {/* Exact grid-snapped Left Input Handles + labels */}
+      {nodeData.inputs.map((port, idx) => {
+        const busStyle = BUS_STYLE_META[port.busType];
+        const portY = inputYs[idx];
+        return (
+          <React.Fragment key={port.id}>
+            <Handle
+              type="target"
+              position={Position.Left}
+              id={port.id}
+              style={{
+                position: 'absolute',
+                left: 0,
+                top: portY,
+                width: 8,
+                height: 8,
+                transform: 'translate(-50%, -50%)',
+                backgroundColor: '#FFFFFF',
+                borderColor: busStyle.color,
+                borderWidth: 1.5,
+                borderRadius: 0,
+              }}
+              title={`${port.label} (${port.busType})`}
+            />
+            <span
+              className="absolute left-2 text-[8px] font-mono text-slate-700 bg-white/90 px-0.5 leading-none whitespace-nowrap pointer-events-none"
+              style={{
+                top: portY,
+                transform: 'translateY(-50%)',
+              }}
+            >
+              {port.label}
+            </span>
+          </React.Fragment>
+        );
+      })}
+
+      {/* Exact grid-snapped Right Output Handles + labels */}
+      {nodeData.outputs.map((port, idx) => {
+        const busStyle = BUS_STYLE_META[port.busType];
+        const portY = outputYs[idx];
+        return (
+          <React.Fragment key={port.id}>
+            <span
+              className="absolute right-2 text-[8px] font-mono text-slate-700 bg-white/90 px-0.5 leading-none whitespace-nowrap pointer-events-none text-right"
+              style={{
+                top: portY,
+                transform: 'translateY(-50%)',
+              }}
+            >
+              {port.label}
+            </span>
+            <Handle
+              type="source"
+              position={Position.Right}
+              id={port.id}
+              style={{
+                position: 'absolute',
+                right: 0,
+                top: portY,
+                left: 'auto',
+                width: 8,
+                height: 8,
+                transform: 'translate(50%, -50%)',
+                backgroundColor: '#FFFFFF',
+                borderColor: busStyle.color,
+                borderWidth: 1.5,
+                borderRadius: 0,
+              }}
+              title={`${port.label} (${port.busType})`}
+            />
+          </React.Fragment>
+        );
+      })}
     </div>
   );
 }

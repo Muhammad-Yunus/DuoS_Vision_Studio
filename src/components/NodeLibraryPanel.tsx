@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   CameraRegular,
   ChevronDownRegular,
+  ChevronLeftRegular,
   ChevronRightRegular,
   CodeRegular,
   CubeRegular,
@@ -64,6 +65,7 @@ function getSymbolIcon(symbol: SchematicSymbolId) {
 }
 
 export function NodeLibraryPanel() {
+  const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState('');
   const [expanded, setExpanded] = useState<Record<NodeCategoryId, boolean>>({
     video_pipeline: true,
@@ -90,13 +92,44 @@ export function NodeLibraryPanel() {
   const toggleCat = (id: NodeCategoryId) =>
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
 
+  if (collapsed) {
+    return (
+      <aside className="w-8 shrink-0 bg-white border-r border-slate-200 flex flex-col items-center h-full">
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          title="Expand Block Library"
+          aria-label="Expand Block Library"
+          className="w-full h-full flex flex-col items-center justify-center gap-2 hover:bg-[#F0FDF4] text-[#1E293B] hover:text-[#107C41] transition-colors cursor-pointer select-none py-3"
+        >
+          <ChevronRightRegular className="w-3.5 h-3.5 shrink-0" />
+          <span
+            className="text-[10.5px] font-semibold tracking-[0.14em] uppercase whitespace-nowrap"
+            style={{ writingMode: 'vertical-rl', transform: 'rotate(180deg)' }}
+          >
+            BLOCK LIBRARY
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside className="w-[214px] shrink-0 bg-white border-r border-slate-200 flex flex-col h-full overflow-hidden">
       <div className="px-3 pt-3 pb-2.5">
-        <div className="flex items-center justify-between mb-2">
-          <h2 className="text-[11px] font-semibold tracking-wider text-[#1E293B] uppercase">
-            Node Library ({filteredTemplates.length})
+        <div className="flex items-center justify-between mb-2 gap-1">
+          <h2 className="text-[11px] font-semibold tracking-wider text-[#1E293B] uppercase truncate">
+            Block Library ({filteredTemplates.length})
           </h2>
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            title="Collapse Block Library"
+            aria-label="Collapse Block Library"
+            className="p-0.5 rounded text-slate-400 hover:text-slate-800 hover:bg-slate-100 shrink-0"
+          >
+            <ChevronLeftRegular className="w-3.5 h-3.5" />
+          </button>
         </div>
         <div className="relative">
           <SearchRegular className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
