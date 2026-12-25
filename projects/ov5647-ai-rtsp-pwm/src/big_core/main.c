@@ -294,9 +294,9 @@ static int init_venc_and_osd(void) {
     memset(&rgn_chn_attr, 0, sizeof(rgn_chn_attr));
     rgn_chn_attr.bShow = CVI_TRUE;
     rgn_chn_attr.enType = OVERLAY_RGN;
-    rgn_chn_attr.unAttr.stOverlayChn.stPoint.s32X = 0;
-    rgn_chn_attr.unAttr.stOverlayChn.stPoint.s32Y = 0;
-    rgn_chn_attr.unAttr.stOverlayChn.u32Layer = 0;
+    rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32X = 0;
+    rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32Y = 0;
+    rgn_chn_attr.unChnAttr.stOverlayChn.u32Layer = 0;
     s32Ret = CVI_RGN_AttachToChn(g_osd_handle, &rgn_chn, &rgn_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_RGN_AttachToChn failed: 0x%x\n", s32Ret);
