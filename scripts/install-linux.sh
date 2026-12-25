@@ -15,8 +15,8 @@
 # ==============================================================================
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="${DUOS_SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+REPO_ROOT="${DUOS_REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 LOG_DIR="${REPO_ROOT}/logs"
 mkdir -p "${LOG_DIR}"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"

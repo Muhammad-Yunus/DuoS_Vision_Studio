@@ -214,11 +214,15 @@ try {
     # 3. Delegate Linux SDK/toolchain setup to scripts/install-linux.sh --sdk-only inside WSL 2
     Write-Log INFO "Step 3/5: Installing/verifying Milk-V Duo SDK V2 & toolchains inside WSL 2 ($selectedDistro)..."
     $wslRepoRoot = Convert-WinPathToWsl $RepoRoot
-    $wslScript = "$wslRepoRoot/scripts/install-linux.sh"
-    $bashArgs = @('-d', $selectedDistro, '--', 'bash', $wslScript, '--sdk-only', '--yes')
-    if ($DryRun) { $bashArgs += '--dry-run' }
-    if ($SkipSdk) { $bashArgs += '--skip-sdk' }
-    if ($SdkDir) { $bashArgs += @('--sdk-dir', $SdkDir) }
+    $wslScriptDir = "$wslRepoRoot/scripts"
+    $wslScript = "$wslScriptDir/install-linux.sh"
+    $innerArgs = @('--sdk-only', '--yes')
+    if ($DryRun) { $innerArgs += '--dry-run' }
+    if ($SkipSdk) { $innerArgs += '--skip-sdk' }
+    if ($SdkDir) { $innerArgs += @('--sdk-dir', $SdkDir) }
+    $esc = { param([string]$s) "'" + ($s -replace "'", "'\''") + "'" }
+    $innerCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux.sh $(($innerArgs | ForEach-Object { & $esc $_ }) -join ' ')"
+    $bashArgs = @('-d', $selectedDistro, '--', 'bash', '-c', $innerCmd)
 
     $parsedSdkDir = $SdkDir
     $parsedBigCc = ''
@@ -227,7 +231,7 @@ try {
     if ($DryRun -and ($installedDistros -notcontains $selectedDistro)) {
         Write-Log DRY-RUN "wsl.exe $($bashArgs -join ' ')"
     } else {
-        Write-Log CMD "wsl.exe $($bashArgs -join ' ')"
+        Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($innerArgs -join ' ')"
         $wslOutput = & wsl.exe @bashArgs
         $wslExit = $LASTEXITCODE
         $wslOutput | ForEach-Object { Write-Host $_; Add-Content -Path $LogFile -Value $_ -Encoding UTF8 }

@@ -1,0 +1,19 @@
+# Enforce LF line endings for shell scripts so WSL/Linux never hits CRLF errors
+*.sh text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+
+# Keep PowerShell scripts Windows-friendly (pure ASCII)
+*.ps1 text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.cvimodel binary
+*.onnx binary
+*.pt binary
