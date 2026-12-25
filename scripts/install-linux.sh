@@ -6,6 +6,8 @@
 #   ./scripts/install-linux.sh [options]
 # Options:
 #   --dry-run         Log planned actions without modifying the system
+#   --apt-only        Install only system apt/dnf/pacman dependencies and exit
+#   --skip-apt        Skip system package installation (assume deps pre-installed)
 #   --sdk-only        Install only build tools, SDCC, and Milk-V Duo SDK V2
 #                     (used by install-windows.ps1 inside WSL 2; skips Node/npm)
 #   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
@@ -25,6 +27,8 @@ TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="${LOG_DIR}/install-linux-${TIMESTAMP}.log"
 
 DRY_RUN=0
+APT_ONLY=0
+SKIP_APT=0
 SDK_ONLY=0
 SKIP_SDK=0
 SKIP_SDK_BUILD=0
@@ -62,6 +66,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --apt-only)
+      APT_ONLY=1
+      shift
+      ;;
+    --skip-apt)
+      SKIP_APT=1
       shift
       ;;
     --sdk-only)
@@ -138,12 +150,12 @@ detect_wsl() {
 IS_WSL="$(detect_wsl)"
 
 log "INFO" "================================================================="
-log "INFO" "DuoS Vision Studio — Linux/WSL Installer started"
+log "INFO" "DuoS Vision Studio - Linux/WSL Installer started"
 log "INFO" "Repo root  : ${REPO_ROOT}"
 log "INFO" "Log file   : ${LOG_FILE}"
 log "INFO" "SDK dir    : ${SDK_DIR}"
 log "INFO" "Host tools : ${HOST_TOOLS_DIR}"
-log "INFO" "WSL mode   : ${IS_WSL} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | build-full-os=${BUILD_FULL_OS} | skip-sdk-build=${SKIP_SDK_BUILD} | dry-run=${DRY_RUN}"
+log "INFO" "WSL mode   : ${IS_WSL} | apt-only=${APT_ONLY} | skip-apt=${SKIP_APT} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | build-full-os=${BUILD_FULL_OS} | skip-sdk-build=${SKIP_SDK_BUILD} | dry-run=${DRY_RUN}"
 log "INFO" "================================================================="
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -154,10 +166,17 @@ fi
 ARCH="$(uname -m)"
 log "INFO" "Detected architecture: ${ARCH}"
 
-# Detect sudo availability if non-root
-if [[ "${EUID}" -ne 0 ]]; then
+# Detect sudo availability if non-root (fail fast if non-interactive and password required)
+if [[ "${EUID}" -ne 0 && "${SKIP_APT}" -eq 0 ]]; then
   if command -v sudo >/dev/null 2>&1; then
-    SUDO="sudo"
+    if sudo -n true >/dev/null 2>&1; then
+      SUDO="sudo"
+    elif [[ -t 0 ]]; then
+      SUDO="sudo"
+    else
+      log "WARN" "sudo requires a password and stdin is non-interactive; package install commands will fail if missing packages are encountered."
+      SUDO="sudo -n"
+    fi
   else
     log "WARN" "Not running as root and 'sudo' not found. Missing system packages must be installed manually."
   fi
@@ -177,6 +196,10 @@ log "INFO" "Detected package manager: ${PKG_MGR}"
 
 install_pkg() {
   local pkg="$1"
+  if [[ "${SKIP_APT}" -eq 1 ]]; then
+    log "WARN" "Skipping install of missing package '${pkg}' (--skip-apt)."
+    return 0
+  fi
   if [[ "${PKG_MGR}" == "apt" ]]; then
     if [[ "${APT_UPDATED}" -eq 0 ]]; then
       run_cmd ${SUDO} apt-get update
@@ -208,7 +231,11 @@ ensure_cmd() {
     log "OK" "Found existing '${cmd}' -> $(command -v "${cmd}")"
     return 0
   fi
-  log "INFO" "Missing '${cmd}' — installing package..."
+  log "INFO" "Missing '${cmd}' - installing package..."
+  if [[ "${SKIP_APT}" -eq 1 ]]; then
+    log "ERROR" "Missing required command '${cmd}' while running with --skip-apt."
+    exit 1
+  fi
   case "${PKG_MGR}" in
     apt)    install_pkg "${pkg_apt}" ;;
     dnf)    install_pkg "${pkg_dnf}" ;;
@@ -241,7 +268,7 @@ ensure_cmd sdcc sdcc sdcc sdcc
 
 # Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu (batched in one apt call)
 # Default installs only what cvi_mpi / tdl_sdk need; image-packing tools are gated behind --build-full-os.
-if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
+if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; then
   sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd)
   if [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
     sdk_pkgs+=(squashfs-tools android-sdk-libsparse-utils cpio fakeroot genext2fs dosfstools mtools tcl expect parallel slib)
@@ -264,6 +291,11 @@ if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 ]]; then
     [[ "${AUTO_YES}" -eq 1 ]] && yes_flag=(-y)
     run_cmd ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install ${yes_flag[@]+"${yes_flag[@]}"} "${missing_sdk_pkgs[@]}"
   fi
+fi
+
+if [[ "${APT_ONLY}" -eq 1 ]]; then
+  log "OK" "System package installation completed (--apt-only)."
+  exit 0
 fi
 
 # ------------------------------------------------------------------------------

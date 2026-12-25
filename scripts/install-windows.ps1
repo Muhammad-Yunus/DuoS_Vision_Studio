@@ -31,6 +31,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 if ($Help) {
     Get-Content $PSCommandPath | Select-Object -First 18 | ForEach-Object { Write-Host $_ }
@@ -223,44 +224,62 @@ try {
     $wslRepoRoot = Convert-WinPathToWsl $RepoRoot
     $wslScriptDir = "$wslRepoRoot/scripts"
     $wslScript = "$wslScriptDir/install-linux.sh"
-    $innerArgs = @('--sdk-only', '--yes')
-    if ($DryRun) { $innerArgs += '--dry-run' }
-    if ($SkipSdk) { $innerArgs += '--skip-sdk' }
-    if ($SkipSdkBuild) { $innerArgs += '--skip-sdk-build' }
-    if ($BuildFullOs) { $innerArgs += '--build-full-os' }
-    if ($SdkDir) { $innerArgs += @('--sdk-dir', $SdkDir) }
+    $commonArgs = @('--yes')
+    if ($DryRun) { $commonArgs += '--dry-run' }
+    if ($SkipSdk) { $commonArgs += '--skip-sdk' }
+    if ($SkipSdkBuild) { $commonArgs += '--skip-sdk-build' }
+    if ($BuildFullOs) { $commonArgs += '--build-full-os' }
+    if ($SdkDir) { $commonArgs += @('--sdk-dir', $SdkDir) }
     $esc = { param([string]$s) "'" + ($s -replace "'", "'\''") + "'" }
-    $innerCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux.sh $(($innerArgs | ForEach-Object { & $esc $_ }) -join ' ')"
-    $bashArgs = @('-d', $selectedDistro, '--', 'bash', '-c', $innerCmd)
+
+    $aptArgs = @('--apt-only') + $commonArgs
+    $sdkArgs = @('--sdk-only', '--skip-apt') + $commonArgs
+
+    $aptCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux-root.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux-root.sh $(($aptArgs | ForEach-Object { & $esc $_ }) -join ' ')"
+    $sdkCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux-user.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux-user.sh $(($sdkArgs | ForEach-Object { & $esc $_ }) -join ' ')"
+
+    $invokeWslStream = {
+        param([string[]]$WslArgList, [string]$PhaseLabel)
+        $outList = New-Object System.Collections.Generic.List[string]
+        $prevErrPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & wsl.exe @WslArgList 2>&1 | ForEach-Object {
+                $rawLine = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+                foreach ($seg in ($rawLine -split "\r?\n")) {
+                    $clean = $seg.TrimEnd("`r")
+                    [Console]::WriteLine($clean)
+                    Add-Content -Path $LogFile -Value $clean -Encoding UTF8
+                    [void]$outList.Add($clean)
+                }
+            }
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevErrPref
+        }
+        if ($exitCode -ne 0) {
+            throw "WSL $PhaseLabel failed (exit=$exitCode). Check log: $LogFile"
+        }
+        return $outList
+    }
 
     $parsedSdkDir = $SdkDir
     $parsedBigCc = ''
     $parsedLittleCc = ''
     $parsedSdcc = ''
     if ($DryRun -and ($installedDistros -notcontains $selectedDistro)) {
-        Write-Log DRY-RUN "wsl.exe $($bashArgs -join ' ')"
+        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
+        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
     } else {
-        Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($innerArgs -join ' ')"
-        $wslOutput = New-Object System.Collections.Generic.List[string]
-        $prevErrPref = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & wsl.exe @bashArgs 2>&1 | ForEach-Object {
-                $rawLine = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
-                foreach ($seg in ($rawLine -split "\r?\n")) {
-                    $clean = $seg.TrimEnd("`r")
-                    [Console]::WriteLine($clean)
-                    Add-Content -Path $LogFile -Value $clean -Encoding UTF8
-                    [void]$wslOutput.Add($clean)
-                }
-            }
-            $wslExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevErrPref
-        }
-        if ($wslExit -ne 0) {
-            throw "WSL toolchain setup failed (exit=$wslExit). Check log: $LogFile"
-        }
+        # Phase 3a: Install system apt packages via WSL root user (avoids hidden piped sudo prompts)
+        Write-Log INFO "Step 3a/5: Installing Linux prerequisite packages inside WSL 2 as root (no sudo prompt)..."
+        Write-Log CMD "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
+        [void](& $invokeWslStream @('-d', $selectedDistro, '-u', 'root', '--', 'bash', '-c', $aptCmd) 'apt setup')
+
+        # Phase 3b: Clone SDK V2 & build modular libraries as normal WSL default user
+        Write-Log INFO "Step 3b/5: Cloning/building Milk-V Duo SDK V2 as default WSL user..."
+        Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
+        $wslOutput = & $invokeWslStream @('-d', $selectedDistro, '--', 'bash', '-c', $sdkCmd) 'toolchain setup'
 
         # Parse machine-readable summary emitted by install-linux.sh
         foreach ($line in $wslOutput) {
