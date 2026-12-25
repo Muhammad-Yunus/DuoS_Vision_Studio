@@ -35,13 +35,26 @@ export function RightInspectorPanel() {
 
   useEffect(() => {
     if (!isResizing) return;
+    let rafId: number | null = null;
+    let latestX = dragStartRef.current?.x ?? 0;
+
     const onMove = (e: MouseEvent) => {
       if (!dragStartRef.current) return;
-      const delta = dragStartRef.current.x - e.clientX;
-      const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, dragStartRef.current.width + delta));
-      setPanelWidth(next);
+      latestX = e.clientX;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (!dragStartRef.current) return;
+        const delta = dragStartRef.current.x - latestX;
+        const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, dragStartRef.current.width + delta));
+        setPanelWidth(next);
+      });
     };
     const onUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       dragStartRef.current = null;
       setIsResizing(false);
     };
@@ -50,6 +63,7 @@ export function RightInspectorPanel() {
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       document.body.style.cursor = '';

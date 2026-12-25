@@ -122,7 +122,7 @@ export default function App() {
           <DevicePreviewPanel />
 
           <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-            <div className="flex-1 flex min-h-0 overflow-hidden">
+            <div className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
               {(viewMode === 'graph' || viewMode === 'split') && <NodeLibraryPanel />}
 
               {viewMode === 'graph' && (

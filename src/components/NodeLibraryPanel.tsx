@@ -100,7 +100,7 @@ export function NodeLibraryPanel() {
           onClick={() => setCollapsed(false)}
           title="Expand Block Library"
           aria-label="Expand Block Library"
-          className="w-full h-full flex flex-col items-center justify-center gap-2 hover:bg-[#F0FDF4] text-[#1E293B] hover:text-[#107C41] transition-colors cursor-pointer select-none py-3"
+          className="w-full h-full flex flex-col items-center justify-start gap-2.5 pt-3 pb-4 hover:bg-[#F0FDF4] text-[#1E293B] hover:text-[#107C41] transition-colors cursor-pointer select-none"
         >
           <ChevronRightRegular className="w-3.5 h-3.5 shrink-0" />
           <span

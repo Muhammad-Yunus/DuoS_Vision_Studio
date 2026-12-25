@@ -136,7 +136,7 @@ export function NodeGraphCanvas() {
   );
 
   return (
-    <div ref={wrapperRef} className="relative flex-1 h-full bg-white overflow-hidden">
+    <div ref={wrapperRef} className="relative flex-1 min-w-0 min-h-0 h-full bg-white overflow-hidden">
       {/* Top Floating Canvas Toolbar matching mockup */}
       <div className="absolute top-2.5 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
         <button

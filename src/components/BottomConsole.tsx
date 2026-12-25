@@ -201,13 +201,26 @@ export function BottomConsole() {
 
   useEffect(() => {
     if (!isResizing) return;
+    let rafId: number | null = null;
+    let latestY = dragStartRef.current?.y ?? 0;
+
     const onMove = (e: MouseEvent) => {
       if (!dragStartRef.current) return;
-      const delta = dragStartRef.current.y - e.clientY;
-      const next = Math.max(MIN_CONSOLE_HEIGHT, Math.min(MAX_CONSOLE_HEIGHT, dragStartRef.current.height + delta));
-      setConsoleHeight(next);
+      latestY = e.clientY;
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        if (!dragStartRef.current) return;
+        const delta = dragStartRef.current.y - latestY;
+        const next = Math.max(MIN_CONSOLE_HEIGHT, Math.min(MAX_CONSOLE_HEIGHT, dragStartRef.current.height + delta));
+        setConsoleHeight(next);
+      });
     };
     const onUp = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       dragStartRef.current = null;
       setIsResizing(false);
     };
@@ -216,6 +229,7 @@ export function BottomConsole() {
     document.body.style.cursor = 'row-resize';
     document.body.style.userSelect = 'none';
     return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       document.body.style.cursor = '';
@@ -226,9 +240,7 @@ export function BottomConsole() {
   return (
     <section
       style={{ height: consoleCollapsed ? 36 : consoleHeight }}
-      className={`relative shrink-0 bg-white border-t border-slate-200 flex flex-col ${
-        isResizing ? '' : 'transition-[height] duration-150'
-      }`}
+      className="relative shrink-0 bg-white border-t border-slate-200 flex flex-col"
     >
       {/* Top drag-resize handle */}
       <div
