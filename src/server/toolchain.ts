@@ -810,7 +810,31 @@ export async function runProjectBuild(
       const srcFile = toTargetPath(ctx, path.join(projectDir, 'src', 'little_core', 'freertos_app.c'));
       const outFileNative = path.join(buildDir, 'freertos_app.o');
       const outFile = toTargetPath(ctx, outFileNative);
-      const args = ['-O2', '-Wall', '-c', srcFile, '-o', outFile];
+      // Match official Milk-V Duo S freertos/cvitek/scripts/toolchain-riscv64-elf.cmake flags
+      const args = [
+        '-O2',
+        '-std=gnu11',
+        '-march=rv64imafdc',
+        '-mabi=lp64d',
+        '-ffunction-sections',
+        '-fdata-sections',
+        '-Wno-pointer-to-int-cast',
+        '-fno-builtin',
+        '-Wno-missing-field-initializers',
+        '-Wall',
+        '-Wextra',
+        '-mcmodel=medany',
+        '-DFREERTOS_BSP',
+        '-DLINUX_BSP_128MB',
+        '-D__riscv_xlen=64',
+        '-DTHEAD_C906',
+        '-DCONFIG_64BIT',
+        '-DRISCV_FPU',
+        '-c',
+        srcFile,
+        '-o',
+        outFile,
+      ];
       if (ctx.sdkDir) {
         const safeSdk = sanitizePosixPath(ctx.sdkDir);
         if (safeSdk) {
@@ -854,7 +878,6 @@ export async function runProjectBuild(
             pushInc(cvitekPortDir);
           } else {
             pushInc(path.posix.join(safeSdk, 'freertos/Source/portable/GCC/RISC-V'));
-            args.push('-DconfigMTIME_BASE_ADDRESS=0', '-DconfigMTIMECMP_BASE_ADDRESS=0');
           }
           for (const check of dirChecks) {
             if (check.exists) pushInc(check.dir);
