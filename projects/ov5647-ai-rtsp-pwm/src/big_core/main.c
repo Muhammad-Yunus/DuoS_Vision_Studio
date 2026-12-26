@@ -542,6 +542,7 @@ static int init_vpss_and_bind(void) {
         fprintf(stderr, "[ERROR] CVI_VPSS_CreateGrp failed: 0x%x\n", s32Ret);
         return -1;
     }
+    printf("[OK] VPSS Grp 0 created (%dx%d)\n", VI_WIDTH, VI_HEIGHT);
 
     memset(&chn_attr, 0, sizeof(chn_attr));
     chn_attr.u32Width = VPSS_CHN0_W;
@@ -556,6 +557,7 @@ static int init_vpss_and_bind(void) {
         fprintf(stderr, "[ERROR] VPSS Chn0 setup failed: 0x%x\n", s32Ret);
         return -1;
     }
+    printf("[OK] VPSS Chn 0 enabled (%dx%d)\n", VPSS_CHN0_W, VPSS_CHN0_H);
 
     chn_attr.u32Width = VPSS_CHN1_W;
     chn_attr.u32Height = VPSS_CHN1_H;
@@ -568,6 +570,7 @@ static int init_vpss_and_bind(void) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\n", s32Ret);
         return -1;
     }
+    printf("[OK] VPSS Chn 1 enabled (%dx%d)\n", VPSS_CHN1_W, VPSS_CHN1_H);
 
 
     if ((s32Ret = CVI_VPSS_StartGrp(0)) != CVI_SUCCESS) {
@@ -575,6 +578,7 @@ static int init_vpss_and_bind(void) {
         return -1;
     }
     g_vpss_started = 1;
+    printf("[OK] VPSS Grp 0 started\n");
 
     MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S dst_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
@@ -584,6 +588,7 @@ static int init_vpss_and_bind(void) {
         return -1;
     }
     g_vi_bound_vpss = 1;
+    printf("[OK] VI -> VPSS bound\n");
     return 0;
 }
 
@@ -596,7 +601,7 @@ static int init_venc_and_osd(void) {
     venc_attr.stVencAttr.u32MaxPicHeight = VENC_HEIGHT;
     venc_attr.stVencAttr.u32PicWidth = VENC_WIDTH;
     venc_attr.stVencAttr.u32PicHeight = VENC_HEIGHT;
-    venc_attr.stVencAttr.u32BufSize = VENC_WIDTH * VENC_HEIGHT * 3 / 2;
+    venc_attr.stVencAttr.u32BufSize = (((CVI_U32)VENC_WIDTH * (CVI_U32)VENC_HEIGHT * 3U / 4U) + 4095U) & ~4095U;
     venc_attr.stVencAttr.u32Profile = 0;
     venc_attr.stVencAttr.bByFrame = CVI_TRUE;
     venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
@@ -608,12 +613,15 @@ static int init_venc_and_osd(void) {
     venc_attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
     venc_attr.stGopAttr.stNormalP.s32IPQpDelta = 3;
 
+    printf("[INFO] Creating VENC Chn 0 (%dx%d, buf=%u bytes, byFrame=%d)...\n",
+           VENC_WIDTH, VENC_HEIGHT, venc_attr.stVencAttr.u32BufSize, (int)venc_attr.stVencAttr.bByFrame);
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VENC_CreateChn failed: 0x%x\n", s32Ret);
         return -1;
     }
     g_venc_created = 1;
+    printf("[OK] VENC Chn 0 created\n");
 
     VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
     s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
@@ -621,6 +629,7 @@ static int init_venc_and_osd(void) {
         fprintf(stderr, "[ERROR] CVI_VENC_StartRecvFrame failed: 0x%x\n", s32Ret);
         return -1;
     }
+    printf("[OK] VENC Chn 0 started receiving frames\n");
 
     MMF_CHN_S vpss_src = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
     MMF_CHN_S venc_dst = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
@@ -630,6 +639,7 @@ static int init_venc_and_osd(void) {
         return -1;
     }
     g_vpss_bound_venc = 1;
+    printf("[OK] VPSS Chn 1 -> VENC Chn 0 bound\n");
     RGN_ATTR_S rgn_attr;
     memset(&rgn_attr, 0, sizeof(rgn_attr));
     rgn_attr.enType = OVERLAY_RGN;
@@ -647,6 +657,7 @@ static int init_venc_and_osd(void) {
                 s32Ret);
         return -1;
     }
+    printf("[OK] OSD RGN created\n");
     g_osd_created = 1;
 
     MMF_CHN_S rgn_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
@@ -1258,6 +1269,8 @@ int main(int argc, char **argv) {
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
     signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
 
     printf("[INFO] Starting DuoS Vision Studio app: %s\n", "OV5647 AI + RTSP + FreeRTOS PWM");
     if (init_vb_and_sys() != 0) goto out;
@@ -1265,11 +1278,13 @@ int main(int argc, char **argv) {
     if (init_vpss_and_bind() != 0) goto out;
     if (init_venc_and_osd() != 0) goto out;
 
+    printf("[INFO] Opening mailbox %s...\n", MAILBOX_DEV_PATH);
     g_mailbox_fd = open(MAILBOX_DEV_PATH, O_RDWR);
     if (g_mailbox_fd < 0) {
         fprintf(stderr, "[WARN] Mailbox device %s unavailable: %s\n", MAILBOX_DEV_PATH, strerror(errno));
     }
 
+    printf("[INFO] Initializing TDL and loading model %s...\n", MODEL_PATH);
     if (CVI_TDL_CreateHandle(&g_tdl_handle) == CVI_SUCCESS) {
         CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
