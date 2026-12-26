@@ -373,8 +373,6 @@ static int init_vi_isp_pipeline(void) {
     vi_dev_attr.stSize.u32Height = VI_HEIGHT;
     vi_dev_attr.enInputDataType = VI_DATA_TYPE_RGB;
     vi_dev_attr.stWDRAttr.enWDRMode = WDR_MODE_NONE;
-    vi_dev_attr.au32CompMask[0] = 0xFFF00000;
-    vi_dev_attr.au32CompMask[1] = 0x0;
 
     s32Ret = CVI_VI_SetDevAttr(vi_dev, &vi_dev_attr);
     if (s32Ret != CVI_SUCCESS) {
