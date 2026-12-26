@@ -101,6 +101,7 @@ export function generateProjectFiles(
   const periphNodes = sorted.filter((n) => n.data.category === 'peripherals');
 
   const sensorName = escapeCString(String(camNode?.data.config.sensor ?? 'OV5647'));
+  const useOv5647 = !camNode || sensorName.toUpperCase().includes('OV5647');
   const mipiLanes = Math.max(1, Math.min(4, Number(camNode?.data.config.lanes ?? 2)));
   const camRes = parseRes(
     viNode?.data.config.resolution ?? camNode?.data.config.resolution,
@@ -314,6 +315,7 @@ export function generateProjectFiles(
 #include <arpa/inet.h>
 #include <time.h>
 #include <pthread.h>
+#include <ctype.h>
 
 #include "cvi_sys.h"
 #include "cvi_vb.h"
@@ -323,6 +325,16 @@ export function generateProjectFiles(
 #include "cvi_venc.h"
 #include "cvi_region.h"
 #include "cvi_buffer.h"
+${
+  useOv5647
+    ? `#include "cvi_ae.h"
+#include "cvi_awb.h"
+#include "cvi_sns_ctrl.h"
+#include "cvi_mipi.h"
+
+extern ISP_SNS_OBJ_S stSnsOv5647_Obj;`
+    : '/* Non-OV5647 sensor selected — static OV5647 driver omitted */'
+}
 ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h omitted */'}
 
 #define MAILBOX_DEV_PATH    "/dev/cvi-rtos-cmdqu"
@@ -400,6 +412,17 @@ struct cmdqu_t {
 static volatile sig_atomic_t g_running = 1;
 static int g_mailbox_fd = -1;
 static int g_vi_bound_vpss = 0;
+static int g_vi_dev_enabled = 0;
+static int g_vi_chn_enabled = 0;
+static int g_vi_pipe_created = 0;
+static int g_vi_pipe_started = 0;
+${
+  useOv5647
+    ? `static int g_ae_registered = 0;
+static int g_awb_registered = 0;
+static int g_sns_registered = 0;`
+    : ''
+}
 static int g_vpss_bound_venc = 0;
 static int g_vpss_started = 0;
 static int g_venc_created = 0;
@@ -451,7 +474,349 @@ static int init_vb_and_sys(void) {
     return 0;
 }
 
+${
+  useOv5647
+    ? `typedef struct {
+    int bus_id;
+    int sns_i2c_addr;
+    int mipi_dev;
+    int lane_id[5];
+    int pn_swap[5];
+} sensor_cfg_t;
+
+static char *trim_whitespace(char *s) {
+    char *end;
+    while (*s && isspace((unsigned char)*s)) s++;
+    end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    *end = '\\0';
+    return s;
+}
+
+static void parse_int_list5(const char *val, int out[5]) {
+    const char *p = val;
+    for (int i = 0; i < 5 && *p; i++) {
+        char *end = NULL;
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (!*p) break;
+        long v = strtol(p, &end, 0);
+        if (end == p) break;
+        out[i] = (int)v;
+        p = end;
+    }
+}
+
+static int load_sensor_cfg_ini(const char *path, sensor_cfg_t *cfg) {
+    /* Defaults match Milk-V Duo S /mnt/data/sensor_cfg.ini */
+    cfg->bus_id = 2;
+    cfg->sns_i2c_addr = 36; /* 0x24 decimal, matching sample_common_sensor.c */
+    cfg->mipi_dev = 0;
+    cfg->lane_id[0] = 5; cfg->lane_id[1] = 3; cfg->lane_id[2] = 4;
+    cfg->lane_id[3] = -1; cfg->lane_id[4] = -1;
+    for (int i = 0; i < 5; i++) cfg->pn_swap[i] = 0;
+
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        fprintf(stderr, "[WARN] Could not open %s (%s); using Milk-V Duo S OV5647 defaults\\n",
+                path, strerror(errno));
+        return -1;
+    }
+
+    char line[256];
+    int in_sensor_section = 0;
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *s = trim_whitespace(line);
+        if (*s == '\\0' || *s == '#' || *s == ';') continue;
+        if (*s == '[') {
+            char *rb = strchr(s, ']');
+            if (rb) {
+                *rb = '\\0';
+                char *sec = trim_whitespace(s + 1);
+                in_sensor_section = (strcmp(sec, "sensor") == 0);
+            }
+            continue;
+        }
+        if (!in_sensor_section) continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\\0';
+        char *key = trim_whitespace(s);
+        char *val = trim_whitespace(eq + 1);
+        if (strcmp(key, "bus_id") == 0) {
+            cfg->bus_id = atoi(val);
+        } else if (strcmp(key, "sns_i2c_addr") == 0) {
+            cfg->sns_i2c_addr = (int)strtol(val, NULL, 0);
+        } else if (strcmp(key, "mipi_dev") == 0) {
+            cfg->mipi_dev = atoi(val);
+        } else if (strcmp(key, "lane_id") == 0) {
+            parse_int_list5(val, cfg->lane_id);
+        } else if (strcmp(key, "pn_swap") == 0) {
+            parse_int_list5(val, cfg->pn_swap);
+        }
+    }
+    fclose(fp);
+    return 0;
+}
+
 static int init_vi_isp_pipeline(void) {
+    const VI_DEV vi_dev = VI_DEV_ID;
+    const VI_PIPE vi_pipe = VI_DEV_ID;
+    const VI_CHN vi_chn = VI_CHN_ID;
+    sensor_cfg_t cfg;
+    ISP_SNS_COMMBUS_U bus_info;
+    RX_INIT_ATTR_S rx_init;
+    SNS_COMBO_DEV_ATTR_S combo_attr;
+    VI_DEV_ATTR_S vi_dev_attr;
+    VI_DEV_BIND_PIPE_S dev_bind_pipe;
+    VI_PIPE_ATTR_S pipe_attr;
+    ALG_LIB_S ae_lib;
+    ALG_LIB_S awb_lib;
+    ISP_BIND_ATTR_S bind_attr;
+    ISP_PUB_ATTR_S pub_attr;
+    VI_CHN_ATTR_S vi_chn_attr;
+    CVI_S32 s32Ret;
+
+    if (load_sensor_cfg_ini("/mnt/data/sensor_cfg.ini", &cfg) == 0) {
+        printf("[INFO] Loaded /mnt/data/sensor_cfg.ini (bus=%d, addr=0x%02x, mipi_dev=%d, lanes=[%d,%d,%d,%d,%d])\\n",
+               cfg.bus_id, cfg.sns_i2c_addr, cfg.mipi_dev,
+               cfg.lane_id[0], cfg.lane_id[1], cfg.lane_id[2], cfg.lane_id[3], cfg.lane_id[4]);
+    } else {
+        printf("[INFO] Using OV5647 defaults (bus=%d, addr=0x%02x, mipi_dev=%d, lanes=[%d,%d,%d,%d,%d])\\n",
+               cfg.bus_id, cfg.sns_i2c_addr, cfg.mipi_dev,
+               cfg.lane_id[0], cfg.lane_id[1], cfg.lane_id[2], cfg.lane_id[3], cfg.lane_id[4]);
+    }
+
+    s32Ret = CVI_VI_SetDevNum(1);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_SetDevNum(1) failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+
+    /* Configure OV5647 I2C bus, slave address, and MIPI lane mapping */
+    memset(&bus_info, 0, sizeof(bus_info));
+    bus_info.s8I2cDev = (CVI_S8)cfg.bus_id;
+    if (stSnsOv5647_Obj.pfnSetBusInfo) {
+        s32Ret = stSnsOv5647_Obj.pfnSetBusInfo(vi_pipe, bus_info);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnSetBusInfo failed: 0x%x\\n", s32Ret);
+            return -1;
+        }
+    }
+    if (stSnsOv5647_Obj.pfnPatchI2cAddr) {
+        stSnsOv5647_Obj.pfnPatchI2cAddr(cfg.sns_i2c_addr);
+    }
+
+    memset(&rx_init, 0, sizeof(rx_init));
+    rx_init.MipiDev = cfg.mipi_dev;
+    for (int i = 0; i < 5; i++) {
+        rx_init.as16LaneId[i] = (CVI_S16)cfg.lane_id[i];
+        rx_init.as8PNSwap[i] = (CVI_S8)cfg.pn_swap[i];
+    }
+    if (stSnsOv5647_Obj.pfnPatchRxAttr) {
+        s32Ret = stSnsOv5647_Obj.pfnPatchRxAttr(&rx_init);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnPatchRxAttr failed: 0x%x\\n", s32Ret);
+            return -1;
+        }
+    }
+
+    /* Bring up MIPI-CSI RX, sensor MCLK, reset, and I2C probe */
+    memset(&combo_attr, 0, sizeof(combo_attr));
+    if (stSnsOv5647_Obj.pfnGetRxAttr) {
+        s32Ret = stSnsOv5647_Obj.pfnGetRxAttr(vi_pipe, &combo_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnGetRxAttr failed: 0x%x\\n", s32Ret);
+            return -1;
+        }
+    }
+    s32Ret = CVI_MIPI_SetMipiAttr(vi_pipe, (CVI_VOID *)&combo_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetMipiAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    s32Ret = CVI_MIPI_SetSensorClock(cfg.mipi_dev, 1);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetSensorClock failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    usleep(2000);
+    s32Ret = CVI_MIPI_SetSensorReset(cfg.mipi_dev, 0);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetSensorReset(0) failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    usleep(10000);
+    if (stSnsOv5647_Obj.pfnSnsProbe) {
+        s32Ret = stSnsOv5647_Obj.pfnSnsProbe(vi_pipe);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnSnsProbe failed: 0x%x (check ribbon cable, bus_id=%d, addr=0x%02x)\\n",
+                    s32Ret, cfg.bus_id, cfg.sns_i2c_addr);
+            return -1;
+        }
+        printf("[OK] OV5647 sensor probe succeeded on i2c-%d addr=0x%02x\\n", cfg.bus_id, cfg.sns_i2c_addr);
+    }
+
+    /* Configure and enable VI device + bind to VI pipe */
+    memset(&vi_dev_attr, 0, sizeof(vi_dev_attr));
+    vi_dev_attr.enIntfMode = VI_MODE_MIPI;
+    vi_dev_attr.enWorkMode = VI_WORK_MODE_1Multiplex;
+    vi_dev_attr.enScanMode = VI_SCAN_PROGRESSIVE;
+    for (int i = 0; i < 4; i++) vi_dev_attr.as32AdChnId[i] = -1;
+    vi_dev_attr.enDataSeq = VI_DATA_SEQ_YUYV;
+    vi_dev_attr.stSize.u32Width = VI_WIDTH;
+    vi_dev_attr.stSize.u32Height = VI_HEIGHT;
+    vi_dev_attr.enInputDataType = VI_DATA_TYPE_RGB;
+    vi_dev_attr.stWDRAttr.enWDRMode = WDR_MODE_NONE;
+    vi_dev_attr.au32CompMask[0] = 0xFFF00000;
+    vi_dev_attr.au32CompMask[1] = 0x0;
+
+    s32Ret = CVI_VI_SetDevAttr(vi_dev, &vi_dev_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_SetDevAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    s32Ret = CVI_VI_EnableDev(vi_dev);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_EnableDev failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_vi_dev_enabled = 1;
+
+    memset(&dev_bind_pipe, 0, sizeof(dev_bind_pipe));
+    dev_bind_pipe.u32Num = 1;
+    dev_bind_pipe.PipeId[0] = vi_pipe;
+    s32Ret = CVI_VI_SetDevBindPipe(vi_dev, &dev_bind_pipe);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_SetDevBindPipe failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+
+    /* Create and start VI pipe for raw Bayer capture into ISP */
+    memset(&pipe_attr, 0, sizeof(pipe_attr));
+    pipe_attr.enPipeBypassMode = VI_PIPE_BYPASS_NONE;
+    pipe_attr.bYuvSkip = CVI_FALSE;
+    pipe_attr.bIspBypass = CVI_FALSE;
+    pipe_attr.u32MaxW = VI_WIDTH;
+    pipe_attr.u32MaxH = VI_HEIGHT;
+    pipe_attr.enPixFmt = PIXEL_FORMAT_RGB_BAYER_12BPP;
+    pipe_attr.enCompressMode = COMPRESS_MODE_NONE;
+    pipe_attr.enBitWidth = DATA_BITWIDTH_12;
+    pipe_attr.bNrEn = CVI_TRUE;
+    pipe_attr.bSharpenEn = CVI_FALSE;
+    pipe_attr.stFrameRate.s32SrcFrameRate = -1;
+    pipe_attr.stFrameRate.s32DstFrameRate = -1;
+    pipe_attr.bDiscardProPic = CVI_FALSE;
+    pipe_attr.bYuvBypassPath = CVI_FALSE;
+
+    s32Ret = CVI_VI_CreatePipe(vi_pipe, &pipe_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_CreatePipe failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_vi_pipe_created = 1;
+
+    s32Ret = CVI_VI_StartPipe(vi_pipe);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_StartPipe failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_vi_pipe_started = 1;
+
+    /* Register AE/AWB 3A libraries and OV5647 sensor callbacks before ISP init */
+    memset(&ae_lib, 0, sizeof(ae_lib));
+    ae_lib.s32Id = vi_pipe;
+    strncpy(ae_lib.acLibName, CVI_AE_LIB_NAME, sizeof(ae_lib.acLibName) - 1);
+    s32Ret = CVI_AE_Register(vi_pipe, &ae_lib);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_AE_Register failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_ae_registered = 1;
+
+    memset(&awb_lib, 0, sizeof(awb_lib));
+    awb_lib.s32Id = vi_pipe;
+    strncpy(awb_lib.acLibName, CVI_AWB_LIB_NAME, sizeof(awb_lib.acLibName) - 1);
+    s32Ret = CVI_AWB_Register(vi_pipe, &awb_lib);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_AWB_Register failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_awb_registered = 1;
+
+    if (stSnsOv5647_Obj.pfnRegisterCallback) {
+        s32Ret = stSnsOv5647_Obj.pfnRegisterCallback(vi_pipe, &ae_lib, &awb_lib);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnRegisterCallback failed: 0x%x\\n", s32Ret);
+            return -1;
+        }
+        g_sns_registered = 1;
+    }
+
+    memset(&bind_attr, 0, sizeof(bind_attr));
+    bind_attr.sensorId = 0;
+    bind_attr.stAeLib = ae_lib;
+    bind_attr.stAwbLib = awb_lib;
+    s32Ret = CVI_ISP_SetBindAttr(vi_pipe, &bind_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_ISP_SetBindAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+
+    s32Ret = CVI_ISP_MemInit(vi_pipe);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_ISP_MemInit failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+
+    /* ISP: WDR=${ispWdrMode}, 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, Dehaze=${ispNode?.data.config.enableDehaze ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'}, LDC=${ispNode?.data.config.enableLDC ? 'ON' : 'OFF'} */
+    memset(&pub_attr, 0, sizeof(pub_attr));
+    pub_attr.stWndRect.s32X = 0;
+    pub_attr.stWndRect.s32Y = 0;
+    pub_attr.stWndRect.u32Width = VI_WIDTH;
+    pub_attr.stWndRect.u32Height = VI_HEIGHT;
+    pub_attr.stSnsSize.u32Width = VI_WIDTH;
+    pub_attr.stSnsSize.u32Height = VI_HEIGHT;
+    pub_attr.f32FrameRate = (CVI_FLOAT)VI_FPS;
+    pub_attr.enBayer = BAYER_GBRG;
+    pub_attr.enWDRMode = WDR_MODE_NONE;
+    pub_attr.u8SnsMode = 0;
+
+    s32Ret = CVI_ISP_SetPubAttr(vi_pipe, &pub_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_ISP_SetPubAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    s32Ret = CVI_ISP_Init(vi_pipe);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_ISP_Init failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    printf("[OK] ISP + AE/AWB 3A initialized (%dx%d @ %d fps, BAYER_GBRG)\\n", VI_WIDTH, VI_HEIGHT, VI_FPS);
+
+    memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
+    vi_chn_attr.stSize.u32Width = VI_WIDTH;
+    vi_chn_attr.stSize.u32Height = VI_HEIGHT;
+    vi_chn_attr.enPixelFormat = ${viPixFmt};
+    vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
+    vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
+    vi_chn_attr.bMirror = ${viMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    vi_chn_attr.bFlip = ${viFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
+
+    s32Ret = CVI_VI_SetChnAttr(vi_pipe, vi_chn, &vi_chn_attr);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_SetChnAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    s32Ret = CVI_VI_EnableChn(vi_pipe, vi_chn);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VI_EnableChn failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_vi_chn_enabled = 1;
+    printf("[OK] VI Chn %d enabled\\n", vi_chn);
+    return 0;
+}`
+    : `static int init_vi_isp_pipeline(void) {
     VI_DEV_ATTR_S vi_dev_attr;
     VI_CHN_ATTR_S vi_chn_attr;
     CVI_S32 s32Ret;
@@ -471,6 +836,7 @@ static int init_vi_isp_pipeline(void) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableDev failed: 0x%x\\n", s32Ret);
         return -1;
     }
+    g_vi_dev_enabled = 1;
 
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;
@@ -491,6 +857,7 @@ static int init_vi_isp_pipeline(void) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableChn failed: 0x%x\\n", s32Ret);
         return -1;
     }
+    g_vi_chn_enabled = 1;
 
     /* ISP: WDR=${ispWdrMode}, 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, Dehaze=${ispNode?.data.config.enableDehaze ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'}, LDC=${ispNode?.data.config.enableLDC ? 'ON' : 'OFF'} */
     s32Ret = CVI_ISP_Init(VI_DEV_ID);
@@ -499,6 +866,7 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
     return 0;
+}`
 }
 
 static int init_vpss_and_bind(void) {
@@ -1196,8 +1564,48 @@ ${
         CVI_VPSS_DestroyGrp(0);
         g_vpss_started = 0;
     }
-    CVI_VI_DisableChn(0, 0);
-    CVI_VI_DisableDev(0);
+    if (g_vi_chn_enabled) {
+        CVI_VI_DisableChn(VI_DEV_ID, VI_CHN_ID);
+        g_vi_chn_enabled = 0;
+    }
+${
+  useOv5647
+    ? `    if (g_sns_registered || g_ae_registered || g_awb_registered) {
+        ALG_LIB_S ae_lib;
+        ALG_LIB_S awb_lib;
+        memset(&ae_lib, 0, sizeof(ae_lib));
+        memset(&awb_lib, 0, sizeof(awb_lib));
+        ae_lib.s32Id = VI_DEV_ID;
+        awb_lib.s32Id = VI_DEV_ID;
+        strncpy(ae_lib.acLibName, CVI_AE_LIB_NAME, sizeof(ae_lib.acLibName) - 1);
+        strncpy(awb_lib.acLibName, CVI_AWB_LIB_NAME, sizeof(awb_lib.acLibName) - 1);
+        if (g_sns_registered && stSnsOv5647_Obj.pfnUnRegisterCallback) {
+            stSnsOv5647_Obj.pfnUnRegisterCallback(VI_DEV_ID, &ae_lib, &awb_lib);
+            g_sns_registered = 0;
+        }
+        if (g_awb_registered) {
+            CVI_AWB_UnRegister(VI_DEV_ID, &awb_lib);
+            g_awb_registered = 0;
+        }
+        if (g_ae_registered) {
+            CVI_AE_UnRegister(VI_DEV_ID, &ae_lib);
+            g_ae_registered = 0;
+        }
+    }`
+    : ''
+}
+    if (g_vi_pipe_started) {
+        CVI_VI_StopPipe(VI_DEV_ID);
+        g_vi_pipe_started = 0;
+    }
+    if (g_vi_pipe_created) {
+        CVI_VI_DestroyPipe(VI_DEV_ID);
+        g_vi_pipe_created = 0;
+    }
+    if (g_vi_dev_enabled) {
+        CVI_VI_DisableDev(VI_DEV_ID);
+        g_vi_dev_enabled = 0;
+    }
     CVI_SYS_Exit();
     CVI_VB_Exit();
 }
@@ -1359,7 +1767,8 @@ ${tpuNode ? '  ${TDL_SDK_DIR}/install/lib\n  ${TDL_SDK_DIR}/lib\n  ${TPU_SDK_DIR
 add_executable(duos_vision_app main.c)
 target_compile_options(duos_vision_app PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(duos_vision_app
-  sys
+  -Wl,--start-group
+${useOv5647 ? '  ${CVI_SDK_DIR}/lib/libsns_ov5647.a\n' : ''}  sys
   vi
   isp
   isp_algo
@@ -1369,6 +1778,7 @@ target_link_libraries(duos_vision_app
   vo
   venc
   rgn
+  -Wl,--end-group
 ${tpuNode ? '  cvi_tdl\n  cviruntime' : ''}
   pthread
   m

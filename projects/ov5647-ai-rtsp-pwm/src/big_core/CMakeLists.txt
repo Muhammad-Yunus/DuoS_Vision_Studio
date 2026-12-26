@@ -29,6 +29,8 @@ link_directories(
 add_executable(duos_vision_app main.c)
 target_compile_options(duos_vision_app PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(duos_vision_app
+  -Wl,--start-group
+  ${CVI_SDK_DIR}/lib/libsns_ov5647.a
   sys
   vi
   isp
@@ -39,6 +41,7 @@ target_link_libraries(duos_vision_app
   vo
   venc
   rgn
+  -Wl,--end-group
   cvi_tdl
   cviruntime
   pthread

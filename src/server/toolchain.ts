@@ -749,12 +749,38 @@ export async function runProjectBuild(
             }
           }
 
+          const usesOv5647 = /\bstSnsOv5647_Obj\b/.test(srcContent);
+          const ov5647StaticLib = path.posix.join(cviLibDir, 'libsns_ov5647.a');
+          let linkMipi = false;
+          if (usesOv5647) {
+            const ov5647Check = await checkLinuxFile(ctx, ov5647StaticLib);
+            if (!ov5647Check.exists) {
+              const detail = ov5647Check.error ? ` (${ov5647Check.error})` : '';
+              buildError = `Missing static sensor library "${ov5647StaticLib}"${detail}. Static linking is required because Milk-V Duo S rootfs has no libsns_ov5647.so.`;
+              push('ERROR', buildError);
+              break;
+            }
+            const mipiLibCheck = await findExistingLinuxLibDir(ctx, [
+              { dir: cviLibDir, files: ['libmipi.so', 'libmipi.a'] },
+            ]);
+            linkMipi = Boolean(mipiLibCheck.dir);
+          }
+
           args.push(
             `-I${cviIncludeDir}`,
             `-I${cviLinuxIncludeDir}`,
             `-I${cviIspIncludeDir}`,
             `-L${cviLibDir}`,
             `-Wl,-rpath-link=${cviLibDir}`,
+            '-Wl,--start-group'
+          );
+          if (usesOv5647) {
+            args.push(ov5647StaticLib);
+            if (linkMipi) {
+              args.push('-lmipi');
+            }
+          }
+          args.push(
             '-lsys',
             '-lvi',
             '-lisp',
@@ -764,7 +790,8 @@ export async function runProjectBuild(
             '-lvpss',
             '-lvo',
             '-lvenc',
-            '-lrgn'
+            '-lrgn',
+            '-Wl,--end-group'
           );
           if (usesTdl) {
             args.push(
