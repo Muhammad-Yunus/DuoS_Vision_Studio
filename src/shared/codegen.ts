@@ -426,6 +426,8 @@ static int g_sns_registered = 0;`
 static int g_vpss_bound_venc = 0;
 static int g_vpss_started = 0;
 static int g_venc_created = 0;
+static volatile uint64_t g_vpss_chn0_frames = 0;
+static volatile CVI_S32 g_last_vpss_err = 0;
 ${tpuNode ? 'static cvitdl_handle_t g_tdl_handle = NULL;' : ''}
 ${osdNode ? 'static RGN_HANDLE g_osd_handle = 0;\nstatic int g_osd_created = 0;\nstatic int g_osd_attached = 0;' : ''}
 
@@ -878,6 +880,7 @@ static int init_vpss_and_bind(void) {
     grp_attr.u32MaxW = VI_WIDTH;
     grp_attr.u32MaxH = VI_HEIGHT;
     grp_attr.enPixelFormat = ${viPixFmt};
+    grp_attr.enDynamicRange = DYNAMIC_RANGE_SDR8;
     grp_attr.stFrameRate.s32SrcFrameRate = -1;
     grp_attr.stFrameRate.s32DstFrameRate = -1;
 
@@ -892,6 +895,10 @@ static int init_vpss_and_bind(void) {
     chn_attr.u32Height = VPSS_CHN0_H;
     chn_attr.enVideoFormat = VIDEO_FORMAT_LINEAR;
     chn_attr.enPixelFormat = ${chn0PixFmt};
+    chn_attr.enDynamicRange = DYNAMIC_RANGE_SDR8;
+    chn_attr.enCompressMode = COMPRESS_MODE_NONE;
+    chn_attr.stFrameRate.s32SrcFrameRate = -1;
+    chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -902,6 +909,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.u32Width = VPSS_CHN1_W;
     chn_attr.u32Height = VPSS_CHN1_H;
     chn_attr.enPixelFormat = ${chn1PixFmt};
+    chn_attr.stFrameRate.s32SrcFrameRate = -1;
+    chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = ${vpssBindMode === 'DMA_PULL' ? 1 : 0};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
@@ -914,6 +923,8 @@ ${
     chn_attr.u32Width = VPSS_CHN2_W;
     chn_attr.u32Height = VPSS_CHN2_H;
     chn_attr.enPixelFormat = ${chn2PixFmt};
+    chn_attr.stFrameRate.s32SrcFrameRate = -1;
+    chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
@@ -951,7 +962,16 @@ ${
     venc_attr.stVencAttr.u32MaxPicHeight = VENC_HEIGHT;
     venc_attr.stVencAttr.u32PicWidth = VENC_WIDTH;
     venc_attr.stVencAttr.u32PicHeight = VENC_HEIGHT;
+    venc_attr.stVencAttr.u32BufSize = VENC_WIDTH * VENC_HEIGHT * 3 / 2;
+    venc_attr.stVencAttr.u32Profile = 0;
+    venc_attr.stVencAttr.bByFrame = CVI_TRUE;
 ${vencRcConfig}
+${
+  codec !== 'MJPEG'
+    ? `    venc_attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
+    venc_attr.stGopAttr.stNormalP.s32IPQpDelta = 3;`
+    : ''
+}
 
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1469,6 +1489,8 @@ static void *rtsp_server_thread(void *arg) {
     VENC_STREAM_S stStream;
     VENC_CHN_STATUS_S stStat;
     uint64_t total_frames = 0;
+    CVI_S32 last_qret = CVI_SUCCESS;
+    uint32_t last_packs = 0;
     time_t last_report = time(NULL);
     printf("[INFO] VENC packetizer active (codec=${codec}, bitrate=%dkbps, rtsp=:%d%s)\\n",
            VENC_BITRATE_KBPS, RTSP_PORT, RTSP_PATH);
@@ -1478,11 +1500,15 @@ ${codec !== 'H.264' && rtspNode ? '    printf("[WARN] Built-in RFC-6184 RTP pack
         if (now - last_report >= 5) {
             last_report = now;
             if (total_frames == 0) {
-                printf("[WARN] VENC has produced 0 frames so far (ensure OV5647 sensor/AE/AWB 3A libs are registered in init_vi_isp_pipeline).\\n");
+                printf("[WARN] VENC=0 frames (vpss_chn0=%llu, last_vpss_err=0x%x, venc_qret=0x%x, cur_packs=%u)\\n",
+                       (unsigned long long)g_vpss_chn0_frames, (unsigned int)g_last_vpss_err,
+                       (unsigned int)last_qret, last_packs);
             }
         }
         memset(&stStat, 0, sizeof(stStat));
-        if (CVI_VENC_QueryStatus(0, &stStat) != CVI_SUCCESS || stStat.u32CurPacks == 0) {
+        last_qret = CVI_VENC_QueryStatus(0, &stStat);
+        last_packs = stStat.u32CurPacks;
+        if (last_qret != CVI_SUCCESS || stStat.u32CurPacks == 0) {
             usleep(5000);
             continue;
         }
@@ -1679,7 +1705,9 @@ ${
 
     while (g_running) {
         VIDEO_FRAME_INFO_S frame;
-        if (CVI_VPSS_GetChnFrame(0, 0, &frame, 1000) == CVI_SUCCESS) {
+        CVI_S32 vpss_ret = CVI_VPSS_GetChnFrame(0, 0, &frame, 1000);
+        if (vpss_ret == CVI_SUCCESS) {
+            g_vpss_chn0_frames++;
 ${
   tpuNode
     ? isScrfd
@@ -1722,6 +1750,8 @@ ${
     : ''
 }
             CVI_VPSS_ReleaseChnFrame(0, 0, &frame);
+        } else {
+            g_last_vpss_err = vpss_ret;
         }
     }
     exit_code = EXIT_SUCCESS;
