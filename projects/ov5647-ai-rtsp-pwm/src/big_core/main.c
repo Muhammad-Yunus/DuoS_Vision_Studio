@@ -534,7 +534,6 @@ static int init_vpss_and_bind(void) {
     grp_attr.u32MaxW = VI_WIDTH;
     grp_attr.u32MaxH = VI_HEIGHT;
     grp_attr.enPixelFormat = PIXEL_FORMAT_NV21;
-    grp_attr.enDynamicRange = DYNAMIC_RANGE_SDR8;
     grp_attr.stFrameRate.s32SrcFrameRate = -1;
     grp_attr.stFrameRate.s32DstFrameRate = -1;
 
@@ -549,8 +548,6 @@ static int init_vpss_and_bind(void) {
     chn_attr.u32Height = VPSS_CHN0_H;
     chn_attr.enVideoFormat = VIDEO_FORMAT_LINEAR;
     chn_attr.enPixelFormat = PIXEL_FORMAT_RGB_888_PLANAR;
-    chn_attr.enDynamicRange = DYNAMIC_RANGE_SDR8;
-    chn_attr.enCompressMode = COMPRESS_MODE_NONE;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
