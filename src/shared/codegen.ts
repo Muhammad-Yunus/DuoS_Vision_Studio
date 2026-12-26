@@ -612,9 +612,15 @@ ${
     rgn_attr.unAttr.stOverlay.enPixelFormat = ${osdPixFmt};
     rgn_attr.unAttr.stOverlay.stSize.u32Width = VPSS_CHN1_W;
     rgn_attr.unAttr.stOverlay.stSize.u32Height = VPSS_CHN1_H;
+    rgn_attr.unAttr.stOverlay.u32BgColor = 0x0000;
+    rgn_attr.unAttr.stOverlay.u32CanvasNum = 2;
     s32Ret = CVI_RGN_Create(g_osd_handle, &rgn_attr);
     if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_RGN_Create failed: 0x%x\\n", s32Ret);
+        fprintf(stderr, "[ERROR] CVI_RGN_Create(%ux%u, canvas=%u) failed: 0x%x\\n",
+                rgn_attr.unAttr.stOverlay.stSize.u32Width,
+                rgn_attr.unAttr.stOverlay.stSize.u32Height,
+                rgn_attr.unAttr.stOverlay.u32CanvasNum,
+                s32Ret);
         return -1;
     }
     g_osd_created = 1;

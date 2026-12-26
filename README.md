@@ -23,9 +23,9 @@
 
 ## Screenshots
 
-### Visual Node Graph & Hardware Pinout Workspace
+### Visual Node Graph & Live WebRTC Preview
 
-![DuoS Vision Studio — Node Graph Workspace](docs/Screenshot_2026-12-23_131026.png)
+![DuoS Vision Studio — Node Graph Workspace & Live WebRTC SCRFD Stream](docs/duos-vision-studio-main.png)
 
 ### Workspace Views
 
@@ -67,7 +67,7 @@
 ```text
 .
 ├── docs/                          # README screenshots & visual assets
-│   ├── Screenshot_2026-12-23_131026.png
+│   ├── duos-vision-studio-main.png
 │   ├── Screenshot_2026-12-23_131040.png
 │   ├── Screenshot_2026-12-23_131047.png
 │   └── Screenshot_2026-12-23_131102.png
