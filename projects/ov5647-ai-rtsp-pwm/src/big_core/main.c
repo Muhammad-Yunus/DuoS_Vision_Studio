@@ -845,7 +845,7 @@ static void rtsp_push_h264_nal_locked(
     }
 }
 
-static void rtsp_push_h264_annexb(const uint8_t *data, size_t len, uint32_t ts_90khz) {
+static void rtsp_push_h264_annexb(const uint8_t *data, size_t len, uint32_t ts_90khz, int is_last_pack) {
     if (!data || len < 4) return;
     size_t i = 0;
     while (i + 3 < len) {
@@ -874,7 +874,7 @@ static void rtsp_push_h264_annexb(const uint8_t *data, size_t len, uint32_t ts_9
         if (nal_len > 0) {
             const uint8_t *nal = data + nal_start;
             uint8_t nal_type = (uint8_t)(nal[0] & 0x1FU);
-            int is_last = (j + 3 >= len);
+            int is_last = is_last_pack && (j + 3 >= len);
             pthread_mutex_lock(&g_rtsp_lock);
             if (nal_type == 7 && nal_len <= RTSP_PARAM_MAX) {
                 memcpy(g_sps_buf, nal, nal_len);
@@ -967,17 +967,24 @@ static void handle_rtsp_request(int idx, const char *req) {
         );
     } else if (strncmp(req, "PLAY ", 5) == 0) {
         pthread_mutex_lock(&g_rtsp_lock);
-        g_rtsp_clients[idx].playing = 1;
         uint32_t sid = g_rtsp_clients[idx].session_id;
-        uint32_t ts = rtsp_rtp_ts_90khz();
-        if (g_sps_len > 0) rtsp_push_h264_nal_locked(idx, g_sps_buf, g_sps_len, ts, 0);
-        if (g_pps_len > 0) rtsp_push_h264_nal_locked(idx, g_pps_buf, g_pps_len, ts, 0);
-        pthread_mutex_unlock(&g_rtsp_lock);
         n = snprintf(
             resp, sizeof(resp),
             "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %u\r\nRange: npt=0.000-\r\n\r\n",
             cseq, sid
         );
+        if (g_rtsp_clients[idx].fd >= 0 && n > 0) {
+            if (send_all_nosig(g_rtsp_clients[idx].fd, (const uint8_t *)resp, (size_t)n) < 0) {
+                rtsp_close_client_locked(idx);
+            } else {
+                g_rtsp_clients[idx].playing = 1;
+                uint32_t ts = rtsp_rtp_ts_90khz();
+                if (g_sps_len > 0) rtsp_push_h264_nal_locked(idx, g_sps_buf, g_sps_len, ts, 0);
+                if (g_pps_len > 0) rtsp_push_h264_nal_locked(idx, g_pps_buf, g_pps_len, ts, 0);
+            }
+        }
+        pthread_mutex_unlock(&g_rtsp_lock);
+        return;
     } else if (strncmp(req, "TEARDOWN ", 9) == 0) {
         n = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n", cseq);
         pthread_mutex_lock(&g_rtsp_lock);
@@ -1124,6 +1131,7 @@ static void *venc_stream_thread(void *arg) {
     VENC_CHN_STATUS_S stStat;
     uint64_t total_frames = 0;
     CVI_S32 last_qret = CVI_SUCCESS;
+    CVI_S32 last_gret = CVI_SUCCESS;
     uint32_t last_packs = 0;
     time_t last_report = time(NULL);
     printf("[INFO] VENC packetizer active (codec=H.264, bitrate=%dkbps, rtsp=:%d%s)\n",
@@ -1134,9 +1142,9 @@ static void *venc_stream_thread(void *arg) {
         if (now - last_report >= 5) {
             last_report = now;
             if (total_frames == 0) {
-                printf("[WARN] VENC=0 frames (vpss_chn0=%llu, last_vpss_err=0x%x, venc_qret=0x%x, cur_packs=%u)\n",
+                printf("[WARN] VENC=0 frames (vpss_chn0=%llu, last_vpss_err=0x%x, venc_qret=0x%x, venc_gret=0x%x, cur_packs=%u)\n",
                        (unsigned long long)g_vpss_chn0_frames, (unsigned int)g_last_vpss_err,
-                       (unsigned int)last_qret, last_packs);
+                       (unsigned int)last_qret, (unsigned int)last_gret, last_packs);
             }
         }
         memset(&stStat, 0, sizeof(stStat));
@@ -1153,17 +1161,28 @@ static void *venc_stream_thread(void *arg) {
             usleep(10000);
             continue;
         }
-        if (CVI_VENC_GetStream(0, &stStream, 200) == CVI_SUCCESS) {
+        /* SG2000/CVI SDK requires u32PackCount to specify the allocated capacity of pstPack */
+        stStream.u32PackCount = stStat.u32CurPacks;
+        last_gret = CVI_VENC_GetStream(0, &stStream, 200);
+        if (last_gret == CVI_SUCCESS) {
             total_frames++;
+            size_t total_bytes = 0;
             uint32_t ts = rtsp_rtp_ts_90khz();
             for (uint32_t i = 0; i < stStream.u32PackCount; i++) {
                 if (stStream.pstPack[i].u32Len > stStream.pstPack[i].u32Offset) {
                     const uint8_t *p = stStream.pstPack[i].pu8Addr + stStream.pstPack[i].u32Offset;
                     uint32_t l = stStream.pstPack[i].u32Len - stStream.pstPack[i].u32Offset;
-                    rtsp_push_h264_annexb(p, (size_t)l, ts);
+                    total_bytes += (size_t)l;
+                    rtsp_push_h264_annexb(p, (size_t)l, ts, (i + 1 == stStream.u32PackCount) ? 1 : 0);
                 }
             }
+            if (total_frames == 1) {
+                printf("[OK] First H.264 frame streamed (packs=%u, bytes=%zu)\n",
+                       stStream.u32PackCount, total_bytes);
+            }
             CVI_VENC_ReleaseStream(0, &stStream);
+        } else {
+            usleep(5000);
         }
         free(stStream.pstPack);
     }
