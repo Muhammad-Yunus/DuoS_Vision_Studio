@@ -592,6 +592,36 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
 
+    /* Register AE/AWB 3A libraries and OV5647 sensor callbacks first so sensor context exists */
+    memset(&ae_lib, 0, sizeof(ae_lib));
+    ae_lib.s32Id = vi_pipe;
+    strncpy(ae_lib.acLibName, CVI_AE_LIB_NAME, sizeof(ae_lib.acLibName) - 1);
+    s32Ret = CVI_AE_Register(vi_pipe, &ae_lib);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_AE_Register failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_ae_registered = 1;
+
+    memset(&awb_lib, 0, sizeof(awb_lib));
+    awb_lib.s32Id = vi_pipe;
+    strncpy(awb_lib.acLibName, CVI_AWB_LIB_NAME, sizeof(awb_lib.acLibName) - 1);
+    s32Ret = CVI_AWB_Register(vi_pipe, &awb_lib);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_AWB_Register failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    g_awb_registered = 1;
+
+    if (stSnsOv5647_Obj.pfnRegisterCallback) {
+        s32Ret = stSnsOv5647_Obj.pfnRegisterCallback(vi_pipe, &ae_lib, &awb_lib);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] OV5647 pfnRegisterCallback failed: 0x%x\\n", s32Ret);
+            return -1;
+        }
+        g_sns_registered = 1;
+    }
+
     /* Configure OV5647 I2C bus, slave address, and MIPI lane mapping */
     memset(&bus_info, 0, sizeof(bus_info));
     bus_info.s8I2cDev = (CVI_S8)cfg.bus_id;
@@ -720,35 +750,7 @@ static int init_vi_isp_pipeline(void) {
     }
     g_vi_pipe_started = 1;
 
-    /* Register AE/AWB 3A libraries and OV5647 sensor callbacks before ISP init */
-    memset(&ae_lib, 0, sizeof(ae_lib));
-    ae_lib.s32Id = vi_pipe;
-    strncpy(ae_lib.acLibName, CVI_AE_LIB_NAME, sizeof(ae_lib.acLibName) - 1);
-    s32Ret = CVI_AE_Register(vi_pipe, &ae_lib);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_AE_Register failed: 0x%x\\n", s32Ret);
-        return -1;
-    }
-    g_ae_registered = 1;
-
-    memset(&awb_lib, 0, sizeof(awb_lib));
-    awb_lib.s32Id = vi_pipe;
-    strncpy(awb_lib.acLibName, CVI_AWB_LIB_NAME, sizeof(awb_lib.acLibName) - 1);
-    s32Ret = CVI_AWB_Register(vi_pipe, &awb_lib);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_AWB_Register failed: 0x%x\\n", s32Ret);
-        return -1;
-    }
-    g_awb_registered = 1;
-
-    if (stSnsOv5647_Obj.pfnRegisterCallback) {
-        s32Ret = stSnsOv5647_Obj.pfnRegisterCallback(vi_pipe, &ae_lib, &awb_lib);
-        if (s32Ret != CVI_SUCCESS) {
-            fprintf(stderr, "[ERROR] OV5647 pfnRegisterCallback failed: 0x%x\\n", s32Ret);
-            return -1;
-        }
-        g_sns_registered = 1;
-    }
+    /* Bind registered AE/AWB 3A libraries to ISP pipe before ISP init */
 
     memset(&bind_attr, 0, sizeof(bind_attr));
     bind_attr.sensorId = 0;
