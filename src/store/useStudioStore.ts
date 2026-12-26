@@ -33,6 +33,40 @@ function makeConsole(
   };
 }
 
+export interface BoardConnectionState {
+  status: 'unknown' | 'checking' | 'ready' | 'needs_ssh' | 'offline';
+  reachable: boolean;
+  sshAvailable: boolean;
+  sshOk: boolean;
+  latencyMs?: number;
+  sshError?: string;
+  remoteInfo?: string;
+  hasLocalKey: boolean;
+  localPubKeyPath?: string;
+  copyCommand: string;
+  hostOs: string;
+  checkedAt: string | null;
+}
+
+export interface BoardCheckApiResponse {
+  ip?: string;
+  port?: number;
+  sshUser?: string;
+  reachable: boolean;
+  sshAvailable?: boolean;
+  sshOk: boolean;
+  latencyMs?: number;
+  sshError?: string;
+  remoteInfo?: string;
+  hasLocalKey?: boolean;
+  localPubKeyPath?: string;
+  copyCommand?: string;
+  hostOs?: string;
+  checkedAt?: string;
+}
+
+let boardCheckSeq = 0;
+
 interface StudioState {
   // Project metadata & files
   project: ProjectMetadata;
@@ -43,6 +77,7 @@ interface StudioState {
   dirty: boolean;
   saving: boolean;
   backendError: string | null;
+  boardStatus: BoardConnectionState;
 
   // IDE UI mode
   editorMode: EditorMode;
@@ -123,6 +158,8 @@ interface StudioState {
   saveProjectToServer: () => Promise<boolean>;
   buildProject: (target?: EditorMode | 'all') => Promise<BuildResult | null>;
   deployProject: () => Promise<void>;
+  checkBoardStatus: (override?: { boardIp?: string; sshUser?: string; sshPort?: number }) => Promise<BoardConnectionState | null>;
+  applyBoardCheckResult: (data: BoardCheckApiResponse) => void;
   refreshToolchains: () => Promise<void>;
   pushConsoleLog: (entry: ConsoleEntry) => void;
   clearConsoleLogs: () => void;
@@ -249,6 +286,16 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   dirty: false,
   saving: false,
   backendError: null,
+  boardStatus: {
+    status: 'unknown',
+    reachable: false,
+    sshAvailable: true,
+    sshOk: false,
+    hasLocalKey: false,
+    copyCommand: '',
+    hostOs: '',
+    checkedAt: null,
+  },
 
   editorMode: 'big_core',
   viewMode: 'graph',
@@ -669,6 +716,21 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       baudRate: bundle.project.baudRate ?? s.baudRate,
       dirty: false,
       backendError: null,
+      boardStatus:
+        s.project.boardIp !== bundle.project.boardIp ||
+        s.project.sshUser !== bundle.project.sshUser ||
+        s.project.sshPort !== bundle.project.sshPort
+          ? {
+              ...s.boardStatus,
+              status: 'unknown',
+              reachable: false,
+              sshOk: false,
+              latencyMs: undefined,
+              sshError: undefined,
+              remoteInfo: undefined,
+              checkedAt: null,
+            }
+          : s.boardStatus,
       telemetry: {
         ...s.telemetry,
         boardIp: bundle.project.boardIp,
@@ -823,7 +885,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const resp = await fetch('/api/deploy', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: s.project.slug, boardIp: s.project.boardIp }),
+        body: JSON.stringify({
+          slug: s.project.slug,
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+        }),
       });
       const data = (await resp.json().catch(() => ({}))) as { error?: string; logs?: ConsoleEntry[] };
       if (!resp.ok && !Array.isArray(data.logs)) {
@@ -838,6 +905,80 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           makeConsole('build', 'ERROR', `Deploy error: ${(err as Error).message}`),
         ],
       }));
+    }
+  },
+
+  applyBoardCheckResult: (data) =>
+    set((prev) => {
+      const status: BoardConnectionState['status'] = data.sshOk
+        ? 'ready'
+        : data.reachable
+          ? 'needs_ssh'
+          : 'offline';
+      const next: BoardConnectionState = {
+        status,
+        reachable: Boolean(data.reachable),
+        sshAvailable: data.sshAvailable ?? prev.boardStatus.sshAvailable,
+        sshOk: Boolean(data.sshOk),
+        latencyMs: data.latencyMs,
+        sshError: data.sshError,
+        remoteInfo: data.remoteInfo,
+        hasLocalKey: data.hasLocalKey ?? prev.boardStatus.hasLocalKey,
+        localPubKeyPath: data.localPubKeyPath ?? prev.boardStatus.localPubKeyPath,
+        copyCommand: data.copyCommand ?? prev.boardStatus.copyCommand,
+        hostOs: data.hostOs ?? prev.boardStatus.hostOs,
+        checkedAt: data.checkedAt ?? new Date().toISOString(),
+      };
+      return {
+        boardStatus: next,
+        telemetry: {
+          ...prev.telemetry,
+          connected: next.sshOk,
+        },
+      };
+    }),
+
+  checkBoardStatus: async (override) => {
+    const seq = ++boardCheckSeq;
+    const s = get();
+    const boardIp = override?.boardIp ?? s.project.boardIp;
+    const sshUser = override?.sshUser ?? s.project.sshUser;
+    const sshPort = override?.sshPort ?? s.project.sshPort;
+
+    set((prev) => ({
+      boardStatus: {
+        ...prev.boardStatus,
+        status: 'checking',
+      },
+    }));
+
+    try {
+      const resp = await fetch('/api/board/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ boardIp, sshUser, sshPort }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as BoardCheckApiResponse & { error?: string };
+      if (seq !== boardCheckSeq) return null;
+      if (!resp.ok) {
+        const fallback: BoardCheckApiResponse = {
+          reachable: false,
+          sshOk: false,
+          sshError: data.error || `HTTP ${resp.status}`,
+        };
+        get().applyBoardCheckResult(fallback);
+        return get().boardStatus;
+      }
+      get().applyBoardCheckResult(data);
+      return get().boardStatus;
+    } catch (err) {
+      if (seq !== boardCheckSeq) return null;
+      get().applyBoardCheckResult({
+        reachable: false,
+        sshOk: false,
+        sshError: (err as Error).message,
+      });
+      return get().boardStatus;
     }
   },
 
@@ -888,14 +1029,33 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     })),
 
   updateBoardSettings: (patch) =>
-    set((s) => ({
-      project: { ...s.project, ...patch },
-      telemetry: {
-        ...s.telemetry,
-        boardIp: patch.boardIp ?? s.telemetry.boardIp,
-      },
-      dirty: true,
-    })),
+    set((s) => {
+      const targetChanged =
+        (patch.boardIp !== undefined && patch.boardIp !== s.project.boardIp) ||
+        (patch.sshUser !== undefined && patch.sshUser !== s.project.sshUser) ||
+        (patch.sshPort !== undefined && patch.sshPort !== s.project.sshPort);
+      return {
+        project: { ...s.project, ...patch },
+        boardStatus: targetChanged
+          ? {
+              ...s.boardStatus,
+              status: 'unknown',
+              reachable: false,
+              sshOk: false,
+              latencyMs: undefined,
+              sshError: undefined,
+              remoteInfo: undefined,
+              checkedAt: null,
+            }
+          : s.boardStatus,
+        telemetry: {
+          ...s.telemetry,
+          boardIp: patch.boardIp ?? s.telemetry.boardIp,
+          connected: targetChanged ? false : s.telemetry.connected,
+        },
+        dirty: true,
+      };
+    }),
 
   uploadModelBinary: async (file, inputSize, quantization) => {
     const s = get();

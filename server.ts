@@ -18,8 +18,11 @@ import {
 } from './src/server/projectStore.ts';
 import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
 import {
+  checkBoardConnection,
   detectToolchains,
+  generateLocalSshKey,
   getCachedToolchains,
+  installSshKeyToBoard,
   probeRtspEndpoint,
   runProjectBuild,
   runRealDeploy,
@@ -250,7 +253,12 @@ async function startServer() {
 
   app.post('/api/deploy', async (req, res) => {
     try {
-      const { slug, boardIp } = req.body as { slug?: string; boardIp?: string };
+      const { slug, boardIp, sshUser, sshPort } = req.body as {
+        slug?: string;
+        boardIp?: string;
+        sshUser?: string;
+        sshPort?: number;
+      };
       if (!slug) {
         res.status(400).json({ error: 'Project slug is required' });
         return;
@@ -258,11 +266,60 @@ async function startServer() {
       const result = await runRealDeploy(
         slug,
         boardIp || '',
-        (entry: ConsoleEntry) => broadcast('console', entry)
+        (entry: ConsoleEntry) => broadcast('console', entry),
+        { sshUser, sshPort }
       );
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/check', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+      };
+      const status = await checkBoardConnection(
+        String(boardIp || ''),
+        Number(sshPort || 22),
+        String(sshUser || 'root')
+      );
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/ssh-key/generate', async (_req, res) => {
+    try {
+      const result = await generateLocalSshKey();
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/ssh-key/install', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, password } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        password?: string;
+      };
+      // Never log or persist password
+      const result = await installSshKeyToBoard({
+        boardIp: String(boardIp || ''),
+        sshPort: Number(sshPort || 22),
+        sshUser: String(sshUser || 'root'),
+        password: typeof password === 'string' ? password : '',
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
     }
   });
 

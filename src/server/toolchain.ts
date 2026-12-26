@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'child_process';
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
@@ -975,7 +976,8 @@ export async function runProjectBuild(
 export async function runRealDeploy(
   slug: string,
   rawBoardIp: string,
-  emitLog: (entry: ConsoleEntry) => void
+  emitLog: (entry: ConsoleEntry) => void,
+  override?: { sshUser?: string; sshPort?: number }
 ): Promise<{ ok: boolean; error?: string; logs: ConsoleEntry[] }> {
   const logs: ConsoleEntry[] = [];
   const push = (level: ConsoleEntry['level'], text: string) => {
@@ -986,8 +988,8 @@ export async function runRealDeploy(
 
   const bundle = readProjectBundle(slug);
   const projectDir = resolveProjectDir(slug);
-  const sshUser = String(bundle.project.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '');
-  const sshPort = Number(bundle.project.sshPort || 22);
+  const sshUser = String(override?.sshUser || bundle.project.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(override?.sshPort || bundle.project.sshPort || 22);
 
   const target = validateBoardTarget(rawBoardIp || bundle.project.boardIp, sshPort, {
     allowPrivateLan: true,
@@ -1108,3 +1110,311 @@ export async function runRealDeploy(
   push('OK', `Deployed ${appArtifacts.map((p) => path.basename(p)).join(', ')} to ${target.ip}.`);
   return { ok: true, logs };
 }
+
+export interface BoardConnectionStatus {
+  ip: string;
+  port: number;
+  sshUser: string;
+  reachable: boolean;
+  latencyMs?: number;
+  sshAvailable: boolean;
+  sshOk: boolean;
+  sshError?: string;
+  remoteInfo?: string;
+  hasLocalKey: boolean;
+  localPubKeyPath?: string;
+  copyCommand: string;
+  hostOs: string;
+  checkedAt: string;
+}
+
+function findLocalSshKey(): { privPath: string; pubPath: string } | null {
+  const sshDir = path.join(os.homedir(), '.ssh');
+  const candidates = ['id_ed25519', 'id_rsa', 'id_ecdsa'];
+  for (const name of candidates) {
+    const privPath = path.join(sshDir, name);
+    const pubPath = `${privPath}.pub`;
+    if (fs.existsSync(privPath) && fs.existsSync(pubPath)) {
+      return { privPath, pubPath };
+    }
+  }
+  return null;
+}
+
+function buildCopyKeyCommand(ip: string, port: number, sshUser: string, pubPath?: string): string {
+  const portFlag = port !== 22 ? ` -p ${port}` : '';
+  if (process.platform === 'win32') {
+    const keyExpr = pubPath ? `"${pubPath}"` : `"$env:USERPROFILE\\.ssh\\id_ed25519.pub"`;
+    return `Get-Content ${keyExpr} | ssh${portFlag} ${sshUser}@${ip} "umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys"`;
+  }
+  return `ssh-copy-id${portFlag} ${sshUser}@${ip}`;
+}
+
+export async function checkBoardConnection(
+  rawIp: string,
+  rawPort = 22,
+  rawUser = 'root'
+): Promise<BoardConnectionStatus> {
+  const sshUser = String(rawUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const valid = validateBoardTarget(rawIp, Number(rawPort || 22), { allowPrivateLan: true });
+  const localKey = findLocalSshKey();
+  const checkedAt = new Date().toISOString();
+
+  if (!valid.ok) {
+    return {
+      ip: String(rawIp || '').trim(),
+      port: Number(rawPort || 22),
+      sshUser,
+      reachable: false,
+      sshAvailable: await hasHostCommandAsync('ssh'),
+      sshOk: false,
+      sshError: valid.error,
+      hasLocalKey: Boolean(localKey),
+      localPubKeyPath: localKey?.pubPath,
+      copyCommand: buildCopyKeyCommand(String(rawIp || '192.168.42.1').trim(), Number(rawPort || 22), sshUser, localKey?.pubPath),
+      hostOs: process.platform,
+      checkedAt,
+    };
+  }
+
+  const [probe, sshAvailable] = await Promise.all([
+    probeTcpPort(valid.ip, valid.port, 1800),
+    hasHostCommandAsync('ssh'),
+  ]);
+
+  const base: BoardConnectionStatus = {
+    ip: valid.ip,
+    port: valid.port,
+    sshUser,
+    reachable: probe.reachable,
+    latencyMs: probe.latencyMs,
+    sshAvailable,
+    sshOk: false,
+    hasLocalKey: Boolean(localKey),
+    localPubKeyPath: localKey?.pubPath,
+    copyCommand: buildCopyKeyCommand(valid.ip, valid.port, sshUser, localKey?.pubPath),
+    hostOs: process.platform,
+    checkedAt,
+  };
+
+  if (!probe.reachable) {
+    return { ...base, sshError: probe.error || 'Board unreachable' };
+  }
+  if (!sshAvailable) {
+    return { ...base, sshError: 'OpenSSH client (ssh) not found on host PATH' };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=4',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(valid.port),
+        `${sshUser}@${valid.ip}`,
+        'echo DUOS_SSH_OK && uname -sr',
+      ],
+      { timeout: 6500 }
+    );
+    const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const ok = lines.includes('DUOS_SSH_OK');
+    const remoteInfo = lines.find((l) => l !== 'DUOS_SSH_OK');
+    return {
+      ...base,
+      sshOk: ok,
+      remoteInfo,
+      sshError: ok ? undefined : 'Unexpected SSH response',
+    };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    const detail = (e.stderr || e.message || 'SSH authentication failed').split(/\r?\n/)[0].trim();
+    return {
+      ...base,
+      sshOk: false,
+      sshError: detail || 'SSH key authentication failed (BatchMode=yes)',
+    };
+  }
+}
+
+export async function generateLocalSshKey(): Promise<{
+  ok: boolean;
+  created: boolean;
+  pubKeyPath: string;
+  pubKeyPreview: string;
+  error?: string;
+}> {
+  const existing = findLocalSshKey();
+  if (existing) {
+    const pub = fs.readFileSync(existing.pubPath, 'utf8').trim();
+    return {
+      ok: true,
+      created: false,
+      pubKeyPath: existing.pubPath,
+      pubKeyPreview: pub.length > 64 ? `${pub.slice(0, 42)}...${pub.slice(-18)}` : pub,
+    };
+  }
+
+  const hasKeygen = await hasHostCommandAsync('ssh-keygen');
+  if (!hasKeygen) {
+    return {
+      ok: false,
+      created: false,
+      pubKeyPath: '',
+      pubKeyPreview: '',
+      error: 'ssh-keygen not found on host PATH. Install OpenSSH client first.',
+    };
+  }
+
+  const sshDir = path.join(os.homedir(), '.ssh');
+  fs.mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+  const keyPath = path.join(sshDir, 'id_ed25519');
+  const pubPath = `${keyPath}.pub`;
+
+  try {
+    await execFileAsync(
+      'ssh-keygen',
+      ['-t', 'ed25519', '-N', '', '-C', 'duos-vision-studio', '-f', keyPath],
+      { timeout: 10_000 }
+    );
+    const pub = fs.readFileSync(pubPath, 'utf8').trim();
+    return {
+      ok: true,
+      created: true,
+      pubKeyPath: pubPath,
+      pubKeyPreview: pub.length > 64 ? `${pub.slice(0, 42)}...${pub.slice(-18)}` : pub,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      created: false,
+      pubKeyPath: '',
+      pubKeyPreview: '',
+      error: (err as Error).message,
+    };
+  }
+}
+
+export async function installSshKeyToBoard(params: {
+  boardIp: string;
+  sshPort: number;
+  sshUser: string;
+  password: string;
+}): Promise<{ ok: boolean; error?: string; status?: BoardConnectionStatus }> {
+  const sshUser = String(params.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const valid = validateBoardTarget(params.boardIp, Number(params.sshPort || 22), {
+    allowPrivateLan: true,
+  });
+  if (!valid.ok) {
+    return { ok: false, error: valid.error };
+  }
+  if (!params.password) {
+    return { ok: false, error: 'One-time SSH password is required to copy your key to the board.' };
+  }
+
+  let localKey = findLocalSshKey();
+  if (!localKey) {
+    const gen = await generateLocalSshKey();
+    if (!gen.ok) return { ok: false, error: gen.error || 'Failed to generate local SSH key.' };
+    localKey = findLocalSshKey();
+    if (!localKey) return { ok: false, error: 'Generated SSH key could not be located.' };
+  }
+
+  const pubKey = fs.readFileSync(localKey.pubPath, 'utf8').trim();
+  if (!pubKey || !/^ssh-(ed25519|rsa|ecdsa)\s+/i.test(pubKey)) {
+    return { ok: false, error: 'Local SSH public key appears invalid.' };
+  }
+
+  const sshAvailable = await hasHostCommandAsync('ssh');
+  if (!sshAvailable) {
+    return { ok: false, error: 'OpenSSH client (ssh) not found on host PATH.' };
+  }
+
+  // Write ephemeral askpass + secret file in OS temp dir (0600); never logged, always deleted
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'duos-askpass-'));
+  const secretFile = path.join(tmpDir, 'pw');
+  const askpassFile = path.join(tmpDir, process.platform === 'win32' ? 'askpass.cmd' : 'askpass.sh');
+
+  try {
+    fs.writeFileSync(secretFile, params.password, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform === 'win32') {
+      fs.writeFileSync(askpassFile, `@echo off\r\ntype "${secretFile}"\r\n`, { encoding: 'utf8' });
+    } else {
+      fs.writeFileSync(askpassFile, `#!/bin/sh\ncat "${secretFile}"\n`, { encoding: 'utf8', mode: 0o700 });
+    }
+
+    const remoteCmd =
+      'umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; k=$(cat); grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || printf "%s\\n" "$k" >> ~/.ssh/authorized_keys';
+
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        'ssh',
+        [
+          '-o', 'NumberOfPasswordPrompts=1',
+          '-o', 'PubkeyAuthentication=no',
+          '-o', 'PreferredAuthentications=password,keyboard-interactive',
+          '-o', 'ConnectTimeout=8',
+          '-o', 'StrictHostKeyChecking=accept-new',
+          '-p', String(valid.port),
+          `${sshUser}@${valid.ip}`,
+          remoteCmd,
+        ],
+        {
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            SSH_ASKPASS: askpassFile,
+            SSH_ASKPASS_REQUIRE: 'force',
+            DISPLAY: process.env.DISPLAY || 'duos:0',
+          },
+        }
+      );
+
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('SSH key install timed out. Try the manual copy command instead.'));
+      }, 12_000);
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) {
+          resolve();
+        } else {
+          const detail = stderr.split(/\r?\n/).find((l) => l.trim()) || `ssh exited with code ${code}`;
+          reject(new Error(detail));
+        }
+      });
+
+      child.stdin.write(`${pubKey}\n`);
+      child.stdin.end();
+    });
+
+    const status = await checkBoardConnection(valid.ip, valid.port, sshUser);
+    return {
+      ok: status.sshOk,
+      status,
+      error: status.sshOk ? undefined : status.sshError || 'Key copied, but BatchMode SSH check still failed.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: (err as Error).message,
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // best effort cleanup
+    }
+  }
+}
+

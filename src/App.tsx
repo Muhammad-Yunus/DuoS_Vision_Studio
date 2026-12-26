@@ -27,6 +27,7 @@ function makeClientLog(level: 'INFO' | 'WARN' | 'ERROR', text: string) {
 export default function App() {
   const viewMode = useStudioStore((s) => s.viewMode);
   const hydrateProject = useStudioStore((s) => s.hydrateProject);
+  const checkBoardStatus = useStudioStore((s) => s.checkBoardStatus);
   const pushConsoleLog = useStudioStore((s) => s.pushConsoleLog);
   const updateTelemetry = useStudioStore((s) => s.updateTelemetry);
   const setBackendError = useStudioStore((s) => s.setBackendError);
@@ -45,6 +46,11 @@ export default function App() {
       .then((bundle) => {
         if (active && bundle?.project) {
           hydrateProject(bundle);
+          void checkBoardStatus({
+            boardIp: bundle.project.boardIp,
+            sshUser: bundle.project.sshUser,
+            sshPort: bundle.project.sshPort,
+          });
         }
       })
       .catch((err: Error) => {
@@ -55,7 +61,18 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [hydrateProject, pushConsoleLog, setBackendError]);
+  }, [hydrateProject, checkBoardStatus, pushConsoleLog, setBackendError]);
+
+  // Periodically check board SSH readiness while tab is visible
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      const s = useStudioStore.getState();
+      if (s.isDeploying || s.boardStatus.status === 'checking') return;
+      void s.checkBoardStatus();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Connect WebSocket with exponential backoff reconnect
   useEffect(() => {

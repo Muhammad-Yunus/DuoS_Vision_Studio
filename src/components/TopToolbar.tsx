@@ -3,28 +3,33 @@ import {
   ArrowSyncRegular,
   BrainCircuitRegular,
   BranchRegular,
+  CheckmarkCircleRegular,
   ChevronDownRegular,
   CodeRegular,
+  CopyRegular,
   CubeRegular,
   DeleteRegular,
+  DismissCircleRegular,
   EyeRegular,
   FlashRegular,
   FolderOpenRegular,
+  KeyRegular,
   OrganizationRegular,
   PanelLeftContractRegular,
   PlugConnectedRegular,
   QuestionCircleRegular,
   SaveRegular,
+  SettingsRegular,
   SparkleRegular,
   TableRegular,
   WarningRegular,
   WrenchRegular,
 } from '@fluentui/react-icons';
-import { useStudioStore } from '../store/useStudioStore.ts';
+import { BoardCheckApiResponse, useStudioStore } from '../store/useStudioStore.ts';
 import { STUDIO_PRESETS } from '../shared/presets.ts';
 import { EditorMode, PresetLevel, ViewMode } from '../shared/types.ts';
 
-type MenuKey = 'file' | 'edit' | 'board' | 'tools' | 'help' | 'presets' | null;
+type MenuKey = 'file' | 'edit' | 'board' | 'tools' | 'help' | 'presets' | 'device' | null;
 
 const PRESET_LEVEL_META: Array<{ id: PresetLevel; label: string; badgeCls: string }> = [
   { id: 'simple', label: 'Simple', badgeCls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
@@ -40,10 +45,22 @@ export function TopToolbar() {
   const editorMode = useStudioStore((s) => s.editorMode);
   const viewMode = useStudioStore((s) => s.viewMode);
   const projectName = useStudioStore((s) => s.project.name);
+  const boardIp = useStudioStore((s) => s.project.boardIp);
+  const sshUser = useStudioStore((s) => s.project.sshUser);
+  const sshPort = useStudioStore((s) => s.project.sshPort);
+  const boardStatus = useStudioStore((s) => s.boardStatus);
   const dirty = useStudioStore((s) => s.dirty);
   const saving = useStudioStore((s) => s.saving);
   const isBuilding = useStudioStore((s) => s.isBuilding);
   const isDeploying = useStudioStore((s) => s.isDeploying);
+
+  const [draftIp, setDraftIp] = useState(boardIp);
+  const [draftUser, setDraftUser] = useState(sshUser);
+  const [draftPort, setDraftPort] = useState(String(sshPort));
+  const [sshPassword, setSshPassword] = useState('');
+  const [keyBusy, setKeyBusy] = useState<'gen' | 'install' | null>(null);
+  const [deviceNotice, setDeviceNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const setEditorMode = useStudioStore((s) => s.setEditorMode);
   const setViewMode = useStudioStore((s) => s.setViewMode);
@@ -51,6 +68,9 @@ export function TopToolbar() {
   const saveProjectToServer = useStudioStore((s) => s.saveProjectToServer);
   const buildProject = useStudioStore((s) => s.buildProject);
   const deployProject = useStudioStore((s) => s.deployProject);
+  const updateBoardSettings = useStudioStore((s) => s.updateBoardSettings);
+  const checkBoardStatus = useStudioStore((s) => s.checkBoardStatus);
+  const applyBoardCheckResult = useStudioStore((s) => s.applyBoardCheckResult);
   const regenerateFiles = useStudioStore((s) => s.regenerateFiles);
   const undo = useStudioStore((s) => s.undo);
   const redo = useStudioStore((s) => s.redo);
@@ -60,6 +80,169 @@ export function TopToolbar() {
   const clearConsoleLogs = useStudioStore((s) => s.clearConsoleLogs);
   const togglePinOverlay = useStudioStore((s) => s.togglePinOverlay);
   const refreshToolchains = useStudioStore((s) => s.refreshToolchains);
+
+  const toggleDeviceMenu = () => {
+    if (openMenu === 'device') {
+      setOpenMenu(null);
+      return;
+    }
+    setDraftIp(boardIp);
+    setDraftUser(sshUser);
+    setDraftPort(String(sshPort));
+    setSshPassword('');
+    setDeviceNotice(null);
+    setCopiedCmd(false);
+    setOpenMenu('device');
+  };
+
+  const parsedDraftPort = () => {
+    const n = Number(draftPort);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 22;
+  };
+
+  const handleCheckOnly = async () => {
+    setDeviceNotice(null);
+    const res = await checkBoardStatus({
+      boardIp: draftIp.trim(),
+      sshUser: draftUser.trim() || 'root',
+      sshPort: parsedDraftPort(),
+    });
+    if (!res) return;
+    if (res.sshOk) {
+      setDeviceNotice({ kind: 'ok', text: `SSH ready${res.latencyMs !== undefined ? ` (${res.latencyMs}ms)` : ''}` });
+    } else if (res.reachable) {
+      setDeviceNotice({ kind: 'err', text: res.sshError || 'Board reachable, SSH key auth required.' });
+    } else {
+      setDeviceNotice({ kind: 'err', text: res.sshError || 'Board unreachable.' });
+    }
+  };
+
+  const handleSaveAndCheck = async () => {
+    const cleanIp = draftIp.trim();
+    const cleanUser = draftUser.trim().replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+    const cleanPort = parsedDraftPort();
+    setDraftIp(cleanIp);
+    setDraftUser(cleanUser);
+    setDraftPort(String(cleanPort));
+    updateBoardSettings({ boardIp: cleanIp, sshUser: cleanUser, sshPort: cleanPort });
+    setDeviceNotice(null);
+    await saveProjectToServer();
+    const res = await checkBoardStatus({ boardIp: cleanIp, sshUser: cleanUser, sshPort: cleanPort });
+    if (!res) return;
+    if (res.sshOk) {
+      setDeviceNotice({ kind: 'ok', text: `Saved & SSH ready${res.latencyMs !== undefined ? ` (${res.latencyMs}ms)` : ''}` });
+    } else if (res.reachable) {
+      setDeviceNotice({ kind: 'err', text: res.sshError || 'Saved. Install SSH key to enable Flash.' });
+    } else {
+      setDeviceNotice({ kind: 'err', text: res.sshError || 'Saved, but board is unreachable.' });
+    }
+  };
+
+  const handleGenerateKey = async () => {
+    setKeyBusy('gen');
+    setDeviceNotice(null);
+    try {
+      const resp = await fetch('/api/board/ssh-key/generate', { method: 'POST' });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        created?: boolean;
+        pubKeyPath?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setDeviceNotice({ kind: 'err', text: data.error || 'Failed to generate SSH key.' });
+      } else {
+        setDeviceNotice({
+          kind: 'ok',
+          text: data.created ? `Key created: ${data.pubKeyPath}` : `Using existing key: ${data.pubKeyPath}`,
+        });
+        await checkBoardStatus({
+          boardIp: draftIp.trim(),
+          sshUser: draftUser.trim() || 'root',
+          sshPort: parsedDraftPort(),
+        });
+      }
+    } catch (err) {
+      setDeviceNotice({ kind: 'err', text: (err as Error).message });
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleInstallKey = async () => {
+    if (!sshPassword) {
+      setDeviceNotice({ kind: 'err', text: 'Enter one-time SSH password first.' });
+      return;
+    }
+    setKeyBusy('install');
+    setDeviceNotice(null);
+    const pw = sshPassword;
+    try {
+      const resp = await fetch('/api/board/ssh-key/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: draftIp.trim(),
+          sshUser: draftUser.trim() || 'root',
+          sshPort: parsedDraftPort(),
+          password: pw,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        status?: BoardCheckApiResponse;
+      };
+      if (data.status) {
+        applyBoardCheckResult(data.status);
+      }
+      if (!resp.ok || !data.ok) {
+        setDeviceNotice({ kind: 'err', text: data.error || 'Failed to install SSH key.' });
+      } else {
+        setSshPassword('');
+        setDeviceNotice({ kind: 'ok', text: 'SSH key installed! Flash is now enabled.' });
+      }
+    } catch (err) {
+      setDeviceNotice({ kind: 'err', text: (err as Error).message });
+    } finally {
+      setKeyBusy(null);
+    }
+  };
+
+  const handleCopyCommand = async () => {
+    const cmd = boardStatus.copyCommand;
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      setDeviceNotice({ kind: 'err', text: 'Clipboard unavailable — copy the command manually.' });
+    }
+  };
+
+  const flashReady = boardStatus.sshOk;
+  const flashDisabled = isDeploying || !flashReady;
+  const statusDotCls =
+    boardStatus.status === 'ready'
+      ? 'bg-emerald-500 ring-2 ring-emerald-200'
+      : boardStatus.status === 'needs_ssh'
+        ? 'bg-amber-500 ring-2 ring-amber-200'
+        : boardStatus.status === 'checking'
+          ? 'bg-sky-500 animate-pulse ring-2 ring-sky-200'
+          : boardStatus.status === 'offline'
+            ? 'bg-rose-500 ring-2 ring-rose-200'
+            : 'bg-slate-300 ring-2 ring-slate-100';
+  const statusTitle =
+    boardStatus.status === 'ready'
+      ? `Milk-V Duo S reachable & ready to flash${boardStatus.latencyMs !== undefined ? ` (${boardStatus.latencyMs}ms)` : ''}`
+      : boardStatus.status === 'needs_ssh'
+        ? 'Board reachable, SSH key setup required before flashing'
+        : boardStatus.status === 'checking'
+          ? 'Checking Milk-V Duo S connection...'
+          : boardStatus.status === 'offline'
+            ? `Milk-V Duo S unreachable${boardStatus.sshError ? `: ${boardStatus.sshError}` : ''}`
+            : 'Device status not checked yet — click to configure';
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -494,13 +677,245 @@ export function TopToolbar() {
           <button
             type="button"
             onClick={() => void deployProject()}
-            disabled={isDeploying}
-            title="Flash / Deploy to Milk-V Duo S"
-            className="h-8 px-3 text-[11.5px] font-semibold bg-[#0D6835] hover:bg-[#084724] disabled:opacity-60 text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
+            disabled={flashDisabled}
+            title={
+              isDeploying
+                ? 'Flashing to Milk-V Duo S...'
+                : flashReady
+                  ? 'Flash / Deploy to Milk-V Duo S'
+                  : statusTitle
+            }
+            className="h-8 px-3 text-[11.5px] font-semibold bg-[#0D6835] hover:bg-[#084724] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
             <FlashRegular className="w-3.5 h-3.5" />
             <span>{isDeploying ? 'Flashing...' : 'Flash'}</span>
           </button>
+
+          {/* Compact reachability indicator (no IP shown) + Device Settings gear */}
+          <div className="relative flex items-center gap-1">
+            <button
+              type="button"
+              onClick={toggleDeviceMenu}
+              title={statusTitle}
+              aria-label={statusTitle}
+              className="h-8 w-8 bg-white border border-[#CBD5E1] hover:bg-slate-50 rounded-md flex items-center justify-center shrink-0 transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
+            >
+              <span className={`w-2.5 h-2.5 rounded-full ${statusDotCls}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleDeviceMenu}
+              title="Device & SSH Settings"
+              aria-label="Device & SSH Settings"
+              className={`h-8 w-8 border rounded-md flex items-center justify-center shrink-0 transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.03)] ${
+                openMenu === 'device'
+                  ? 'bg-emerald-100 border-[#107C41] text-[#064E3B]'
+                  : 'bg-white border-[#CBD5E1] text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <SettingsRegular className="w-4 h-4" />
+            </button>
+
+            {openMenu === 'device' && (
+              <div className="absolute right-0 top-full mt-1 w-[348px] bg-white border border-slate-200 rounded-md shadow-xl z-50 overflow-hidden select-text">
+                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${statusDotCls}`} />
+                    <span className="text-[11.5px] font-semibold text-slate-800">
+                      Milk-V Duo S Target
+                    </span>
+                  </div>
+                  <span
+                    className={`text-[10px] font-medium ${
+                      boardStatus.status === 'ready'
+                        ? 'text-emerald-700'
+                        : boardStatus.status === 'needs_ssh'
+                          ? 'text-amber-700'
+                          : boardStatus.status === 'checking'
+                            ? 'text-sky-700'
+                            : 'text-rose-700'
+                    }`}
+                  >
+                    {boardStatus.status === 'ready'
+                      ? 'Ready to flash'
+                      : boardStatus.status === 'needs_ssh'
+                        ? 'SSH setup needed'
+                        : boardStatus.status === 'checking'
+                          ? 'Checking...'
+                          : boardStatus.status === 'offline'
+                            ? 'Unreachable'
+                            : 'Unchecked'}
+                  </span>
+                </div>
+
+                <div className="p-3 space-y-3 text-[11.5px]">
+                  {/* IP / User / Port fields */}
+                  <div className="grid grid-cols-12 gap-2">
+                    <label className="col-span-6 space-y-1">
+                      <span className="text-[10px] font-medium text-slate-600">Board IP</span>
+                      <input
+                        type="text"
+                        value={draftIp}
+                        onChange={(e) => setDraftIp(e.target.value)}
+                        placeholder="192.168.42.1"
+                        className="w-full h-7 px-2 font-mono text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-[#107C41]"
+                      />
+                    </label>
+                    <label className="col-span-3 space-y-1">
+                      <span className="text-[10px] font-medium text-slate-600">User</span>
+                      <input
+                        type="text"
+                        value={draftUser}
+                        onChange={(e) => setDraftUser(e.target.value)}
+                        placeholder="root"
+                        className="w-full h-7 px-2 font-mono text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-[#107C41]"
+                      />
+                    </label>
+                    <label className="col-span-3 space-y-1">
+                      <span className="text-[10px] font-medium text-slate-600">Port</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        value={draftPort}
+                        onChange={(e) => setDraftPort(e.target.value)}
+                        className="w-full h-7 px-2 font-mono text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:border-[#107C41]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCheckOnly()}
+                      disabled={boardStatus.status === 'checking'}
+                      className="flex-1 h-7 px-2.5 text-[11px] font-medium bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-60 rounded flex items-center justify-center gap-1.5"
+                    >
+                      <ArrowSyncRegular className={`w-3.5 h-3.5 ${boardStatus.status === 'checking' ? 'animate-spin' : ''}`} />
+                      <span>Check SSH</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveAndCheck()}
+                      disabled={boardStatus.status === 'checking' || saving}
+                      className="flex-1 h-7 px-2.5 text-[11px] font-semibold bg-[#107C41] hover:bg-[#0D6835] disabled:opacity-60 text-white rounded flex items-center justify-center gap-1.5"
+                    >
+                      <SaveRegular className="w-3.5 h-3.5" />
+                      <span>Save & Check</span>
+                    </button>
+                  </div>
+
+                  {/* Checklist */}
+                  <div className="rounded border border-slate-200 bg-slate-50/70 divide-y divide-slate-200 text-[11px]">
+                    <StatusCheckRow
+                      ok={boardStatus.reachable}
+                      label="TCP Reachable"
+                      detail={
+                        boardStatus.reachable
+                          ? boardStatus.latencyMs !== undefined
+                            ? `${boardStatus.latencyMs}ms`
+                            : 'Open'
+                          : 'Offline'
+                      }
+                    />
+                    <StatusCheckRow
+                      ok={boardStatus.hasLocalKey}
+                      label="Local SSH Key"
+                      detail={boardStatus.hasLocalKey ? 'Found' : 'Missing'}
+                    />
+                    <StatusCheckRow
+                      ok={boardStatus.sshOk}
+                      label="Passwordless SSH"
+                      detail={
+                        boardStatus.sshOk
+                          ? boardStatus.remoteInfo || 'BatchMode OK'
+                          : boardStatus.reachable
+                            ? 'Key not authorized'
+                            : 'Waiting'
+                      }
+                    />
+                  </div>
+
+                  {/* Generate SSH Key helper */}
+                  {!boardStatus.hasLocalKey && (
+                    <div className="flex items-center justify-between gap-2 p-2 rounded border border-amber-200 bg-amber-50">
+                      <span className="text-[10.5px] text-amber-900 leading-tight">
+                        No local <code className="font-mono">id_ed25519</code> key found.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateKey()}
+                        disabled={keyBusy !== null}
+                        className="shrink-0 h-6 px-2 text-[10.5px] font-semibold bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded flex items-center gap-1"
+                      >
+                        <KeyRegular className="w-3 h-3" />
+                        <span>{keyBusy === 'gen' ? 'Generating...' : 'Generate Key'}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Install SSH Key helper when board is reachable but BatchMode fails */}
+                  {boardStatus.reachable && !boardStatus.sshOk && (
+                    <div className="p-2.5 rounded border border-amber-200 bg-amber-50/70 space-y-2">
+                      <div className="text-[10.5px] font-medium text-amber-900">
+                        Install public key to board (password is never saved)
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="password"
+                          value={sshPassword}
+                          onChange={(e) => setSshPassword(e.target.value)}
+                          placeholder="One-time SSH password"
+                          autoComplete="off"
+                          className="flex-1 h-7 px-2 text-[11px] bg-white border border-amber-300 rounded focus:outline-none focus:border-amber-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleInstallKey()}
+                          disabled={keyBusy !== null || !sshPassword}
+                          className="shrink-0 h-7 px-2.5 text-[10.5px] font-semibold bg-[#107C41] hover:bg-[#0D6835] disabled:opacity-50 text-white rounded flex items-center gap-1"
+                        >
+                          <KeyRegular className="w-3 h-3" />
+                          <span>{keyBusy === 'install' ? 'Copying...' : 'Install Key'}</span>
+                        </button>
+                      </div>
+                      {boardStatus.copyCommand && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] text-slate-600">
+                            <span>Or copy manually:</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand()}
+                              className="inline-flex items-center gap-1 text-[#107C41] hover:underline font-medium"
+                            >
+                              <CopyRegular className="w-3 h-3" />
+                              <span>{copiedCmd ? 'Copied!' : 'Copy'}</span>
+                            </button>
+                          </div>
+                          <code className="block p-1.5 text-[9.5px] font-mono bg-white border border-slate-200 rounded break-all text-slate-700">
+                            {boardStatus.copyCommand}
+                          </code>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {deviceNotice && (
+                    <div
+                      className={`px-2 py-1.5 rounded text-[10.5px] border leading-snug ${
+                        deviceNotice.kind === 'ok'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {deviceNotice.text}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </header>
@@ -525,5 +940,31 @@ function MenuItem({
       {icon && <span className="text-slate-500">{icon}</span>}
       <span>{label}</span>
     </button>
+  );
+}
+
+function StatusCheckRow({
+  ok,
+  label,
+  detail,
+}: {
+  ok: boolean;
+  label: string;
+  detail: string;
+}) {
+  return (
+    <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+      <div className="flex items-center gap-1.5 text-slate-700">
+        {ok ? (
+          <CheckmarkCircleRegular className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+        ) : (
+          <DismissCircleRegular className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        )}
+        <span>{label}</span>
+      </div>
+      <span className={`font-mono text-[10px] truncate max-w-[145px] ${ok ? 'text-emerald-700' : 'text-slate-500'}`}>
+        {detail}
+      </span>
+    </div>
   );
 }
