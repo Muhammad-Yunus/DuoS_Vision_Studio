@@ -2,6 +2,7 @@
  * DuoS Vision Studio — Generated SG2000 Big Core Application
  * Project : OV5647 AI + RTSP + FreeRTOS PWM
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
+ * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (2-lane MIPI-CSI)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
  * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> TPU_0 (TPU Model (.cvimodel)) -> NMS_0 (Postprocess / NMS) -> OSD_0 (OSD / Draw Overlay) -> IPC_Bridge_0 (Mailbox IPC Bridge) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> Task_LC_0 (FreeRTOS Task) -> RTSP_0 (RTSP Server) -> PWM_0 (PWM Output)
  * ION Est : 181 MB / 256 MB (71%)
@@ -22,6 +23,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <time.h>
 #include <pthread.h>
 
 #include "cvi_sys.h"
@@ -37,22 +43,51 @@
 #define MAILBOX_DEV_PATH    "/dev/cvi-rtos-cmdqu"
 #define CMDQU_SEND          _IOW('r', 1, struct cmdqu_t)
 #define IPC_CMD_ID          0x01
+#define IPC_TIMEOUT_MS      50
+#define IPC_BLOCKING        0
 
+#define SENSOR_NAME         "OV5647_MIPI_2M_30FPS_10BIT"
+#define SENSOR_MIPI_LANES   2
+#define VI_DEV_ID           0
+#define VI_CHN_ID           0
 #define VI_WIDTH            1920
 #define VI_HEIGHT           1080
 #define VI_FPS              30
+#define VI_MIRROR           0
+#define VI_FLIP             0
+#define ISP_WDR_MODE        "NONE"
 #define VPSS_CHN0_W         640
 #define VPSS_CHN0_H         640
 #define VPSS_CHN1_W         1920
 #define VPSS_CHN1_H         1080
+#define VPSS_CHN2_ENABLED   0
+#define VPSS_CHN2_W         640
+#define VPSS_CHN2_H         360
+#define VPSS_BIND_MODE      "HW_BIND"
 #define MODEL_PATH          "/mnt/data/models/yolov8n_int8.cvimodel"
+#define MODEL_QUANT         "INT8"
+#define MODEL_INPUT_SIZE    "640x640"
 #define CONF_THRESHOLD      0.65f
 #define IOU_THRESHOLD       0.45f
+#define NMS_MAX_DETECTIONS  50
+#define NMS_CLASS_AWARE     1
+#define TRACKER_TYPE        "ByteTrack"
+#define TRACKER_MAX_MISSED  30
+#define TRACKER_MIN_HITS    3
+#define VENC_WIDTH          1920
+#define VENC_HEIGHT         1080
+#define VENC_FPS            30
+#define VENC_RC_MODE        "CBR"
 #define VENC_BITRATE_KBPS   2048
 #define VENC_GOP            30
 #define RTSP_PORT           554
 #define RTSP_PATH           "/live"
+#define RTSP_TRANSPORT      "TCP"
+#define RTSP_MAX_CLIENTS    4
+#define OSD_POSITION        "TOP_LEFT"
+#define OSD_FONT_SIZE       20
 #define OSD_SHOW_BBOX       1
+#define OSD_SHOW_LABELS     1
 #define OSD_SHOW_HUD        1
 
 /* Exact 32-bit packed mailbox payload shared with FreeRTOS Little Core */
@@ -143,12 +178,12 @@ static int init_vi_isp_pipeline(void) {
     vi_dev_attr.stSize.u32Height = VI_HEIGHT;
     vi_dev_attr.enInputDataType = VI_DATA_TYPE_RGB;
 
-    s32Ret = CVI_VI_SetDevAttr(0, &vi_dev_attr);
+    s32Ret = CVI_VI_SetDevAttr(VI_DEV_ID, &vi_dev_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_SetDevAttr failed: 0x%x\n", s32Ret);
         return -1;
     }
-    s32Ret = CVI_VI_EnableDev(0);
+    s32Ret = CVI_VI_EnableDev(VI_DEV_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableDev failed: 0x%x\n", s32Ret);
         return -1;
@@ -160,20 +195,22 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
+    vi_chn_attr.bMirror = CVI_FALSE;
+    vi_chn_attr.bFlip = CVI_FALSE;
 
-    s32Ret = CVI_VI_SetChnAttr(0, 0, &vi_chn_attr);
+    s32Ret = CVI_VI_SetChnAttr(VI_DEV_ID, VI_CHN_ID, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_SetChnAttr failed: 0x%x\n", s32Ret);
         return -1;
     }
-    s32Ret = CVI_VI_EnableChn(0, 0);
+    s32Ret = CVI_VI_EnableChn(VI_DEV_ID, VI_CHN_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableChn failed: 0x%x\n", s32Ret);
         return -1;
     }
 
-    /* ISP: 3A=ON, 3DNR=ON, HDR=OFF */
-    s32Ret = CVI_ISP_Init(0);
+    /* ISP: WDR=NONE, 3A=ON, 3DNR=ON, Dehaze=OFF, HDR=OFF, LDC=OFF */
+    s32Ret = CVI_ISP_Init(VI_DEV_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_ISP_Init failed: 0x%x\n", s32Ret);
         return -1;
@@ -221,13 +258,14 @@ static int init_vpss_and_bind(void) {
         return -1;
     }
 
+
     if ((s32Ret = CVI_VPSS_StartGrp(0)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VPSS_StartGrp failed: 0x%x\n", s32Ret);
         return -1;
     }
     g_vpss_started = 1;
 
-    MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = 0, .s32ChnId = 0 };
+    MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S dst_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
     s32Ret = CVI_SYS_Bind(&src_chn, &dst_chn);
     if (s32Ret != CVI_SUCCESS) {
@@ -243,15 +281,15 @@ static int init_venc_and_osd(void) {
     VENC_CHN_ATTR_S venc_attr;
     memset(&venc_attr, 0, sizeof(venc_attr));
     venc_attr.stVencAttr.enType = PT_H264;
-    venc_attr.stVencAttr.u32MaxPicWidth = VPSS_CHN1_W;
-    venc_attr.stVencAttr.u32MaxPicHeight = VPSS_CHN1_H;
-    venc_attr.stVencAttr.u32PicWidth = VPSS_CHN1_W;
-    venc_attr.stVencAttr.u32PicHeight = VPSS_CHN1_H;
+    venc_attr.stVencAttr.u32MaxPicWidth = VENC_WIDTH;
+    venc_attr.stVencAttr.u32MaxPicHeight = VENC_HEIGHT;
+    venc_attr.stVencAttr.u32PicWidth = VENC_WIDTH;
+    venc_attr.stVencAttr.u32PicHeight = VENC_HEIGHT;
     venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
     venc_attr.stRcAttr.stH264Cbr.u32Gop = VENC_GOP;
     venc_attr.stRcAttr.stH264Cbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = VI_FPS;
-    venc_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = VI_FPS;
+    venc_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = VENC_FPS;
+    venc_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = VENC_FPS;
     venc_attr.stRcAttr.stH264Cbr.u32BitRate = VENC_BITRATE_KBPS;
 
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
@@ -318,7 +356,8 @@ static int send_mailbox_ipc(target_msg_t msg) {
     memset(&cmd, 0, sizeof(cmd));
     cmd.ip_id = 0; /* IP_SYSTEM -> Little Core FreeRTOS */
     cmd.cmd_id = IPC_CMD_ID;
-    cmd.block = 0;
+    cmd.block = IPC_BLOCKING;
+    cmd.resv.mstime = IPC_TIMEOUT_MS;
     cmd.param_ptr = msg.raw;
     if (ioctl(g_mailbox_fd, CMDQU_SEND, &cmd) < 0) {
         fprintf(stderr, "[WARN] mailbox ioctl failed: %s\n", strerror(errno));
@@ -327,15 +366,448 @@ static int send_mailbox_ipc(target_msg_t msg) {
     return 0;
 }
 
+/* ── Lightweight Zero-Dependency RTSP/TCP (RFC 2326 + RFC 6184 H.264) ── */
+#define RTSP_MAX_CLIENTS_CAP 16
+#define RTSP_MTU_PAYLOAD     1350
+#define RTSP_PARAM_MAX       512
+
+typedef struct {
+    int fd;
+    int playing;
+    int rtp_ch;
+    uint16_t seq;
+    uint32_t ssrc;
+    uint32_t session_id;
+} rtsp_client_t;
+
+static pthread_mutex_t g_rtsp_lock = PTHREAD_MUTEX_INITIALIZER;
+static rtsp_client_t g_rtsp_clients[RTSP_MAX_CLIENTS_CAP];
+static int g_rtsp_listen_fd = -1;
+static uint8_t g_sps_buf[RTSP_PARAM_MAX];
+static size_t g_sps_len = 0;
+static uint8_t g_pps_buf[RTSP_PARAM_MAX];
+static size_t g_pps_len = 0;
+static int g_rtsp_init_done = 0;
+
+static void rtsp_clients_init(void) {
+    pthread_mutex_lock(&g_rtsp_lock);
+    if (!g_rtsp_init_done) {
+        for (int i = 0; i < RTSP_MAX_CLIENTS_CAP; i++) {
+            g_rtsp_clients[i].fd = -1;
+            g_rtsp_clients[i].playing = 0;
+            g_rtsp_clients[i].rtp_ch = 0;
+            g_rtsp_clients[i].seq = 0;
+            g_rtsp_clients[i].ssrc = 0x53473230U + (uint32_t)i;
+            g_rtsp_clients[i].session_id = 0;
+        }
+        g_rtsp_init_done = 1;
+    }
+    pthread_mutex_unlock(&g_rtsp_lock);
+}
+
+static void rtsp_close_client_locked(int idx) {
+    if (g_rtsp_clients[idx].fd >= 0) {
+        close(g_rtsp_clients[idx].fd);
+        g_rtsp_clients[idx].fd = -1;
+    }
+    g_rtsp_clients[idx].playing = 0;
+}
+
+static int send_all_nosig(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static size_t base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0, o = 0;
+    while (i < in_len && o + 4 < out_cap) {
+        uint32_t a = in[i++];
+        uint32_t b = (i < in_len) ? in[i++] : 0;
+        uint32_t c = (i < in_len) ? in[i++] : 0;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        out[o++] = tbl[(triple >> 18) & 0x3FU];
+        out[o++] = tbl[(triple >> 12) & 0x3FU];
+        out[o++] = tbl[(triple >> 6) & 0x3FU];
+        out[o++] = tbl[triple & 0x3FU];
+    }
+    if (in_len % 3 == 1 && o >= 2) {
+        out[o - 1] = '=';
+        out[o - 2] = '=';
+    } else if (in_len % 3 == 2 && o >= 1) {
+        out[o - 1] = '=';
+    }
+    if (o < out_cap) out[o] = '\0';
+    return o;
+}
+
+static uint32_t rtsp_rtp_ts_90khz(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+    return (uint32_t)(ms * 90ULL);
+}
+
+static void rtsp_send_rtp_interleaved_locked(
+    int idx,
+    const uint8_t *payload,
+    size_t payload_len,
+    int marker,
+    uint32_t ts_90khz
+) {
+    rtsp_client_t *c = &g_rtsp_clients[idx];
+    if (c->fd < 0 || !c->playing || payload_len > 1480) return;
+    uint8_t pkt[4 + 12 + 1480];
+    size_t rtp_len = 12 + payload_len;
+    uint16_t seq = c->seq++;
+    pkt[0] = '$';
+    pkt[1] = (uint8_t)(c->rtp_ch & 0xFF);
+    pkt[2] = (uint8_t)((rtp_len >> 8) & 0xFF);
+    pkt[3] = (uint8_t)(rtp_len & 0xFF);
+    pkt[4] = 0x80;
+    pkt[5] = (uint8_t)((marker ? 0x80 : 0x00) | 96);
+    pkt[6] = (uint8_t)((seq >> 8) & 0xFF);
+    pkt[7] = (uint8_t)(seq & 0xFF);
+    pkt[8] = (uint8_t)((ts_90khz >> 24) & 0xFF);
+    pkt[9] = (uint8_t)((ts_90khz >> 16) & 0xFF);
+    pkt[10] = (uint8_t)((ts_90khz >> 8) & 0xFF);
+    pkt[11] = (uint8_t)(ts_90khz & 0xFF);
+    pkt[12] = (uint8_t)((c->ssrc >> 24) & 0xFF);
+    pkt[13] = (uint8_t)((c->ssrc >> 16) & 0xFF);
+    pkt[14] = (uint8_t)((c->ssrc >> 8) & 0xFF);
+    pkt[15] = (uint8_t)(c->ssrc & 0xFF);
+    memcpy(pkt + 16, payload, payload_len);
+    if (send_all_nosig(c->fd, pkt, 4 + rtp_len) < 0) {
+        printf("[INFO] RTSP client disconnected (fd=%d)\n", c->fd);
+        rtsp_close_client_locked(idx);
+    }
+}
+
+static void rtsp_push_h264_nal_locked(
+    int idx,
+    const uint8_t *nal,
+    size_t nal_len,
+    uint32_t ts_90khz,
+    int is_last_nal
+) {
+    if (nal_len == 0) return;
+    if (nal_len <= RTSP_MTU_PAYLOAD) {
+        rtsp_send_rtp_interleaved_locked(idx, nal, nal_len, is_last_nal, ts_90khz);
+        return;
+    }
+    uint8_t nal_hdr = nal[0];
+    uint8_t fu_indicator = (uint8_t)((nal_hdr & 0xE0U) | 28U);
+    uint8_t nal_type = (uint8_t)(nal_hdr & 0x1FU);
+    size_t off = 1;
+    uint8_t fu_buf[2 + RTSP_MTU_PAYLOAD];
+    while (off < nal_len && g_rtsp_clients[idx].fd >= 0 && g_rtsp_clients[idx].playing) {
+        size_t chunk = nal_len - off;
+        if (chunk > RTSP_MTU_PAYLOAD - 2) chunk = RTSP_MTU_PAYLOAD - 2;
+        int start = (off == 1);
+        int end = (off + chunk == nal_len);
+        fu_buf[0] = fu_indicator;
+        fu_buf[1] = (uint8_t)((start ? 0x80U : 0x00U) | (end ? 0x40U : 0x00U) | nal_type);
+        memcpy(fu_buf + 2, nal + off, chunk);
+        rtsp_send_rtp_interleaved_locked(idx, fu_buf, 2 + chunk, (end && is_last_nal) ? 1 : 0, ts_90khz);
+        off += chunk;
+    }
+}
+
+static void rtsp_push_h264_annexb(const uint8_t *data, size_t len, uint32_t ts_90khz) {
+    if (!data || len < 4) return;
+    size_t i = 0;
+    while (i + 3 < len) {
+        size_t sc_len = 0;
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            sc_len = 3;
+        } else if (i + 4 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) {
+            sc_len = 4;
+        }
+        if (sc_len == 0) {
+            i++;
+            continue;
+        }
+        size_t nal_start = i + sc_len;
+        size_t j = nal_start;
+        while (j + 3 < len) {
+            if (data[j] == 0 && data[j + 1] == 0 &&
+                (data[j + 2] == 1 || (j + 4 < len && data[j + 2] == 0 && data[j + 3] == 1))) {
+                break;
+            }
+            j++;
+        }
+        size_t nal_end = (j + 3 < len) ? j : len;
+        while (nal_end > nal_start && data[nal_end - 1] == 0) nal_end--;
+        size_t nal_len = nal_end - nal_start;
+        if (nal_len > 0) {
+            const uint8_t *nal = data + nal_start;
+            uint8_t nal_type = (uint8_t)(nal[0] & 0x1FU);
+            int is_last = (j + 3 >= len);
+            pthread_mutex_lock(&g_rtsp_lock);
+            if (nal_type == 7 && nal_len <= RTSP_PARAM_MAX) {
+                memcpy(g_sps_buf, nal, nal_len);
+                g_sps_len = nal_len;
+            } else if (nal_type == 8 && nal_len <= RTSP_PARAM_MAX) {
+                memcpy(g_pps_buf, nal, nal_len);
+                g_pps_len = nal_len;
+            }
+            for (int c = 0; c < RTSP_MAX_CLIENTS_CAP; c++) {
+                if (g_rtsp_clients[c].fd >= 0 && g_rtsp_clients[c].playing) {
+                    rtsp_push_h264_nal_locked(c, nal, nal_len, ts_90khz, is_last);
+                }
+            }
+            pthread_mutex_unlock(&g_rtsp_lock);
+        }
+        i = j;
+    }
+}
+
+static int parse_rtsp_cseq(const char *req) {
+    const char *p = strstr(req, "CSeq:");
+    if (!p) p = strstr(req, "cseq:");
+    return p ? atoi(p + 5) : 1;
+}
+
+static void handle_rtsp_request(int idx, const char *req) {
+    int cseq = parse_rtsp_cseq(req);
+    char resp[2048];
+    int n = 0;
+
+    if (strncmp(req, "OPTIONS ", 8) == 0) {
+        n = snprintf(
+            resp, sizeof(resp),
+            "RTSP/1.0 200 OK\r\nCSeq: %d\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n",
+            cseq
+        );
+    } else if (strncmp(req, "DESCRIBE ", 9) == 0) {
+        char sprop[1024];
+        sprop[0] = '\0';
+        pthread_mutex_lock(&g_rtsp_lock);
+        if (g_sps_len > 0 && g_sps_len <= 256 && g_pps_len > 0 && g_pps_len <= 256) {
+            char sps_b64[360];
+            char pps_b64[360];
+            base64_encode(g_sps_buf, g_sps_len, sps_b64, sizeof(sps_b64));
+            base64_encode(g_pps_buf, g_pps_len, pps_b64, sizeof(pps_b64));
+            snprintf(sprop, sizeof(sprop), ";sprop-parameter-sets=%s,%s", sps_b64, pps_b64);
+        }
+        pthread_mutex_unlock(&g_rtsp_lock);
+        char sdp[1400];
+        int sdp_len = snprintf(
+            sdp, sizeof(sdp),
+            "v=0\r\n"
+            "o=- 0 0 IN IP4 127.0.0.1\r\n"
+            "s=DuoS Vision Studio\r\n"
+            "t=0 0\r\n"
+            "a=control:*\r\n"
+            "m=video 0 RTP/AVP 96\r\n"
+            "a=rtpmap:96 H264/90000\r\n"
+            "a=fmtp:96 packetization-mode=1%s\r\n"
+            "a=control:track0\r\n",
+            sprop
+        );
+        if (sdp_len < 0) sdp_len = 0;
+        if (sdp_len >= (int)sizeof(sdp)) sdp_len = (int)sizeof(sdp) - 1;
+        n = snprintf(
+            resp, sizeof(resp),
+            "RTSP/1.0 200 OK\r\nCSeq: %d\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s",
+            cseq, sdp_len, sdp
+        );
+    } else if (strncmp(req, "SETUP ", 6) == 0) {
+        int ch0 = 0, ch1 = 1;
+        const char *it = strstr(req, "interleaved=");
+        if (it) {
+            if (sscanf(it + 12, "%d-%d", &ch0, &ch1) < 1) {
+                ch0 = 0;
+                ch1 = 1;
+            }
+        }
+        pthread_mutex_lock(&g_rtsp_lock);
+        if (g_rtsp_clients[idx].session_id == 0) {
+            g_rtsp_clients[idx].session_id = 100000U + (uint32_t)idx + (uint32_t)time(NULL);
+        }
+        g_rtsp_clients[idx].rtp_ch = ch0;
+        uint32_t sid = g_rtsp_clients[idx].session_id;
+        pthread_mutex_unlock(&g_rtsp_lock);
+        n = snprintf(
+            resp, sizeof(resp),
+            "RTSP/1.0 200 OK\r\nCSeq: %d\r\nTransport: RTP/AVP/TCP;unicast;interleaved=%d-%d\r\nSession: %u\r\n\r\n",
+            cseq, ch0, ch1, sid
+        );
+    } else if (strncmp(req, "PLAY ", 5) == 0) {
+        pthread_mutex_lock(&g_rtsp_lock);
+        g_rtsp_clients[idx].playing = 1;
+        uint32_t sid = g_rtsp_clients[idx].session_id;
+        uint32_t ts = rtsp_rtp_ts_90khz();
+        if (g_sps_len > 0) rtsp_push_h264_nal_locked(idx, g_sps_buf, g_sps_len, ts, 0);
+        if (g_pps_len > 0) rtsp_push_h264_nal_locked(idx, g_pps_buf, g_pps_len, ts, 0);
+        pthread_mutex_unlock(&g_rtsp_lock);
+        n = snprintf(
+            resp, sizeof(resp),
+            "RTSP/1.0 200 OK\r\nCSeq: %d\r\nSession: %u\r\nRange: npt=0.000-\r\n\r\n",
+            cseq, sid
+        );
+    } else if (strncmp(req, "TEARDOWN ", 9) == 0) {
+        n = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n", cseq);
+        pthread_mutex_lock(&g_rtsp_lock);
+        if (g_rtsp_clients[idx].fd >= 0 && n > 0) {
+            send_all_nosig(g_rtsp_clients[idx].fd, (const uint8_t *)resp, (size_t)n);
+        }
+        rtsp_close_client_locked(idx);
+        pthread_mutex_unlock(&g_rtsp_lock);
+        return;
+    } else {
+        n = snprintf(resp, sizeof(resp), "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n", cseq);
+    }
+
+    if (n > 0) {
+        pthread_mutex_lock(&g_rtsp_lock);
+        if (g_rtsp_clients[idx].fd >= 0) {
+            if (send_all_nosig(g_rtsp_clients[idx].fd, (const uint8_t *)resp, (size_t)n) < 0) {
+                rtsp_close_client_locked(idx);
+            }
+        }
+        pthread_mutex_unlock(&g_rtsp_lock);
+    }
+}
+
+static void *rtsp_server_thread(void *arg) {
+    (void)arg;
+    rtsp_clients_init();
+    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        fprintf(stderr, "[ERROR] RTSP socket() failed: %s\n", strerror(errno));
+        return NULL;
+    }
+    int opt = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(RTSP_PORT);
+
+    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "[ERROR] RTSP bind(:%d) failed: %s\n", RTSP_PORT, strerror(errno));
+        close(listen_fd);
+        return NULL;
+    }
+    if (listen(listen_fd, 8) < 0) {
+        fprintf(stderr, "[ERROR] RTSP listen() failed: %s\n", strerror(errno));
+        close(listen_fd);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_rtsp_lock);
+    g_rtsp_listen_fd = listen_fd;
+    pthread_mutex_unlock(&g_rtsp_lock);
+
+    printf("[INFO] RTSP/TCP server listening on rtsp://0.0.0.0:%d%s (max %d clients)\n",
+           RTSP_PORT, RTSP_PATH, RTSP_MAX_CLIENTS);
+
+    while (g_running) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(listen_fd, &rfds);
+        int max_fd = listen_fd;
+
+        pthread_mutex_lock(&g_rtsp_lock);
+        for (int i = 0; i < RTSP_MAX_CLIENTS_CAP; i++) {
+            int fd = g_rtsp_clients[i].fd;
+            if (fd >= 0) {
+                FD_SET(fd, &rfds);
+                if (fd > max_fd) max_fd = fd;
+            }
+        }
+        pthread_mutex_unlock(&g_rtsp_lock);
+
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+        int ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        if (ret <= 0) continue;
+
+        if (FD_ISSET(listen_fd, &rfds)) {
+            struct sockaddr_in caddr;
+            socklen_t clen = sizeof(caddr);
+            int cfd = accept(listen_fd, (struct sockaddr *)&caddr, &clen);
+            if (cfd >= 0) {
+                int slot = -1;
+                int active = 0;
+                pthread_mutex_lock(&g_rtsp_lock);
+                for (int i = 0; i < RTSP_MAX_CLIENTS_CAP; i++) {
+                    if (g_rtsp_clients[i].fd >= 0) active++;
+                    else if (slot < 0) slot = i;
+                }
+                if (slot >= 0 && active < RTSP_MAX_CLIENTS) {
+                    g_rtsp_clients[slot].fd = cfd;
+                    g_rtsp_clients[slot].playing = 0;
+                    g_rtsp_clients[slot].seq = 0;
+                    g_rtsp_clients[slot].session_id = 0;
+                    printf("[INFO] RTSP client connected from: %s\n", inet_ntoa(caddr.sin_addr));
+                } else {
+                    close(cfd);
+                }
+                pthread_mutex_unlock(&g_rtsp_lock);
+            }
+        }
+
+        for (int i = 0; i < RTSP_MAX_CLIENTS_CAP; i++) {
+            pthread_mutex_lock(&g_rtsp_lock);
+            int fd = g_rtsp_clients[i].fd;
+            pthread_mutex_unlock(&g_rtsp_lock);
+            if (fd >= 0 && FD_ISSET(fd, &rfds)) {
+                char buf[2048];
+                ssize_t r = recv(fd, buf, sizeof(buf) - 1, 0);
+                if (r <= 0) {
+                    pthread_mutex_lock(&g_rtsp_lock);
+                    if (g_rtsp_clients[i].fd == fd) {
+                        printf("[INFO] RTSP client disconnected (fd=%d)\n", fd);
+                        rtsp_close_client_locked(i);
+                    }
+                    pthread_mutex_unlock(&g_rtsp_lock);
+                } else {
+                    buf[r] = '\0';
+                    if (buf[0] != '$') {
+                        handle_rtsp_request(i, buf);
+                    }
+                }
+            }
+        }
+    }
+
+    pthread_mutex_lock(&g_rtsp_lock);
+    for (int i = 0; i < RTSP_MAX_CLIENTS_CAP; i++) {
+        rtsp_close_client_locked(i);
+    }
+    if (g_rtsp_listen_fd >= 0) {
+        close(g_rtsp_listen_fd);
+        g_rtsp_listen_fd = -1;
+    }
+    pthread_mutex_unlock(&g_rtsp_lock);
+    return NULL;
+}
+
 static void *venc_stream_thread(void *arg) {
     (void)arg;
     VENC_STREAM_S stStream;
     VENC_CHN_STATUS_S stStat;
+    uint64_t total_frames = 0;
+    time_t last_report = time(NULL);
     printf("[INFO] VENC packetizer active (codec=H.264, bitrate=%dkbps, rtsp=:%d%s)\n",
            VENC_BITRATE_KBPS, RTSP_PORT, RTSP_PATH);
-    printf("[INFO] Feed packets into cvi_rtsp_send_frame() or live555 sink on port %d.\n", RTSP_PORT);
 
     while (g_running) {
+        time_t now = time(NULL);
+        if (now - last_report >= 5) {
+            last_report = now;
+            if (total_frames == 0) {
+                printf("[WARN] VENC has produced 0 frames so far (ensure OV5647 sensor/AE/AWB 3A libs are registered in init_vi_isp_pipeline).\n");
+            }
+        }
         memset(&stStat, 0, sizeof(stStat));
         if (CVI_VENC_QueryStatus(0, &stStat) != CVI_SUCCESS || stStat.u32CurPacks == 0) {
             usleep(5000);
@@ -349,7 +821,15 @@ static void *venc_stream_thread(void *arg) {
             continue;
         }
         if (CVI_VENC_GetStream(0, &stStream, 200) == CVI_SUCCESS) {
-            /* Each stStream.pstPack[i].pu8Addr + u32Offset has length u32Len */
+            total_frames++;
+            uint32_t ts = rtsp_rtp_ts_90khz();
+            for (uint32_t i = 0; i < stStream.u32PackCount; i++) {
+                if (stStream.pstPack[i].u32Len > stStream.pstPack[i].u32Offset) {
+                    const uint8_t *p = stStream.pstPack[i].pu8Addr + stStream.pstPack[i].u32Offset;
+                    uint32_t l = stStream.pstPack[i].u32Len - stStream.pstPack[i].u32Offset;
+                    rtsp_push_h264_annexb(p, (size_t)l, ts);
+                }
+            }
             CVI_VENC_ReleaseStream(0, &stStream);
         }
         free(stStream.pstPack);
@@ -414,9 +894,12 @@ int main(int argc, char **argv) {
     int isp_started = 0;
     pthread_t venc_tid = 0;
     int venc_started = 0;
+    pthread_t rtsp_tid = 0;
+    int rtsp_started = 0;
 
     signal(SIGINT, handle_sigint);
     signal(SIGTERM, handle_sigint);
+    signal(SIGPIPE, SIG_IGN);
 
     printf("[INFO] Starting DuoS Vision Studio app: %s\n", "OV5647 AI + RTSP + FreeRTOS PWM");
     if (init_vb_and_sys() != 0) goto out;
@@ -448,6 +931,12 @@ int main(int argc, char **argv) {
         goto out;
     }
     isp_started = 1;
+
+    if (pthread_create(&rtsp_tid, NULL, rtsp_server_thread, NULL) != 0) {
+        fprintf(stderr, "[ERROR] Failed to start RTSP server thread\n");
+        goto out;
+    }
+    rtsp_started = 1;
 
     if (pthread_create(&venc_tid, NULL, venc_stream_thread, NULL) != 0) {
         fprintf(stderr, "[ERROR] Failed to start VENC stream thread\n");
@@ -484,6 +973,7 @@ int main(int argc, char **argv) {
 out:
     g_running = 0;
     if (venc_started) pthread_join(venc_tid, NULL);
+    if (rtsp_started) pthread_join(rtsp_tid, NULL);
     if (isp_started) {
         CVI_ISP_Exit(0);
         pthread_join(isp_tid, NULL);

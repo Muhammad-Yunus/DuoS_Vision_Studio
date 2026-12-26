@@ -9,6 +9,7 @@ import {
   CopyRegular,
   CubeRegular,
   DeleteRegular,
+  DeveloperBoardRegular,
   DismissCircleRegular,
   EyeRegular,
   FlashRegular,
@@ -19,7 +20,6 @@ import {
   PlugConnectedRegular,
   QuestionCircleRegular,
   SaveRegular,
-  SettingsRegular,
   SparkleRegular,
   TableRegular,
   WarningRegular,
@@ -691,30 +691,38 @@ export function TopToolbar() {
             <span>{isDeploying ? 'Flashing...' : 'Flash'}</span>
           </button>
 
-          {/* Compact reachability indicator (no IP shown) + Device Settings gear */}
-          <div className="relative flex items-center gap-1">
+          {/* Single Milk-V board target button with live corner status dot (no IP shown) */}
+          <div className="relative">
             <button
               type="button"
               onClick={toggleDeviceMenu}
-              title={statusTitle}
-              aria-label={statusTitle}
-              className="h-8 w-8 bg-white border border-[#CBD5E1] hover:bg-slate-50 rounded-md flex items-center justify-center shrink-0 transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-            >
-              <span className={`w-2.5 h-2.5 rounded-full ${statusDotCls}`} />
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleDeviceMenu}
-              title="Device & SSH Settings"
-              aria-label="Device & SSH Settings"
-              className={`h-8 w-8 border rounded-md flex items-center justify-center shrink-0 transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.03)] ${
+              title={`Milk-V Duo S Settings — ${statusTitle}`}
+              aria-label={`Milk-V Duo S Settings — ${statusTitle}`}
+              className={`relative h-8 w-8 border rounded-md flex items-center justify-center shrink-0 transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.03)] ${
                 openMenu === 'device'
                   ? 'bg-emerald-100 border-[#107C41] text-[#064E3B]'
-                  : 'bg-white border-[#CBD5E1] text-slate-600 hover:bg-slate-50'
+                  : boardStatus.status === 'ready'
+                    ? 'bg-emerald-50/70 border-emerald-300 text-[#0D6835] hover:bg-emerald-100/70'
+                    : boardStatus.status === 'needs_ssh'
+                      ? 'bg-amber-50/70 border-amber-300 text-amber-700 hover:bg-amber-100/70'
+                      : 'bg-white border-[#CBD5E1] text-slate-600 hover:bg-slate-50'
               }`}
             >
-              <SettingsRegular className="w-4 h-4" />
+              <DeveloperBoardRegular className="w-[17px] h-[17px]" />
+              <span
+                className={`absolute top-1 right-1 w-2 h-2 rounded-full ring-1 ring-white ${
+                  boardStatus.status === 'ready'
+                    ? 'bg-emerald-500'
+                    : boardStatus.status === 'needs_ssh'
+                      ? 'bg-amber-500'
+                      : boardStatus.status === 'checking'
+                        ? 'bg-sky-500 animate-pulse'
+                        : boardStatus.status === 'offline'
+                          ? 'bg-rose-500'
+                          : 'bg-slate-300'
+                }`}
+                aria-hidden="true"
+              />
             </button>
 
             {openMenu === 'device' && (
