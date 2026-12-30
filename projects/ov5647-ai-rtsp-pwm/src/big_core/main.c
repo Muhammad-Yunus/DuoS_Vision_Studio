@@ -623,14 +623,6 @@ static int init_venc_and_osd(void) {
     g_venc_created = 1;
     printf("[OK] VENC Chn 0 created\n");
 
-    VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
-    s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_VENC_StartRecvFrame failed: 0x%x\n", s32Ret);
-        return -1;
-    }
-    printf("[OK] VENC Chn 0 started receiving frames\n");
-
     MMF_CHN_S vpss_src = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
     MMF_CHN_S venc_dst = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
     s32Ret = CVI_SYS_Bind(&vpss_src, &venc_dst);
@@ -640,6 +632,14 @@ static int init_venc_and_osd(void) {
     }
     g_vpss_bound_venc = 1;
     printf("[OK] VPSS Chn 1 -> VENC Chn 0 bound\n");
+
+    VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
+    s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_VENC_StartRecvFrame failed: 0x%x\n", s32Ret);
+        return -1;
+    }
+    printf("[OK] VENC Chn 0 started receiving frames\n");
     RGN_ATTR_S rgn_attr;
     memset(&rgn_attr, 0, sizeof(rgn_attr));
     rgn_attr.enType = OVERLAY_RGN;
@@ -1133,25 +1133,57 @@ static void *venc_stream_thread(void *arg) {
     CVI_S32 last_qret = CVI_SUCCESS;
     CVI_S32 last_gret = CVI_SUCCESS;
     uint32_t last_packs = 0;
+    uint32_t last_left_pics = 0;
+    uint32_t last_left_frm = 0;
+    uint32_t last_left_bytes = 0;
+    int last_sel = 0;
+    int venc_fd = CVI_VENC_GetFd(0);
     time_t last_report = time(NULL);
-    printf("[INFO] VENC packetizer active (codec=H.264, bitrate=%dkbps, rtsp=:%d%s)\n",
-           VENC_BITRATE_KBPS, RTSP_PORT, RTSP_PATH);
+    time_t last_probe = 0;
+    printf("[INFO] VENC packetizer active (codec=H.264, bitrate=%dkbps, rtsp=:%d%s, fd=%d)\n",
+           VENC_BITRATE_KBPS, RTSP_PORT, RTSP_PATH, venc_fd);
 
     while (g_running) {
         time_t now = time(NULL);
         if (now - last_report >= 5) {
             last_report = now;
             if (total_frames == 0) {
-                printf("[WARN] VENC=0 frames (vpss_chn0=%llu, last_vpss_err=0x%x, venc_qret=0x%x, venc_gret=0x%x, cur_packs=%u)\n",
+                printf("[WARN] VENC=0 frames (vpss_chn0=%llu, last_vpss_err=0x%x, fd=%d, sel=%d, qret=0x%x, gret=0x%x, left_pics=%u, left_frm=%u, left_bytes=%u, cur_packs=%u)\n",
                        (unsigned long long)g_vpss_chn0_frames, (unsigned int)g_last_vpss_err,
-                       (unsigned int)last_qret, (unsigned int)last_gret, last_packs);
+                       venc_fd, last_sel, (unsigned int)last_qret, (unsigned int)last_gret,
+                       last_left_pics, last_left_frm, last_left_bytes, last_packs);
             }
         }
+        int should_read = 0;
+        if (venc_fd >= 0 && venc_fd < FD_SETSIZE) {
+            fd_set rfds;
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+            FD_ZERO(&rfds);
+            FD_SET(venc_fd, &rfds);
+            last_sel = select(venc_fd + 1, &rfds, NULL, NULL, &tv);
+            if (last_sel > 0 && FD_ISSET(venc_fd, &rfds)) {
+                should_read = 1;
+            } else if (last_sel == 0 && total_frames == 0 && now - last_probe >= 1) {
+                /* Gentle 1 Hz fallback probe if driver waits for GetStream before signaling fd */
+                last_probe = now;
+                should_read = 1;
+            } else if (last_sel < 0 && errno != EINTR) {
+                usleep(50000);
+            }
+        } else {
+            last_sel = -2;
+            should_read = 1;
+        }
+        if (!should_read) continue;
+
         memset(&stStat, 0, sizeof(stStat));
         last_qret = CVI_VENC_QueryStatus(0, &stStat);
+        last_left_pics = stStat.u32LeftPics;
+        last_left_frm = stStat.u32LeftStreamFrames;
+        last_left_bytes = stStat.u32LeftStreamBytes;
         last_packs = stStat.u32CurPacks;
         if (last_qret != CVI_SUCCESS || stStat.u32CurPacks == 0) {
-            usleep(5000);
+            usleep(10000);
             continue;
         }
         memset(&stStream, 0, sizeof(stStream));
@@ -1163,7 +1195,7 @@ static void *venc_stream_thread(void *arg) {
         }
         /* SG2000/CVI SDK requires u32PackCount to specify the allocated capacity of pstPack */
         stStream.u32PackCount = stStat.u32CurPacks;
-        last_gret = CVI_VENC_GetStream(0, &stStream, 200);
+        last_gret = CVI_VENC_GetStream(0, &stStream, 1000);
         if (last_gret == CVI_SUCCESS) {
             total_frames++;
             size_t total_bytes = 0;
@@ -1182,7 +1214,7 @@ static void *venc_stream_thread(void *arg) {
             }
             CVI_VENC_ReleaseStream(0, &stStream);
         } else {
-            usleep(5000);
+            usleep(10000);
         }
         free(stStream.pstPack);
     }
