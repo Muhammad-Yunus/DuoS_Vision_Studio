@@ -13,6 +13,7 @@
 #   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
 #   --skip-sdk-build  Skip compiling Milk-V Duo S SDK V2 libraries
 #   --skip-tpu-mlir   Skip installing TPU-MLIR 1.7 Python 3.10 venv (~/tpu_env)
+#   --tpu-mlir-only   Install/verify only TPU-MLIR 1.7 venv (+ patchelf/ca-certs)
 #   --tpu-env-dir <p> Override TPU-MLIR venv directory (default: ~/tpu_env)
 #   --build-full-os   Run full OS/image build (build_all) instead of modular SDK libs
 #   --sdk-dir <path>  Override SDK installation directory (default: ~/milkv-duo-sdk)
@@ -35,11 +36,14 @@ SDK_ONLY=0
 SKIP_SDK=0
 SKIP_SDK_BUILD=0
 SKIP_TPU_MLIR=0
+TPU_MLIR_ONLY=0
 BUILD_FULL_OS=0
 AUTO_YES=0
 SDK_DIR="${MILKV_DUO_SDK:-${HOME}/milkv-duo-sdk}"
 TPU_ENV_DIR="${DUOS_TPU_ENV_DIR:-${HOME}/tpu_env}"
 TPU_MLIR_READY=0
+TPU_MLIR_STATUS="pending"
+TPU_MLIR_ERROR=""
 HOST_TOOLS_DIR=""
 PKG_MGR=""
 SUDO=""
@@ -64,7 +68,7 @@ on_error() {
 trap 'on_error ${LINENO}' ERR
 
 usage() {
-  sed -n '2,15p' "${BASH_SOURCE[0]}"
+  sed -n '2,22p' "${BASH_SOURCE[0]}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -95,6 +99,13 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-tpu-mlir)
       SKIP_TPU_MLIR=1
+      shift
+      ;;
+    --tpu-mlir-only)
+      TPU_MLIR_ONLY=1
+      SKIP_SDK=1
+      SKIP_SDK_BUILD=1
+      SDK_ONLY=1
       shift
       ;;
     --tpu-env-dir)
@@ -133,16 +144,30 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Reject empty or dangerous root SDK paths
-case "${SDK_DIR}" in
-  ""|"/"|"/usr"|"/bin"|"/etc"|"/var"|"/home")
-    log "ERROR" "Refusing unsafe --sdk-dir value: '${SDK_DIR}'"
+# Reject empty, whitespace, or dangerous root paths
+validate_target_dir() {
+  local label="$1"
+  local val="$2"
+  case "${val}" in
+    ""|"/"|"/usr"|"/bin"|"/etc"|"/var"|"/home"|"/root"|"/tmp"|"/opt")
+      log "ERROR" "Refusing unsafe ${label} value: '${val}'"
+      exit 2
+      ;;
+  esac
+  if [[ "${val}" =~ [[:space:]\'\"\`\$\;\&\|] ]]; then
+    log "ERROR" "Refusing ${label} containing whitespace or special shell characters: '${val}'"
     exit 2
-    ;;
-esac
+  fi
+}
+
+validate_target_dir "--sdk-dir" "${SDK_DIR}"
+validate_target_dir "--tpu-env-dir" "${TPU_ENV_DIR}"
 
 if [[ "${SDK_DIR}" != /* ]]; then
   SDK_DIR="$(cd "$(dirname "${SDK_DIR}")" 2>/dev/null || pwd)/$(basename "${SDK_DIR}")"
+fi
+if [[ "${TPU_ENV_DIR}" != /* ]]; then
+  TPU_ENV_DIR="$(cd "$(dirname "${TPU_ENV_DIR}")" 2>/dev/null || pwd)/$(basename "${TPU_ENV_DIR}")"
 fi
 
 HOST_TOOLS_DIR="$(dirname "${SDK_DIR}")/milkv-host-tools"
@@ -168,11 +193,12 @@ IS_WSL="$(detect_wsl)"
 
 log "INFO" "================================================================="
 log "INFO" "DuoS Vision Studio - Linux/WSL Installer started"
-log "INFO" "Repo root  : ${REPO_ROOT}"
-log "INFO" "Log file   : ${LOG_FILE}"
-log "INFO" "SDK dir    : ${SDK_DIR}"
-log "INFO" "Host tools : ${HOST_TOOLS_DIR}"
-log "INFO" "WSL mode   : ${IS_WSL} | apt-only=${APT_ONLY} | skip-apt=${SKIP_APT} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | build-full-os=${BUILD_FULL_OS} | skip-sdk-build=${SKIP_SDK_BUILD} | dry-run=${DRY_RUN}"
+log "INFO" "Repo root    : ${REPO_ROOT}"
+log "INFO" "Log file     : ${LOG_FILE}"
+log "INFO" "SDK dir      : ${SDK_DIR}"
+log "INFO" "Host tools   : ${HOST_TOOLS_DIR}"
+log "INFO" "TPU-MLIR env : ${TPU_ENV_DIR} (skip-tpu-mlir=${SKIP_TPU_MLIR}, tpu-mlir-only=${TPU_MLIR_ONLY})"
+log "INFO" "WSL mode     : ${IS_WSL} | apt-only=${APT_ONLY} | skip-apt=${SKIP_APT} | sdk-only=${SDK_ONLY} | skip-sdk=${SKIP_SDK} | build-full-os=${BUILD_FULL_OS} | skip-sdk-build=${SKIP_SDK_BUILD} | dry-run=${DRY_RUN}"
 log "INFO" "================================================================="
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -250,6 +276,10 @@ ensure_cmd() {
   fi
   log "INFO" "Missing '${cmd}' - installing package..."
   if [[ "${SKIP_APT}" -eq 1 ]]; then
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+      log "DRY-RUN" "Would require '${cmd}' (missing while --skip-apt is set)."
+      return 0
+    fi
     log "ERROR" "Missing required command '${cmd}' while running with --skip-apt."
     exit 1
   fi
@@ -270,23 +300,37 @@ ensure_cmd() {
 # ------------------------------------------------------------------------------
 # 1. Core host build & utility dependencies
 # ------------------------------------------------------------------------------
-log "INFO" "Checking core dependencies..."
-ensure_cmd git git git git
-ensure_cmd curl curl curl curl
-ensure_cmd gcc build-essential gcc gcc
-ensure_cmd g++ build-essential gcc-c++ gcc
-ensure_cmd make build-essential make make
-ensure_cmd cmake cmake cmake cmake
-ensure_cmd python3 python3 python3 python
-ensure_cmd ssh openssh-client openssh-clients openssh
-ensure_cmd scp openssh-client openssh-clients openssh
-ensure_cmd ffprobe ffmpeg ffmpeg ffmpeg
-ensure_cmd sdcc sdcc sdcc sdcc
+if [[ "${TPU_MLIR_ONLY}" -eq 1 ]]; then
+  log "INFO" "Checking TPU-MLIR-only host dependencies..."
+  ensure_cmd curl curl curl curl
+  ensure_cmd python3 python3 python3 python
+else
+  log "INFO" "Checking core dependencies..."
+  ensure_cmd git git git git
+  ensure_cmd curl curl curl curl
+  ensure_cmd gcc build-essential gcc gcc
+  ensure_cmd g++ build-essential gcc-c++ gcc
+  ensure_cmd make build-essential make make
+  ensure_cmd cmake cmake cmake cmake
+  ensure_cmd python3 python3 python3 python
+  ensure_cmd ssh openssh-client openssh-clients openssh
+  ensure_cmd scp openssh-client openssh-clients openssh
+  ensure_cmd ffprobe ffmpeg ffmpeg ffmpeg
+  ensure_cmd sdcc sdcc sdcc sdcc
+fi
+
+# Extra prerequisites for TPU-MLIR 1.7 (runs even when --skip-sdk is passed!)
+if [[ "${SKIP_TPU_MLIR}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; then
+  ensure_cmd patchelf patchelf patchelf patchelf
+  if [[ "${PKG_MGR}" == "apt" ]] && ! dpkg -s ca-certificates >/dev/null 2>&1; then
+    install_pkg ca-certificates
+  fi
+fi
 
 # Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu (batched in one apt call)
 # Default installs only what cvi_mpi / tdl_sdk need; image-packing tools are gated behind --build-full-os.
 if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; then
-  sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd patchelf)
+  sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd patchelf ca-certificates)
   if [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
     sdk_pkgs+=(squashfs-tools android-sdk-libsparse-utils cpio fakeroot genext2fs dosfstools mtools tcl expect parallel slib)
   fi
@@ -311,9 +355,15 @@ if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; th
 fi
 
 # Non-destructive libc backup for TPU-MLIR execstack compatibility on Ubuntu/WSL2
-if [[ "${DRY_RUN}" -eq 0 && "${EUID}" -eq 0 && -f "/lib/x86_64-linux-gnu/libc.so.6" && ! -f "/lib/x86_64-linux-gnu/libc.so.6.bak" ]]; then
-  cp -n /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6.bak || true
-  log "OK" "Backed up /lib/x86_64-linux-gnu/libc.so.6 -> libc.so.6.bak"
+if [[ "${SKIP_TPU_MLIR}" -eq 0 && "${DRY_RUN}" -eq 0 && -f "/lib/x86_64-linux-gnu/libc.so.6" ]]; then
+  if [[ -f "/lib/x86_64-linux-gnu/libc.so.6.bak" ]]; then
+    log "OK" "libc.so.6 backup already exists: /lib/x86_64-linux-gnu/libc.so.6.bak"
+  elif [[ "${EUID}" -eq 0 ]]; then
+    cp -n /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6.bak || true
+    log "OK" "Backed up /lib/x86_64-linux-gnu/libc.so.6 -> /lib/x86_64-linux-gnu/libc.so.6.bak"
+  else
+    log "INFO" "Not root; skipping /lib/x86_64-linux-gnu/libc.so.6 backup (done automatically in root/apt phase)."
+  fi
 fi
 
 if [[ "${APT_ONLY}" -eq 1 ]]; then
@@ -598,57 +648,190 @@ SDCC_BIN="$(command -v sdcc || true)"
 # ------------------------------------------------------------------------------
 # 3b. TPU-MLIR 1.7 Python 3.10 Environment (SG2000 / cv181x)
 # ------------------------------------------------------------------------------
+print_tpu_diagnostics() {
+  local reason="$1"
+  local env_parent
+  env_parent="$(dirname "${TPU_ENV_DIR}")"
+  [[ -d "${env_parent}" ]] || env_parent="${HOME}"
+  log "WARN" "TPU-MLIR diagnostics (${reason}):"
+  log "WARN" "  Arch          : ${ARCH} | WSL=${IS_WSL}"
+  log "WARN" "  glibc version : $(ldd --version 2>/dev/null | head -n1 || echo unknown)"
+  log "WARN" "  patchelf      : $(command -v patchelf || echo MISSING)"
+  log "WARN" "  uv            : $(command -v uv || echo MISSING)"
+  log "WARN" "  Disk (${env_parent}): $(df -h "${env_parent}" 2>/dev/null | awk 'NR==2{print $4 " free / " $2 " total (" $5 " used)"}' || echo unknown)"
+  log "WARN" "  Disk (/tmp)   : $(df -h /tmp 2>/dev/null | awk 'NR==2{print $4 " free / " $2 " total (" $5 " used)"}' || echo unknown)"
+  log "WARN" "  Retry command : ./scripts/install-linux.sh --skip-sdk --skip-apt --tpu-env-dir ${TPU_ENV_DIR}"
+  log "WARN" "  Trace log     : ${LOG_FILE}"
+}
+
+clear_tpu_execstack() {
+  if ! command -v patchelf >/dev/null 2>&1; then
+    log "WARN" "patchelf not found; skipping execstack clearing (Ubuntu 24.04 / newer glibc may fail to load TPU-MLIR .so libraries)."
+    return 0
+  fi
+  local checked=0
+  local failed=0
+  local so_file=""
+  while IFS= read -r -d '' so_file; do
+    checked=$((checked + 1))
+    if ! patchelf --clear-execstack "${so_file}" 2>/dev/null; then
+      failed=$((failed + 1))
+    fi
+  done < <(find "${TPU_ENV_DIR}" -type f -name "*.so*" -print0 2>/dev/null)
+  log "INFO" "patchelf --clear-execstack completed (checked=${checked}, skipped_or_non_elf=${failed})."
+}
+
+verify_tpu_mlir_env() {
+  local py="${TPU_ENV_DIR}/bin/python"
+  if [[ ! -x "${py}" ]]; then
+    TPU_MLIR_ERROR="missing_python_bin"
+    log "ERROR" "TPU-MLIR verify failed: ${py} not found or not executable."
+    return 1
+  fi
+  local tool=""
+  for tool in model_transform.py run_calibration.py model_deploy.py; do
+    if [[ ! -x "${TPU_ENV_DIR}/bin/${tool}" ]]; then
+      TPU_MLIR_ERROR="missing_${tool}"
+      log "ERROR" "TPU-MLIR verify failed: required CLI missing or not executable: ${TPU_ENV_DIR}/bin/${tool}"
+      return 1
+    fi
+  done
+  log "INFO" "Verifying Python packages inside ${TPU_ENV_DIR}..."
+  if ! "${py}" -c "
+import sys, importlib.metadata as m
+import tpu_mlir, onnx, setuptools
+tpu_ver = m.version('tpu_mlir')
+print(f'[OK] Python={sys.version.split()[0]} tpu_mlir={tpu_ver} onnx={onnx.__version__} setuptools={setuptools.__version__}')
+major = int(setuptools.__version__.split('.')[0])
+if major >= 70:
+    raise RuntimeError(f'setuptools {setuptools.__version__} >= 70 is incompatible with tpu_mlir==1.7')
+"; then
+    TPU_MLIR_ERROR="python_import_failed"
+    log "ERROR" "TPU-MLIR verify failed during Python package import check."
+    return 1
+  fi
+  log "INFO" "Running smoke test: model_transform.py --help ..."
+  if ! PATH="${TPU_ENV_DIR}/bin:${PATH}" "${TPU_ENV_DIR}/bin/model_transform.py" --help >/dev/null 2>"${LOG_DIR}/tpu-verify-err.tmp"; then
+    TPU_MLIR_ERROR="cli_smoke_test_failed"
+    log "ERROR" "TPU-MLIR smoke test failed (model_transform.py --help):"
+    sed 's/^/  /' "${LOG_DIR}/tpu-verify-err.tmp" 2>/dev/null || true
+    rm -f "${LOG_DIR}/tpu-verify-err.tmp"
+    return 1
+  fi
+  rm -f "${LOG_DIR}/tpu-verify-err.tmp"
+  log "OK" "Smoke test passed: model_transform.py, run_calibration.py, model_deploy.py are ready."
+  return 0
+}
+
+install_uv_safe() {
+  local tmp_uv=""
+  tmp_uv="$(mktemp "${TMPDIR:-/tmp}/duos-uv-install.XXXXXX.sh")"
+  # Clean up temp installer script cleanly even on error
+  if ! curl --proto '=https' --tlsv1.2 -fsSL "https://astral.sh/uv/install.sh" -o "${tmp_uv}"; then
+    rm -f "${tmp_uv}"
+    log "ERROR" "Failed to download uv installer from https://astral.sh/uv/install.sh (check internet/DNS/proxy)."
+    return 1
+  fi
+  if [[ ! -s "${tmp_uv}" ]]; then
+    rm -f "${tmp_uv}"
+    log "ERROR" "Downloaded uv installer script is empty."
+    return 1
+  fi
+  log "INFO" "Running verified uv installer script ($(wc -c < "${tmp_uv}") bytes)..."
+  local rc=0
+  sh "${tmp_uv}" || rc=$?
+  rm -f "${tmp_uv}"
+  if [[ "${rc}" -ne 0 ]]; then
+    log "ERROR" "uv installer exited with code ${rc}."
+    return "${rc}"
+  fi
+  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+  if ! command -v uv >/dev/null 2>&1; then
+    log "ERROR" "uv installer finished, but 'uv' binary was not found in PATH (${HOME}/.local/bin)."
+    return 1
+  fi
+  log "OK" "Installed uv -> $(command -v uv) ($(uv --version 2>/dev/null || echo unknown))"
+  return 0
+}
+
 if [[ "${SKIP_TPU_MLIR}" -eq 1 ]]; then
+  TPU_MLIR_STATUS="skipped"
   log "INFO" "Skipping TPU-MLIR 1.7 Python environment setup (--skip-tpu-mlir)."
 elif [[ "${ARCH}" != "x86_64" ]]; then
-  log "WARN" "TPU-MLIR 1.7 wheels target x86_64 Linux (detected ${ARCH}). Skipping ~/tpu_env setup."
+  TPU_MLIR_STATUS="unsupported_arch"
+  TPU_MLIR_ERROR="arch_${ARCH}"
+  log "WARN" "TPU-MLIR 1.7 wheels target x86_64 Linux (detected ${ARCH}). Skipping ${TPU_ENV_DIR} setup."
+elif [[ "${DRY_RUN}" -eq 1 ]]; then
+  TPU_MLIR_STATUS="dry_run"
+  log "DRY-RUN" "Download uv (TLS 1.2+ temp script), install Python 3.10, create venv ${TPU_ENV_DIR}, install tpu_mlir==1.7 tpu_mlir[onnx]==1.7 onnx setuptools<70, run patchelf --clear-execstack, run verify_tpu_mlir_env smoke test."
 else
-  if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "DRY-RUN" "Install uv, Python 3.10 venv at ${TPU_ENV_DIR}, tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70, patchelf --clear-execstack"
+  tpu_t0="$(date +%s)"
+  log "INFO" "-----------------------------------------------------------------"
+  log "INFO" "Step 3b: Setting up TPU-MLIR 1.7 Python 3.10 environment"
+  log "INFO" "  Target venv : ${TPU_ENV_DIR}"
+  log "INFO" "  Packages    : tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70"
+  log "INFO" "-----------------------------------------------------------------"
+  export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+
+  if verify_tpu_mlir_env 2>/dev/null; then
+    TPU_MLIR_READY=1
+    TPU_MLIR_STATUS="ready"
+    log "OK" "Existing TPU-MLIR 1.7 environment verified & ready at ${TPU_ENV_DIR}."
   else
-    log "INFO" "Setting up TPU-MLIR 1.7 Python 3.10 environment at ${TPU_ENV_DIR}..."
-    export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+    TPU_MLIR_ERROR=""
+    tpu_step_ok=1
     if ! command -v uv >/dev/null 2>&1; then
-      log "INFO" "Installing uv package manager..."
-      curl -LsSf https://astral.sh/uv/install.sh | sh
-      export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
-    fi
-
-    if command -v uv >/dev/null 2>&1; then
-      if [[ ! -x "${TPU_ENV_DIR}/bin/python" ]]; then
-        run_cmd uv python install 3.10
-        run_cmd uv venv "${TPU_ENV_DIR}" --python 3.10
-      else
-        log "OK" "Found existing TPU venv: ${TPU_ENV_DIR}"
-      fi
-
-      if "${TPU_ENV_DIR}/bin/python" -c "import tpu_mlir, onnx" >/dev/null 2>&1 && [[ -x "${TPU_ENV_DIR}/bin/model_transform.py" ]]; then
-        log "OK" "TPU-MLIR 1.7 & onnx already installed in ${TPU_ENV_DIR}"
-        TPU_MLIR_READY=1
-      else
-        log "INFO" "Installing tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70..."
-        if uv pip install --python "${TPU_ENV_DIR}/bin/python" "tpu_mlir==1.7" "tpu_mlir[onnx]==1.7" "onnx" "setuptools<70"; then
-          if [[ -f "/lib/x86_64-linux-gnu/libc.so.6" && ! -f "/lib/x86_64-linux-gnu/libc.so.6.bak" && -n "${SUDO}" ]]; then
-            ${SUDO} cp -n /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6.bak || true
-          fi
-          if command -v patchelf >/dev/null 2>&1; then
-            log "INFO" "Clearing execstack flags on bundled TPU-MLIR shared libraries..."
-            find "${TPU_ENV_DIR}" -type f -name "*.so*" -exec patchelf --clear-execstack {} \; 2>/dev/null || true
-          fi
-          if "${TPU_ENV_DIR}/bin/python" -c "import tpu_mlir, onnx" >/dev/null 2>&1; then
-            log "OK" "TPU-MLIR 1.7 environment verified successfully at ${TPU_ENV_DIR}"
-            TPU_MLIR_READY=1
-          else
-            log "WARN" "TPU-MLIR 1.7 installed, but import check failed. Verify manually in ${TPU_ENV_DIR}."
-          fi
-        else
-          log "WARN" "TPU-MLIR 1.7 pip install failed. You can retry from the Models tab in DuoS Vision Studio."
-        fi
+      log "INFO" "uv not found; installing uv package manager..."
+      if ! install_uv_safe; then
+        TPU_MLIR_ERROR="uv_install_failed"
+        tpu_step_ok=0
       fi
     else
-      log "WARN" "uv installation failed; skipping TPU-MLIR 1.7 setup."
+      log "OK" "Found existing uv -> $(command -v uv) ($(uv --version 2>/dev/null || echo unknown))"
+    fi
+
+    if [[ "${tpu_step_ok}" -eq 1 && ! -x "${TPU_ENV_DIR}/bin/python" ]]; then
+      log "INFO" "Installing Python 3.10 via uv..."
+      if ! uv python install 3.10; then
+        TPU_MLIR_ERROR="python_3_10_install_failed"
+        log "ERROR" "Failed executing: uv python install 3.10"
+        tpu_step_ok=0
+      elif ! uv venv "${TPU_ENV_DIR}" --python 3.10; then
+        TPU_MLIR_ERROR="venv_create_failed"
+        log "ERROR" "Failed executing: uv venv ${TPU_ENV_DIR} --python 3.10"
+        tpu_step_ok=0
+      fi
+    elif [[ "${tpu_step_ok}" -eq 1 ]]; then
+      log "OK" "Reusing existing Python venv at ${TPU_ENV_DIR}"
+    fi
+
+    if [[ "${tpu_step_ok}" -eq 1 ]]; then
+      log "INFO" "Installing pinned packages (this may take several minutes on first run)..."
+      if ! uv pip install --python "${TPU_ENV_DIR}/bin/python" "tpu_mlir==1.7" "tpu_mlir[onnx]==1.7" "onnx" "setuptools<70"; then
+        TPU_MLIR_ERROR="pip_install_failed"
+        log "ERROR" "Failed executing: uv pip install tpu_mlir==1.7 tpu_mlir[onnx]==1.7 onnx 'setuptools<70'"
+        tpu_step_ok=0
+      fi
+    fi
+
+    if [[ "${tpu_step_ok}" -eq 1 ]]; then
+      clear_tpu_execstack
+      if verify_tpu_mlir_env; then
+        TPU_MLIR_READY=1
+        TPU_MLIR_STATUS="ready"
+      else
+        tpu_step_ok=0
+      fi
+    fi
+
+    if [[ "${tpu_step_ok}" -ne 1 ]]; then
+      TPU_MLIR_STATUS="failed"
+      print_tpu_diagnostics "${TPU_MLIR_ERROR:-unknown_error}"
+      log "WARN" "Continuing setup so core RISC-V/SDCC toolchains finish. Review trace above to fix TPU-MLIR."
     fi
   fi
+  tpu_elapsed="$(( $(date +%s) - tpu_t0 ))"
+  log "INFO" "TPU-MLIR phase finished in ${tpu_elapsed}s (status=${TPU_MLIR_STATUS}, ready=${TPU_MLIR_READY})."
 fi
 
 # ------------------------------------------------------------------------------
@@ -656,14 +839,14 @@ fi
 # ------------------------------------------------------------------------------
 ENV_SH="${SCRIPT_DIR}/duos-env.sh"
 if [[ "${DRY_RUN}" -eq 0 ]]; then
-  cat > "${ENV_SH}" <<EOF
-# Auto-generated by scripts/install-linux.sh on ${TIMESTAMP}
-# Source this file before native Linux builds: source scripts/duos-env.sh
-export MILKV_DUO_SDK="${SDK_DIR}"
-export DUOS_TPU_ENV_DIR="${TPU_ENV_DIR}"
-EOF
-  [[ -n "${BIG_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${BIG_CORE_CC}")" >> "${ENV_SH}"
-  [[ -n "${LITTLE_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${LITTLE_CORE_CC}")" >> "${ENV_SH}"
+  {
+    printf '# Auto-generated by scripts/install-linux.sh on %s\n' "${TIMESTAMP}"
+    printf '# Source this file before native Linux builds: source scripts/duos-env.sh\n'
+    printf 'export MILKV_DUO_SDK=%q\n' "${SDK_DIR}"
+    printf 'export DUOS_TPU_ENV_DIR=%q\n' "${TPU_ENV_DIR}"
+    [[ -n "${BIG_CORE_CC}" ]] && printf 'export PATH=%q":$PATH"\n' "$(dirname "${BIG_CORE_CC}")"
+    [[ -n "${LITTLE_CORE_CC}" ]] && printf 'export PATH=%q":$PATH"\n' "$(dirname "${LITTLE_CORE_CC}")"
+  } > "${ENV_SH}"
   chmod 0644 "${ENV_SH}"
   log "OK" "Wrote shell helper: ${ENV_SH}"
 
@@ -691,13 +874,13 @@ else
 fi
 
 # Emit machine-parseable summary line for install-windows.ps1
-printf 'DUOS_RESULT sdkDir=%s bigCoreGcc=%s littleCoreGcc=%s sdcc=%s tpuEnvDir=%s tpuMlirReady=%s\n' \
-  "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" "${TPU_ENV_DIR}" "${TPU_MLIR_READY}"
+printf 'DUOS_RESULT sdkDir=%s bigCoreGcc=%s littleCoreGcc=%s sdcc=%s tpuEnvDir=%s tpuMlirReady=%s tpuMlirStatus=%s tpuMlirError=%s\n' \
+  "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" "${TPU_ENV_DIR}" "${TPU_MLIR_READY}" "${TPU_MLIR_STATUS}" "${TPU_MLIR_ERROR}"
 
 log "INFO" "================================================================="
 log "INFO" "Summary:"
 log "INFO" "  MILKV_DUO_SDK : ${SDK_DIR}"
-log "INFO" "  TPU-MLIR Env  : ${TPU_ENV_DIR} (ready=${TPU_MLIR_READY})"
+log "INFO" "  TPU-MLIR Env  : ${TPU_ENV_DIR} (status=${TPU_MLIR_STATUS}, ready=${TPU_MLIR_READY}${TPU_MLIR_ERROR:+, error=${TPU_MLIR_ERROR}})"
 log "INFO" "  Big Core GCC  : ${BIG_CORE_CC:-MISSING}"
 log "INFO" "  Little Core   : ${LITTLE_CORE_CC:-MISSING}"
 log "INFO" "  SDCC (8051)   : ${SDCC_BIN:-MISSING}"
@@ -705,6 +888,9 @@ log "INFO" "  SSH / SCP     : $(command -v ssh || echo MISSING) / $(command -v s
 log "INFO" "  ffprobe       : $(command -v ffprobe || echo MISSING)"
 log "INFO" "  SDK BuildMode : $(if [[ "${SKIP_SDK_BUILD}" -eq 1 ]]; then echo skipped; elif [[ "${BUILD_FULL_OS}" -eq 1 ]]; then echo full-os; else echo modular-libs; fi)"
 log "INFO" "  Trace log     : ${LOG_FILE}"
+if [[ "${TPU_MLIR_STATUS}" == "failed" ]]; then
+  log "WARN" "  TPU-MLIR Note : Setup failed (${TPU_MLIR_ERROR}). Inspect ${LOG_FILE} or retry: ./scripts/install-linux.sh --tpu-mlir-only --yes"
+fi
 if [[ -f "${SDK_DIR}/cvi_mpi/lib/libsys.so" || -f "${SDK_DIR}/cvi_mpi/lib/libsys.a" ]]; then
   log "OK" "  CVI MPI Libs  : Built (${SDK_DIR}/cvi_mpi/lib)"
 else

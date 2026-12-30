@@ -14,6 +14,7 @@
 #   -SkipSdk           Skip Milk-V Duo SDK V2 clone inside WSL 2
 #   -SkipSdkBuild      Skip compiling Milk-V Duo S SDK V2 libraries
 #   -SkipTpuMlir       Skip installing TPU-MLIR 1.7 Python 3.10 venv (~/tpu_env)
+#   -TpuMlirOnly       Install/verify only TPU-MLIR 1.7 venv inside WSL 2
 #   -TpuEnvDir <path>  Override TPU-MLIR venv directory inside WSL 2
 #   -BuildFullOs       Run full OS/image build (build_all) instead of modular SDK libs
 #   -SkipNpm           Skip Windows npm dependency installation
@@ -27,6 +28,7 @@ param(
     [switch]$SkipSdk,
     [switch]$SkipSdkBuild,
     [switch]$SkipTpuMlir,
+    [switch]$TpuMlirOnly,
     [string]$TpuEnvDir = "",
     [switch]$BuildFullOs,
     [switch]$SkipNpm,
@@ -38,7 +40,7 @@ $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
 if ($Help) {
-    Get-Content $PSCommandPath | Select-Object -First 18 | ForEach-Object { Write-Host $_ }
+    Get-Content $PSCommandPath | Select-Object -First 22 | ForEach-Object { Write-Host $_ }
     exit 0
 }
 
@@ -136,11 +138,26 @@ function Get-InstalledWslDistros {
 }
 
 try {
+    $validateWslDir = {
+        param([string]$Label, [string]$Val)
+        if (-not $Val) { return }
+        if ($Val -in @('/', '/usr', '/bin', '/etc', '/var', '/home', '/root', '/tmp', '/opt')) {
+            throw "Refusing unsafe $Label value: '$Val'"
+        }
+        if ($Val -match '[\s''"`\$;&|]') {
+            throw "Refusing $Label containing whitespace or special shell characters: '$Val'"
+        }
+    }
+    & $validateWslDir '-SdkDir' $SdkDir
+    & $validateWslDir '-TpuEnvDir' $TpuEnvDir
+
     Write-Log INFO "================================================================="
     Write-Log INFO "DuoS Vision Studio - Windows Host + WSL 2 Toolchain Installer"
-    Write-Log INFO "Repo root : $RepoRoot"
-    Write-Log INFO "Log file  : $LogFile"
-    Write-Log INFO "DryRun    : $DryRun | SkipSdk=$SkipSdk | SkipSdkBuild=$SkipSdkBuild | BuildFullOs=$BuildFullOs | SkipNpm=$SkipNpm"
+    Write-Log INFO "Repo root  : $RepoRoot"
+    Write-Log INFO "Log file   : $LogFile"
+    Write-Log INFO "Transcript : $TranscriptFile"
+    Write-Log INFO "Flags      : DryRun=$DryRun | SkipSdk=$SkipSdk | SkipSdkBuild=$SkipSdkBuild | SkipTpuMlir=$SkipTpuMlir | TpuMlirOnly=$TpuMlirOnly | BuildFullOs=$BuildFullOs | SkipNpm=$SkipNpm"
+    Write-Log INFO "Overrides  : Distro=$(if ($Distro) { $Distro } else { '(auto)' }) | SdkDir=$(if ($SdkDir) { $SdkDir } else { '~/milkv-duo-sdk' }) | TpuEnvDir=$(if ($TpuEnvDir) { $TpuEnvDir } else { '~/tpu_env' })"
     Write-Log INFO "================================================================="
 
     # 1. Native Windows host dependencies (reuse existing if found)
@@ -233,6 +250,7 @@ try {
     if ($SkipSdk) { $commonArgs += '--skip-sdk' }
     if ($SkipSdkBuild) { $commonArgs += '--skip-sdk-build' }
     if ($SkipTpuMlir) { $commonArgs += '--skip-tpu-mlir' }
+    if ($TpuMlirOnly) { $commonArgs += '--tpu-mlir-only' }
     if ($TpuEnvDir) { $commonArgs += @('--tpu-env-dir', $TpuEnvDir) }
     if ($BuildFullOs) { $commonArgs += '--build-full-os' }
     if ($SdkDir) { $commonArgs += @('--sdk-dir', $SdkDir) }
@@ -241,12 +259,13 @@ try {
     $aptArgs = @('--apt-only') + $commonArgs
     $sdkArgs = @('--sdk-only', '--skip-apt') + $commonArgs
 
-    $aptCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux-root.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux-root.sh $(($aptArgs | ForEach-Object { & $esc $_ }) -join ' ')"
-    $sdkCmd = "tr -d '\r' < $(& $esc $wslScript) > /tmp/duos-install-linux-user.sh && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash /tmp/duos-install-linux-user.sh $(($sdkArgs | ForEach-Object { & $esc $_ }) -join ' ')"
+    $aptCmd = "TMP_SH=`$(mktemp /tmp/duos-install-root.XXXXXX.sh); trap 'rm -f `"`$TMP_SH`"' EXIT; tr -d '\r' < $(& $esc $wslScript) > `"`$TMP_SH`" && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash `"`$TMP_SH`" $(($aptArgs | ForEach-Object { & $esc $_ }) -join ' ')"
+    $sdkCmd = "TMP_SH=`$(mktemp /tmp/duos-install-user.XXXXXX.sh); trap 'rm -f `"`$TMP_SH`"' EXIT; tr -d '\r' < $(& $esc $wslScript) > `"`$TMP_SH`" && DUOS_REPO_ROOT=$(& $esc $wslRepoRoot) DUOS_SCRIPT_DIR=$(& $esc $wslScriptDir) bash `"`$TMP_SH`" $(($sdkArgs | ForEach-Object { & $esc $_ }) -join ' ')"
 
     $invokeWslStream = {
         param([string[]]$WslArgList, [string]$PhaseLabel)
         $outList = New-Object System.Collections.Generic.List[string]
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $prevErrPref = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -262,10 +281,21 @@ try {
             $exitCode = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevErrPref
+            $sw.Stop()
         }
+        $elapsedSec = [Math]::Round($sw.Elapsed.TotalSeconds, 1)
         if ($exitCode -ne 0) {
-            throw "WSL $PhaseLabel failed (exit=$exitCode). Check log: $LogFile"
+            Write-Log ERROR "WSL $PhaseLabel failed after ${elapsedSec}s (exit=$exitCode)."
+            $tailLines = @($outList | Select-Object -Last 20)
+            if ($tailLines.Count -gt 0) {
+                Write-Log ERROR "Last $($tailLines.Count) line(s) from WSL $PhaseLabel:"
+                foreach ($tl in $tailLines) {
+                    Write-Log ERROR "  | $tl"
+                }
+            }
+            throw "WSL $PhaseLabel failed (exit=$exitCode). Full trace: $LogFile | Transcript: $TranscriptFile"
         }
+        Write-Log OK "WSL $PhaseLabel finished in ${elapsedSec}s (exit=0)."
         return $outList
     }
 
@@ -275,30 +305,34 @@ try {
     $parsedSdcc = ''
     $parsedTpuEnvDir = $TpuEnvDir
     $parsedTpuMlirReady = '0'
+    $parsedTpuMlirStatus = if ($SkipTpuMlir) { 'skipped' } else { 'unknown' }
+    $parsedTpuMlirError = ''
     if ($DryRun -and ($installedDistros -notcontains $selectedDistro)) {
-        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
-        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
+        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -u root -- bash <temp>/install-linux.sh $($aptArgs -join ' ')"
+        Write-Log DRY-RUN "wsl.exe -d $selectedDistro -- bash <temp>/install-linux.sh $($sdkArgs -join ' ')"
     } else {
-        # Phase 3a: Install system apt packages via WSL root user (avoids hidden piped sudo prompts)
-        Write-Log INFO "Step 3a/5: Installing Linux prerequisite packages inside WSL 2 as root (no sudo prompt)..."
-        Write-Log CMD "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
+        # Phase 3a: Install system apt packages (incl. patchelf & ca-certificates) via WSL root user
+        Write-Log INFO "Step 3a/5: Installing Linux prerequisite packages (incl. patchelf for TPU-MLIR) inside WSL 2 as root..."
+        Write-Log CMD "wsl.exe -d $selectedDistro -u root -- install-linux.sh $($aptArgs -join ' ')"
         [void](& $invokeWslStream @('-d', $selectedDistro, '-u', 'root', '--', 'bash', '-c', $aptCmd) 'apt setup')
 
         # Phase 3b: Clone SDK V2, build modular libraries & setup TPU-MLIR 1.7 venv as normal WSL default user
-        Write-Log INFO "Step 3b/5: Cloning/building Milk-V Duo SDK V2 & TPU-MLIR 1.7 venv as default WSL user..."
-        Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
-        $wslOutput = & $invokeWslStream @('-d', $selectedDistro, '--', 'bash', '-c', $sdkCmd) 'toolchain setup'
+        Write-Log INFO "Step 3b/5: Installing/verifying Milk-V Duo SDK V2 & TPU-MLIR 1.7 venv as default WSL user..."
+        Write-Log CMD "wsl.exe -d $selectedDistro -- install-linux.sh $($sdkArgs -join ' ')"
+        $wslOutput = & $invokeWslStream @('-d', $selectedDistro, '--', 'bash', '-c', $sdkCmd) 'toolchain + TPU-MLIR setup'
 
         # Parse machine-readable summary emitted by install-linux.sh
         foreach ($line in $wslOutput) {
             if ($line -match '^DUOS_RESULT\s+(.*)$') {
                 $kv = $Matches[1]
-                if ($kv -match 'sdkDir=([^\s]*)')       { $parsedSdkDir = $Matches[1] }
-                if ($kv -match 'bigCoreGcc=([^\s]*)')   { $parsedBigCc = $Matches[1] }
-                if ($kv -match 'littleCoreGcc=([^\s]*)'){ $parsedLittleCc = $Matches[1] }
-                if ($kv -match 'sdcc=([^\s]*)')         { $parsedSdcc = $Matches[1] }
-                if ($kv -match 'tpuEnvDir=([^\s]*)')    { $parsedTpuEnvDir = $Matches[1] }
-                if ($kv -match 'tpuMlirReady=([^\s]*)') { $parsedTpuMlirReady = $Matches[1] }
+                if ($kv -match 'sdkDir=([^\s]*)')        { $parsedSdkDir = $Matches[1] }
+                if ($kv -match 'bigCoreGcc=([^\s]*)')    { $parsedBigCc = $Matches[1] }
+                if ($kv -match 'littleCoreGcc=([^\s]*)') { $parsedLittleCc = $Matches[1] }
+                if ($kv -match 'sdcc=([^\s]*)')          { $parsedSdcc = $Matches[1] }
+                if ($kv -match 'tpuEnvDir=([^\s]*)')     { $parsedTpuEnvDir = $Matches[1] }
+                if ($kv -match 'tpuMlirReady=([^\s]*)')  { $parsedTpuMlirReady = $Matches[1] }
+                if ($kv -match 'tpuMlirStatus=([^\s]*)') { $parsedTpuMlirStatus = $Matches[1] }
+                if ($kv -match 'tpuMlirError=([^\s]*)')  { $parsedTpuMlirError = $Matches[1] }
             }
         }
     }
@@ -326,8 +360,8 @@ try {
 
     # 5. Install Windows-native npm dependencies for Express/Vite/SQLite
     Write-Log INFO "Step 5/5: Checking native Windows npm dependencies..."
-    if ($SkipNpm) {
-        Write-Log INFO "Skipping npm install (-SkipNpm)."
+    if ($SkipNpm -or $TpuMlirOnly) {
+        Write-Log INFO "Skipping npm install ($(if ($TpuMlirOnly) { '-TpuMlirOnly' } else { '-SkipNpm' }))."
     } elseif (Test-Path (Join-Path $RepoRoot 'node_modules')) {
         Write-Log OK "Windows node_modules already exists (skipping redundant install)."
     } elseif ($DryRun) {
@@ -347,17 +381,23 @@ try {
     Write-Log INFO "  Backend mode  : wsl2 (no WSL background daemon)"
     Write-Log INFO "  WSL distro    : $selectedDistro"
     Write-Log INFO "  SDK dir (WSL) : $parsedSdkDir"
-    Write-Log INFO "  TPU-MLIR Env  : $(if ($parsedTpuEnvDir) { $parsedTpuEnvDir } else { '~/tpu_env' }) (ready=$parsedTpuMlirReady)"
+    Write-Log INFO "  TPU-MLIR Env  : $(if ($parsedTpuEnvDir) { $parsedTpuEnvDir } else { '~/tpu_env' }) (status=$parsedTpuMlirStatus, ready=$parsedTpuMlirReady$(if ($parsedTpuMlirError) { ", error=$parsedTpuMlirError" }))"
     Write-Log INFO "  Big Core GCC  : $(if ($parsedBigCc) { $parsedBigCc } else { 'MISSING' })"
     Write-Log INFO "  Little Core   : $(if ($parsedLittleCc) { $parsedLittleCc } else { 'MISSING' })"
     Write-Log INFO "  SDCC (8051)   : $(if ($parsedSdcc) { $parsedSdcc } else { 'MISSING' })"
     Write-Log INFO "  Trace log     : $LogFile"
+    Write-Log INFO "  Transcript    : $TranscriptFile"
+    if (-not $DryRun -and -not $SkipTpuMlir -and $parsedTpuMlirReady -ne '1') {
+        Write-Log WARN "  TPU-MLIR Note : Setup incomplete/failed ($parsedTpuMlirStatus$(if ($parsedTpuMlirError) { " / $parsedTpuMlirError" })). Check log above or retry only TPU-MLIR:"
+        Write-Log WARN "    powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -TpuMlirOnly"
+    }
     Write-Log INFO "  Next step     : npm run dev"
     Write-Log INFO "================================================================="
 }
 catch {
     Write-Log ERROR $_.Exception.Message
     Write-Log ERROR "Full trace saved to: $LogFile"
+    Write-Log ERROR "Transcript saved to: $TranscriptFile"
     exit 1
 }
 finally {
