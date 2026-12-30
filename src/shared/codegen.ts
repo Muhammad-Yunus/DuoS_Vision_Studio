@@ -834,8 +834,8 @@ static int init_vi_isp_pipeline(void) {
     pub_attr.stSnsSize.u32Width = VI_WIDTH;
     pub_attr.stSnsSize.u32Height = VI_HEIGHT;
     pub_attr.f32FrameRate = (CVI_FLOAT)VI_FPS;
-    ISP_BAYER_FORMAT_E bayer_fmt = BAYER_GBRG;
-    const char *bayer_name = "BAYER_GBRG";
+    ISP_BAYER_FORMAT_E bayer_fmt = BAYER_BGGR;
+    const char *bayer_name = "BAYER_BGGR";
     const char *bayer_env = getenv("DUOS_BAYER");
     if (bayer_env && bayer_env[0] != '\\0') {
         int b = atoi(bayer_env);
@@ -1024,7 +1024,197 @@ ${
     return 0;
 }
 
-static int init_venc_and_osd(void) {
+${
+  osdNode
+    ? `/* ── Fast Double-Buffered OSD Bounding-Box Renderer (CVI_RGN Canvas) ── */
+#define OSD_MAX_RECTS 16
+#define OSD_BOX_THICK 4
+
+typedef struct {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+} osd_rect_t;
+
+static uint8_t *g_osd_buf_addr[2] = { NULL, NULL };
+static osd_rect_t g_osd_prev_rects[2][OSD_MAX_RECTS];
+static int g_osd_prev_count[2] = { 0, 0 };
+static int g_osd_canvas_ok_logged = 0;
+static int g_osd_canvas_err_logged = 0;
+
+static int osd_buf_slot(uint8_t *addr, int *is_new) {
+    for (int i = 0; i < 2; i++) {
+        if (g_osd_buf_addr[i] == addr) {
+            *is_new = 0;
+            return i;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (g_osd_buf_addr[i] == NULL) {
+            g_osd_buf_addr[i] = addr;
+            *is_new = 1;
+            return i;
+        }
+    }
+    g_osd_buf_addr[0] = addr;
+    g_osd_prev_count[0] = 0;
+    *is_new = 1;
+    return 0;
+}
+
+static void osd_put_rect_border(
+    uint8_t *buf,
+    uint32_t stride,
+    int w,
+    int h,
+    PIXEL_FORMAT_E fmt,
+    const osd_rect_t *r,
+    int erase
+) {
+    if (!buf || w <= 0 || h <= 0) return;
+    int x1 = r->x1 < 0 ? 0 : (r->x1 >= w ? w - 1 : r->x1);
+    int y1 = r->y1 < 0 ? 0 : (r->y1 >= h ? h - 1 : r->y1);
+    int x2 = r->x2 < 0 ? 0 : (r->x2 >= w ? w - 1 : r->x2);
+    int y2 = r->y2 < 0 ? 0 : (r->y2 >= h ? h - 1 : r->y2);
+    if (x2 <= x1 || y2 <= y1) return;
+
+    int t = OSD_BOX_THICK;
+    if (fmt == PIXEL_FORMAT_ARGB_8888) {
+        uint32_t color = erase ? 0x00000000U : 0xFF00FF00U;
+        for (int dy = 0; dy < t; dy++) {
+            int yt = y1 + dy;
+            int yb = y2 - dy;
+            if (yt >= 0 && yt < h) {
+                uint32_t *row = (uint32_t *)(buf + (size_t)yt * stride);
+                for (int x = x1; x <= x2; x++) row[x] = color;
+            }
+            if (yb >= 0 && yb < h && yb != yt) {
+                uint32_t *row = (uint32_t *)(buf + (size_t)yb * stride);
+                for (int x = x1; x <= x2; x++) row[x] = color;
+            }
+        }
+        for (int y = y1; y <= y2; y++) {
+            uint32_t *row = (uint32_t *)(buf + (size_t)y * stride);
+            for (int dx = 0; dx < t; dx++) {
+                int xl = x1 + dx;
+                int xr = x2 - dx;
+                if (xl >= 0 && xl < w) row[xl] = color;
+                if (xr >= 0 && xr < w) row[xr] = color;
+            }
+        }
+    } else {
+        /* ARGB_1555: A=1,G=31 (0x83E0 opaque bright green), 0x0000 transparent */
+        uint16_t color = erase ? 0x0000U : (fmt == PIXEL_FORMAT_ARGB_4444 ? 0xF0F0U : 0x83E0U);
+        for (int dy = 0; dy < t; dy++) {
+            int yt = y1 + dy;
+            int yb = y2 - dy;
+            if (yt >= 0 && yt < h) {
+                uint16_t *row = (uint16_t *)(buf + (size_t)yt * stride);
+                for (int x = x1; x <= x2; x++) row[x] = color;
+            }
+            if (yb >= 0 && yb < h && yb != yt) {
+                uint16_t *row = (uint16_t *)(buf + (size_t)yb * stride);
+                for (int x = x1; x <= x2; x++) row[x] = color;
+            }
+        }
+        for (int y = y1; y <= y2; y++) {
+            uint16_t *row = (uint16_t *)(buf + (size_t)y * stride);
+            for (int dx = 0; dx < t; dx++) {
+                int xl = x1 + dx;
+                int xr = x2 - dx;
+                if (xl >= 0 && xl < w) row[xl] = color;
+                if (xr >= 0 && xr < w) row[xr] = color;
+            }
+        }
+    }
+}
+
+static void osd_clear_initial_canvases(void) {
+    if (!g_osd_created) return;
+    for (int pass = 0; pass < 2; pass++) {
+        RGN_CANVAS_INFO_S ci;
+        memset(&ci, 0, sizeof(ci));
+        CVI_S32 ret = CVI_RGN_GetCanvasInfo(g_osd_handle, &ci);
+        if (ret != CVI_SUCCESS || !ci.pu8VirtAddr || ci.u32Stride == 0 || ci.stSize.u32Height == 0) {
+            if (!g_osd_canvas_err_logged) {
+                printf("[WARN] OSD initial CVI_RGN_GetCanvasInfo failed: 0x%x\\n", (unsigned int)ret);
+                g_osd_canvas_err_logged = 1;
+            }
+            return;
+        }
+        memset(ci.pu8VirtAddr, 0, (size_t)ci.u32Stride * (size_t)ci.stSize.u32Height);
+        int is_new = 0;
+        int slot = osd_buf_slot(ci.pu8VirtAddr, &is_new);
+        (void)is_new;
+        g_osd_prev_count[slot] = 0;
+        ret = CVI_RGN_UpdateCanvas(g_osd_handle);
+        if (ret != CVI_SUCCESS && !g_osd_canvas_err_logged) {
+            printf("[WARN] OSD initial CVI_RGN_UpdateCanvas failed: 0x%x\\n", (unsigned int)ret);
+            g_osd_canvas_err_logged = 1;
+            return;
+        }
+    }
+    printf("[OK] OSD canvas buffers cleared\\n");
+}
+
+static void osd_draw_boxes(const osd_rect_t *rects, int count) {
+    if (!g_osd_attached || !OSD_SHOW_BBOX) return;
+    if (count < 0) count = 0;
+    if (count > OSD_MAX_RECTS) count = OSD_MAX_RECTS;
+
+    static int last_submitted_count = 0;
+    if (count == 0 && last_submitted_count == 0 && g_osd_prev_count[0] == 0 && g_osd_prev_count[1] == 0) {
+        return;
+    }
+
+    RGN_CANVAS_INFO_S ci;
+    memset(&ci, 0, sizeof(ci));
+    CVI_S32 ret = CVI_RGN_GetCanvasInfo(g_osd_handle, &ci);
+    if (ret != CVI_SUCCESS || !ci.pu8VirtAddr || ci.u32Stride == 0) {
+        if (!g_osd_canvas_err_logged) {
+            printf("[WARN] CVI_RGN_GetCanvasInfo failed: 0x%x\\n", (unsigned int)ret);
+            g_osd_canvas_err_logged = 1;
+        }
+        return;
+    }
+
+    int w = (int)ci.stSize.u32Width;
+    int h = (int)ci.stSize.u32Height;
+    int is_new = 0;
+    int slot = osd_buf_slot(ci.pu8VirtAddr, &is_new);
+    if (is_new) {
+        memset(ci.pu8VirtAddr, 0, (size_t)ci.u32Stride * (size_t)h);
+        g_osd_prev_count[slot] = 0;
+    } else {
+        for (int i = 0; i < g_osd_prev_count[slot]; i++) {
+            osd_put_rect_border(ci.pu8VirtAddr, ci.u32Stride, w, h, ci.enPixelFormat, &g_osd_prev_rects[slot][i], 1);
+        }
+    }
+
+    for (int i = 0; i < count; i++) {
+        osd_put_rect_border(ci.pu8VirtAddr, ci.u32Stride, w, h, ci.enPixelFormat, &rects[i], 0);
+        g_osd_prev_rects[slot][i] = rects[i];
+    }
+    g_osd_prev_count[slot] = count;
+    last_submitted_count = count;
+
+    ret = CVI_RGN_UpdateCanvas(g_osd_handle);
+    if (ret != CVI_SUCCESS) {
+        if (!g_osd_canvas_err_logged) {
+            printf("[WARN] CVI_RGN_UpdateCanvas failed: 0x%x\\n", (unsigned int)ret);
+            g_osd_canvas_err_logged = 1;
+        }
+    } else if (!g_osd_canvas_ok_logged) {
+        printf("[OK] OSD bounding-box canvas ready (%dx%d, stride=%u, fmt=%d)\\n",
+               w, h, ci.u32Stride, (int)ci.enPixelFormat);
+        g_osd_canvas_ok_logged = 1;
+    }
+}
+
+`
+    : ''
+}static int init_venc_and_osd(void) {
     CVI_S32 s32Ret;
 ${
   vencNode
@@ -1096,12 +1286,12 @@ ${
     }
     printf("[OK] OSD RGN created\\n");
     g_osd_created = 1;
+    osd_clear_initial_canvases();
 
     MMF_CHN_S rgn_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
     RGN_CHN_ATTR_S rgn_chn_attr;
     memset(&rgn_chn_attr, 0, sizeof(rgn_chn_attr));
-    /* Keep overlay hidden until a canvas update actually draws into it */
-    rgn_chn_attr.bShow = CVI_FALSE;
+    rgn_chn_attr.bShow = OSD_SHOW_BBOX ? CVI_TRUE : CVI_FALSE;
     rgn_chn_attr.enType = OVERLAY_RGN;
     rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32X = 0;
     rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32Y = 0;
@@ -1111,7 +1301,8 @@ ${
         fprintf(stderr, "[ERROR] CVI_RGN_AttachToChn failed: 0x%x\\n", s32Ret);
         return -1;
     }
-    g_osd_attached = 1;`
+    g_osd_attached = 1;
+    printf("[OK] OSD RGN attached to VPSS Chn 1 (bShow=%d)\\n", (int)rgn_chn_attr.bShow);`
     : ''
 }
     return 0;
@@ -1884,15 +2075,33 @@ ${
 ${
   tpuNode
     ? isScrfd
-      ? `            cvtdl_face_t face_meta;
+      ? `            static time_t last_ai_log = 0;
+            cvtdl_face_t face_meta;
             memset(&face_meta, 0, sizeof(face_meta));
-            if (g_tdl_handle && CVI_TDL_FaceDetection(g_tdl_handle, &frame, ${tdlModelEnum}, &face_meta) == CVI_SUCCESS) {
+            CVI_S32 ai_ret = g_tdl_handle
+                ? CVI_TDL_FaceDetection(g_tdl_handle, &frame, ${tdlModelEnum}, &face_meta)
+                : CVI_FAILURE;
+            float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
+            float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
+            if (ai_ret == CVI_SUCCESS) {
+${
+  osdNode
+    ? `                osd_rect_t rects[OSD_MAX_RECTS];
+                int draw_n = (int)face_meta.size;
+                if (draw_n > OSD_MAX_RECTS) draw_n = OSD_MAX_RECTS;
+                for (int i = 0; i < draw_n; i++) {
+                    rects[i].x1 = (int)(face_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y1 = (int)(face_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                    rects[i].x2 = (int)(face_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y2 = (int)(face_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                }
+                osd_draw_boxes(rects, draw_n);`
+    : ''
+}
                 if (face_meta.size > 0 && g_mailbox_fd >= 0) {
                     const cvtdl_face_info_t *best = &face_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
                     float cy = 0.5f * (best->bbox.y1 + best->bbox.y2);
-                    float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
-                    float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
                     ${structName} msg;
                     msg.fields.class_id = 0; /* face */
                     msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
@@ -1900,17 +2109,56 @@ ${
                     msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
                     send_mailbox_ipc(msg);
                 }
+                time_t now_ai = time(NULL);
+                if (now_ai - last_ai_log >= 1) {
+                    last_ai_log = now_ai;
+                    if (face_meta.size > 0) {
+                        const cvtdl_face_info_t *best = &face_meta.info[0];
+                        printf("[AI] SCRFD ret=0x%x faces=%u best=(%.2f) [%.0f,%.0f,%.0f,%.0f] src=%ux%u\\n",
+                               (unsigned int)ai_ret, face_meta.size, best->bbox.score,
+                               best->bbox.x1, best->bbox.y1, best->bbox.x2, best->bbox.y2,
+                               (unsigned int)fw, (unsigned int)fh);
+                    } else {
+                        printf("[AI] SCRFD ret=0x%x faces=0 src=%ux%u\\n",
+                               (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                    }
+                }
                 CVI_TDL_Free(&face_meta);
+            } else {
+                time_t now_ai = time(NULL);
+                if (now_ai - last_ai_log >= 1) {
+                    last_ai_log = now_ai;
+                    printf("[AI] SCRFD failed ret=0x%x src=%ux%u\\n",
+                           (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                }
             }`
-      : `            cvtdl_object_t obj_meta;
+      : `            static time_t last_ai_log = 0;
+            cvtdl_object_t obj_meta;
             memset(&obj_meta, 0, sizeof(obj_meta));
-            if (g_tdl_handle && CVI_TDL_Detection(g_tdl_handle, &frame, ${tdlModelEnum}, &obj_meta) == CVI_SUCCESS) {
+            CVI_S32 ai_ret = g_tdl_handle
+                ? CVI_TDL_Detection(g_tdl_handle, &frame, ${tdlModelEnum}, &obj_meta)
+                : CVI_FAILURE;
+            float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
+            float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
+            if (ai_ret == CVI_SUCCESS) {
+${
+  osdNode
+    ? `                osd_rect_t rects[OSD_MAX_RECTS];
+                int draw_n = (int)obj_meta.size;
+                if (draw_n > OSD_MAX_RECTS) draw_n = OSD_MAX_RECTS;
+                for (int i = 0; i < draw_n; i++) {
+                    rects[i].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                    rects[i].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                }
+                osd_draw_boxes(rects, draw_n);`
+    : ''
+}
                 if (obj_meta.size > 0 && g_mailbox_fd >= 0) {
                     const cvtdl_object_info_t *best = &obj_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
                     float cy = 0.5f * (best->bbox.y1 + best->bbox.y2);
-                    float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
-                    float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
                     ${structName} msg;
                     msg.fields.class_id = (uint8_t)(best->classes & 0xFF);
                     msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
@@ -1918,7 +2166,28 @@ ${
                     msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
                     send_mailbox_ipc(msg);
                 }
+                time_t now_ai = time(NULL);
+                if (now_ai - last_ai_log >= 1) {
+                    last_ai_log = now_ai;
+                    if (obj_meta.size > 0) {
+                        const cvtdl_object_info_t *best = &obj_meta.info[0];
+                        printf("[AI] TDL ret=0x%x objs=%u best=(cls=%d,%.2f) [%.0f,%.0f,%.0f,%.0f] src=%ux%u\\n",
+                               (unsigned int)ai_ret, obj_meta.size, best->classes, best->bbox.score,
+                               best->bbox.x1, best->bbox.y1, best->bbox.x2, best->bbox.y2,
+                               (unsigned int)fw, (unsigned int)fh);
+                    } else {
+                        printf("[AI] TDL ret=0x%x objs=0 src=%ux%u\\n",
+                               (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                    }
+                }
                 CVI_TDL_Free(&obj_meta);
+            } else {
+                time_t now_ai = time(NULL);
+                if (now_ai - last_ai_log >= 1) {
+                    last_ai_log = now_ai;
+                    printf("[AI] TDL failed ret=0x%x src=%ux%u\\n",
+                           (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                }
             }`
     : ''
 }
