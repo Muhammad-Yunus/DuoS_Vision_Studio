@@ -331,6 +331,9 @@ ${
 #include "cvi_awb.h"
 #include "cvi_sns_ctrl.h"
 #include "cvi_mipi.h"
+#ifdef HAVE_CVI_BIN
+#include "cvi_bin.h"
+#endif
 
 extern ISP_SNS_OBJ_S stSnsOv5647_Obj;`
     : '/* Non-OV5647 sensor selected — static OV5647 driver omitted */'
@@ -559,6 +562,47 @@ static int load_sensor_cfg_ini(const char *path, sensor_cfg_t *cfg) {
     fclose(fp);
     return 0;
 }
+
+#ifdef HAVE_CVI_BIN
+static void load_isp_pqbin(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "[WARN] ISP PQ bin %s not found (%s); using default ISP params\\n",
+                path, strerror(errno));
+        return;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return;
+    }
+    long fsize = ftell(fp);
+    if (fsize <= 0 || fsize > 16L * 1024L * 1024L) {
+        fprintf(stderr, "[WARN] ISP PQ bin %s has invalid size (%ld)\\n", path, fsize);
+        fclose(fp);
+        return;
+    }
+    rewind(fp);
+    CVI_U8 *buf = (CVI_U8 *)malloc((size_t)fsize);
+    if (!buf) {
+        fclose(fp);
+        return;
+    }
+    size_t nread = fread(buf, 1, (size_t)fsize, fp);
+    fclose(fp);
+    if (nread != (size_t)fsize) {
+        fprintf(stderr, "[WARN] Short read on ISP PQ bin %s (%zu/%ld)\\n", path, nread, fsize);
+        free(buf);
+        return;
+    }
+    CVI_S32 ret = CVI_BIN_ImportBinData(buf, (CVI_U32)fsize);
+    if (ret != CVI_SUCCESS) {
+        fprintf(stderr, "[WARN] CVI_BIN_ImportBinData(%s) failed: 0x%x\\n", path, ret);
+    } else {
+        printf("[OK] Loaded ISP PQ bin %s (%ld bytes)\\n", path, fsize);
+    }
+    free(buf);
+}
+#endif
 
 static int init_vi_isp_pipeline(void) {
     const VI_DEV vi_dev = VI_DEV_ID;
@@ -790,7 +834,17 @@ static int init_vi_isp_pipeline(void) {
     pub_attr.stSnsSize.u32Width = VI_WIDTH;
     pub_attr.stSnsSize.u32Height = VI_HEIGHT;
     pub_attr.f32FrameRate = (CVI_FLOAT)VI_FPS;
-    pub_attr.enBayer = BAYER_GBRG;
+    ISP_BAYER_FORMAT_E bayer_fmt = BAYER_GBRG;
+    const char *bayer_name = "BAYER_GBRG";
+    const char *bayer_env = getenv("DUOS_BAYER");
+    if (bayer_env && bayer_env[0] != '\\0') {
+        int b = atoi(bayer_env);
+        if (b == 0) { bayer_fmt = BAYER_RGGB; bayer_name = "BAYER_RGGB"; }
+        else if (b == 1) { bayer_fmt = BAYER_GRBG; bayer_name = "BAYER_GRBG"; }
+        else if (b == 2) { bayer_fmt = BAYER_GBRG; bayer_name = "BAYER_GBRG"; }
+        else if (b == 3) { bayer_fmt = BAYER_BGGR; bayer_name = "BAYER_BGGR"; }
+    }
+    pub_attr.enBayer = bayer_fmt;
     pub_attr.enWDRMode = WDR_MODE_NONE;
     pub_attr.u8SnsMode = 0;
 
@@ -804,7 +858,12 @@ static int init_vi_isp_pipeline(void) {
         fprintf(stderr, "[ERROR] CVI_ISP_Init failed: 0x%x\\n", s32Ret);
         return -1;
     }
-    printf("[OK] ISP + AE/AWB 3A initialized (%dx%d @ %d fps, BAYER_GBRG)\\n", VI_WIDTH, VI_HEIGHT, VI_FPS);
+#ifdef HAVE_CVI_BIN
+    load_isp_pqbin("/mnt/cfg/param/cvi_sdr_bin");
+#else
+    printf("[WARN] Built without HAVE_CVI_BIN; /mnt/cfg/param/cvi_sdr_bin not loaded\\n");
+#endif
+    printf("[OK] ISP + AE/AWB 3A initialized (%dx%d @ %d fps, %s)\\n", VI_WIDTH, VI_HEIGHT, VI_FPS, bayer_name);
 
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;

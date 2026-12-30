@@ -766,6 +766,22 @@ export async function runProjectBuild(
             linkMipi = Boolean(mipiLibCheck.dir);
           }
 
+          const usesCviBin = /\bCVI_BIN_ImportBinData\b/.test(srcContent);
+          let linkCviBin = false;
+          if (usesCviBin) {
+            const cviBinHeader = await checkLinuxFile(ctx, path.posix.join(cviIncludeDir, 'cvi_bin.h'));
+            const cviBinLib = await findExistingLinuxLibDir(ctx, [
+              { dir: cviLibDir, files: ['libcvi_bin.so', 'libcvi_bin.a'] },
+            ]);
+            const cviBinIspLib = await findExistingLinuxLibDir(ctx, [
+              { dir: cviLibDir, files: ['libcvi_bin_isp.so', 'libcvi_bin_isp.a'] },
+            ]);
+            linkCviBin = Boolean(cviBinHeader.exists && cviBinLib.dir && cviBinIspLib.dir);
+          }
+
+          if (linkCviBin) {
+            args.push('-DHAVE_CVI_BIN');
+          }
           args.push(
             `-I${cviIncludeDir}`,
             `-I${cviLinuxIncludeDir}`,
@@ -790,9 +806,12 @@ export async function runProjectBuild(
             '-lvpss',
             '-lvo',
             '-lvenc',
-            '-lrgn',
-            '-Wl,--end-group'
+            '-lrgn'
           );
+          if (linkCviBin) {
+            args.push('-lcvi_bin', '-lcvi_bin_isp');
+          }
+          args.push('-Wl,--end-group');
           if (usesTdl) {
             args.push(
               `-I${tdlIncludeDir}`,
