@@ -634,7 +634,7 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.u32Depth = 0;
+    chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\n", s32Ret);
@@ -662,9 +662,12 @@ static int init_vpss_and_bind(void) {
     return 0;
 }
 
-/* ── Fast Double-Buffered OSD Bounding-Box Renderer (CVI_RGN Canvas) ── */
+/* ── Zero-RGN Direct YUV (NV21/NV12) Bounding-Box Renderer ──
+ * Draws crisp neon-green borders directly on the VPSS Chn 1 frame before
+ * CVI_VENC_SendFrame(), avoiding SG2000 CVI_RGN_GetCanvasInfo EFAULT bugs
+ * and saving ~8 MB of ION memory from ARGB overlay canvases. */
 #define OSD_MAX_RECTS 16
-#define OSD_BOX_THICK 4
+#define OSD_BOX_THICK 6
 
 typedef struct {
     int x1;
@@ -673,178 +676,193 @@ typedef struct {
     int y2;
 } osd_rect_t;
 
-static uint8_t *g_osd_buf_addr[2] = { NULL, NULL };
-static osd_rect_t g_osd_prev_rects[2][OSD_MAX_RECTS];
-static int g_osd_prev_count[2] = { 0, 0 };
-static int g_osd_canvas_ok_logged = 0;
-static int g_osd_canvas_err_logged = 0;
+static pthread_mutex_t g_osd_boxes_lock = PTHREAD_MUTEX_INITIALIZER;
+static osd_rect_t g_osd_boxes[OSD_MAX_RECTS];
+static int g_osd_box_count = 0;
+static struct timespec g_osd_boxes_ts = { 0, 0 };
+static int g_osd_nv21_ok_logged = 0;
 
-static int osd_buf_slot(uint8_t *addr, int *is_new) {
-    for (int i = 0; i < 2; i++) {
-        if (g_osd_buf_addr[i] == addr) {
-            *is_new = 0;
-            return i;
-        }
+static void osd_draw_boxes(const osd_rect_t *rects, int count) {
+    if (!OSD_SHOW_BBOX) return;
+    if (count < 0) count = 0;
+    if (count > OSD_MAX_RECTS) count = OSD_MAX_RECTS;
+    pthread_mutex_lock(&g_osd_boxes_lock);
+    for (int i = 0; i < count; i++) {
+        g_osd_boxes[i] = rects[i];
     }
-    for (int i = 0; i < 2; i++) {
-        if (g_osd_buf_addr[i] == NULL) {
-            g_osd_buf_addr[i] = addr;
-            *is_new = 1;
-            return i;
-        }
-    }
-    g_osd_buf_addr[0] = addr;
-    g_osd_prev_count[0] = 0;
-    *is_new = 1;
-    return 0;
+    g_osd_box_count = count;
+    clock_gettime(CLOCK_MONOTONIC, &g_osd_boxes_ts);
+    pthread_mutex_unlock(&g_osd_boxes_lock);
 }
 
-static void osd_put_rect_border(
-    uint8_t *buf,
-    uint32_t stride,
+static void osd_draw_rect_yuv_plane(
+    uint8_t *y_buf,
+    uint32_t y_stride,
+    uint8_t *uv_buf,
+    uint32_t uv_stride,
     int w,
     int h,
-    PIXEL_FORMAT_E fmt,
-    const osd_rect_t *r,
-    int erase
+    int is_nv12,
+    const osd_rect_t *r
 ) {
-    if (!buf || w <= 0 || h <= 0) return;
     int x1 = r->x1 < 0 ? 0 : (r->x1 >= w ? w - 1 : r->x1);
     int y1 = r->y1 < 0 ? 0 : (r->y1 >= h ? h - 1 : r->y1);
     int x2 = r->x2 < 0 ? 0 : (r->x2 >= w ? w - 1 : r->x2);
     int y2 = r->y2 < 0 ? 0 : (r->y2 >= h ? h - 1 : r->y2);
-    if (x2 <= x1 || y2 <= y1) return;
+    x1 &= ~1; y1 &= ~1;
+    x2 &= ~1; y2 &= ~1;
+    if (x2 <= x1 + 2 || y2 <= y1 + 2) return;
 
-    int t = OSD_BOX_THICK;
-    if (fmt == PIXEL_FORMAT_ARGB_8888) {
-        uint32_t color = erase ? 0x00000000U : 0xFF00FF00U;
+    /* Pure green #00FF00 in BT.601 limited range: Y=149, U=43, V=21 */
+    const uint8_t Y_G = 149;
+    const uint8_t UV0 = is_nv12 ? 43 : 21;
+    const uint8_t UV1 = is_nv12 ? 21 : 43;
+    const int t = OSD_BOX_THICK;
+
+    if (y_buf && y_stride > 0) {
         for (int dy = 0; dy < t; dy++) {
             int yt = y1 + dy;
             int yb = y2 - dy;
             if (yt >= 0 && yt < h) {
-                uint32_t *row = (uint32_t *)(buf + (size_t)yt * stride);
-                for (int x = x1; x <= x2; x++) row[x] = color;
+                memset(y_buf + (size_t)yt * y_stride + (size_t)x1, Y_G, (size_t)(x2 - x1 + 1));
             }
             if (yb >= 0 && yb < h && yb != yt) {
-                uint32_t *row = (uint32_t *)(buf + (size_t)yb * stride);
-                for (int x = x1; x <= x2; x++) row[x] = color;
+                memset(y_buf + (size_t)yb * y_stride + (size_t)x1, Y_G, (size_t)(x2 - x1 + 1));
             }
         }
         for (int y = y1; y <= y2; y++) {
-            uint32_t *row = (uint32_t *)(buf + (size_t)y * stride);
+            uint8_t *row = y_buf + (size_t)y * y_stride;
             for (int dx = 0; dx < t; dx++) {
                 int xl = x1 + dx;
                 int xr = x2 - dx;
-                if (xl >= 0 && xl < w) row[xl] = color;
-                if (xr >= 0 && xr < w) row[xr] = color;
+                if (xl >= 0 && xl < w) row[xl] = Y_G;
+                if (xr >= 0 && xr < w) row[xr] = Y_G;
             }
         }
-    } else {
-        uint16_t color = erase ? 0x0000U : (fmt == PIXEL_FORMAT_ARGB_4444 ? 0xF0F0U : 0x83E0U);
-        for (int dy = 0; dy < t; dy++) {
-            int yt = y1 + dy;
-            int yb = y2 - dy;
-            if (yt >= 0 && yt < h) {
-                uint16_t *row = (uint16_t *)(buf + (size_t)yt * stride);
-                for (int x = x1; x <= x2; x++) row[x] = color;
+    }
+
+    if (uv_buf && uv_stride > 0) {
+        int uv_h = h / 2;
+        int cy1 = y1 / 2;
+        int cy2 = y2 / 2;
+        int ct = t / 2;
+        if (ct < 1) ct = 1;
+        for (int dy = 0; dy < ct; dy++) {
+            int yt = cy1 + dy;
+            int yb = cy2 - dy;
+            if (yt >= 0 && yt < uv_h) {
+                uint8_t *row = uv_buf + (size_t)yt * uv_stride;
+                for (int x = x1; x <= x2; x += 2) {
+                    row[x] = UV0;
+                    if (x + 1 < w) row[x + 1] = UV1;
+                }
             }
-            if (yb >= 0 && yb < h && yb != yt) {
-                uint16_t *row = (uint16_t *)(buf + (size_t)yb * stride);
-                for (int x = x1; x <= x2; x++) row[x] = color;
+            if (yb >= 0 && yb < uv_h && yb != yt) {
+                uint8_t *row = uv_buf + (size_t)yb * uv_stride;
+                for (int x = x1; x <= x2; x += 2) {
+                    row[x] = UV0;
+                    if (x + 1 < w) row[x + 1] = UV1;
+                }
             }
         }
-        for (int y = y1; y <= y2; y++) {
-            uint16_t *row = (uint16_t *)(buf + (size_t)y * stride);
-            for (int dx = 0; dx < t; dx++) {
-                int xl = x1 + dx;
-                int xr = x2 - dx;
-                if (xl >= 0 && xl < w) row[xl] = color;
-                if (xr >= 0 && xr < w) row[xr] = color;
+        for (int cy = cy1; cy <= cy2; cy++) {
+            if (cy < 0 || cy >= uv_h) continue;
+            uint8_t *row = uv_buf + (size_t)cy * uv_stride;
+            for (int dx = 0; dx < t; dx += 2) {
+                int xl = (x1 + dx) & ~1;
+                int xr = (x2 - dx) & ~1;
+                if (xl >= 0 && xl + 1 < w) { row[xl] = UV0; row[xl + 1] = UV1; }
+                if (xr >= 0 && xr + 1 < w) { row[xr] = UV0; row[xr + 1] = UV1; }
             }
         }
     }
 }
 
-static void osd_clear_initial_canvases(void) {
-    if (!g_osd_created) return;
-    for (int pass = 0; pass < 2; pass++) {
-        RGN_CANVAS_INFO_S ci;
-        memset(&ci, 0, sizeof(ci));
-        CVI_S32 ret = CVI_RGN_GetCanvasInfo(g_osd_handle, &ci);
-        if (ret != CVI_SUCCESS || !ci.pu8VirtAddr || ci.u32Stride == 0 || ci.stSize.u32Height == 0) {
-            if (!g_osd_canvas_err_logged) {
-                printf("[WARN] OSD initial CVI_RGN_GetCanvasInfo failed: 0x%x\n", (unsigned int)ret);
-                g_osd_canvas_err_logged = 1;
-            }
-            return;
-        }
-        memset(ci.pu8VirtAddr, 0, (size_t)ci.u32Stride * (size_t)ci.stSize.u32Height);
-        int is_new = 0;
-        int slot = osd_buf_slot(ci.pu8VirtAddr, &is_new);
-        (void)is_new;
-        g_osd_prev_count[slot] = 0;
-        ret = CVI_RGN_UpdateCanvas(g_osd_handle);
-        if (ret != CVI_SUCCESS && !g_osd_canvas_err_logged) {
-            printf("[WARN] OSD initial CVI_RGN_UpdateCanvas failed: 0x%x\n", (unsigned int)ret);
-            g_osd_canvas_err_logged = 1;
-            return;
-        }
-    }
-    printf("[OK] OSD canvas buffers cleared\n");
-}
+static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
+    if (!vf || !OSD_SHOW_BBOX) return;
+    PIXEL_FORMAT_E fmt = vf->stVFrame.enPixelFormat;
+    if (fmt != PIXEL_FORMAT_NV21 && fmt != PIXEL_FORMAT_NV12) return;
 
-static void osd_draw_boxes(const osd_rect_t *rects, int count) {
-    if (!g_osd_attached || !OSD_SHOW_BBOX) return;
-    if (count < 0) count = 0;
-    if (count > OSD_MAX_RECTS) count = OSD_MAX_RECTS;
+    osd_rect_t local_rects[OSD_MAX_RECTS];
+    int count = 0;
+    struct timespec now, ts;
+    clock_gettime(CLOCK_MONOTONIC, &now);
 
-    static int last_submitted_count = 0;
-    if (count == 0 && last_submitted_count == 0 && g_osd_prev_count[0] == 0 && g_osd_prev_count[1] == 0) {
-        return;
-    }
+    pthread_mutex_lock(&g_osd_boxes_lock);
+    count = g_osd_box_count;
+    ts = g_osd_boxes_ts;
+    for (int i = 0; i < count; i++) local_rects[i] = g_osd_boxes[i];
+    pthread_mutex_unlock(&g_osd_boxes_lock);
 
-    RGN_CANVAS_INFO_S ci;
-    memset(&ci, 0, sizeof(ci));
-    CVI_S32 ret = CVI_RGN_GetCanvasInfo(g_osd_handle, &ci);
-    if (ret != CVI_SUCCESS || !ci.pu8VirtAddr || ci.u32Stride == 0) {
-        if (!g_osd_canvas_err_logged) {
-            printf("[WARN] CVI_RGN_GetCanvasInfo failed: 0x%x\n", (unsigned int)ret);
-            g_osd_canvas_err_logged = 1;
-        }
-        return;
-    }
+    if (count <= 0) return;
+    int64_t age_ms = (int64_t)(now.tv_sec - ts.tv_sec) * 1000LL +
+                     (int64_t)(now.tv_nsec - ts.tv_nsec) / 1000000LL;
+    if (age_ms > 1000) return;
 
-    int w = (int)ci.stSize.u32Width;
-    int h = (int)ci.stSize.u32Height;
-    int is_new = 0;
-    int slot = osd_buf_slot(ci.pu8VirtAddr, &is_new);
-    if (is_new) {
-        memset(ci.pu8VirtAddr, 0, (size_t)ci.u32Stride * (size_t)h);
-        g_osd_prev_count[slot] = 0;
-    } else {
-        for (int i = 0; i < g_osd_prev_count[slot]; i++) {
-            osd_put_rect_border(ci.pu8VirtAddr, ci.u32Stride, w, h, ci.enPixelFormat, &g_osd_prev_rects[slot][i], 1);
+    int w = (int)vf->stVFrame.u32Width;
+    int h = (int)vf->stVFrame.u32Height;
+    uint64_t phy_y = vf->stVFrame.u64PhyAddr[0];
+    uint32_t len_y = vf->stVFrame.u32Length[0];
+    uint32_t stride_y = vf->stVFrame.u32Stride[0];
+    uint64_t phy_uv = vf->stVFrame.u64PhyAddr[1];
+    uint32_t len_uv = vf->stVFrame.u32Length[1];
+    uint32_t stride_uv = vf->stVFrame.u32Stride[1];
+    if (phy_y == 0 || len_y == 0 || stride_y == 0 || w <= 0 || h <= 0) return;
+    if ((size_t)len_y < (size_t)stride_y * (size_t)h) return;
+
+    uint8_t *y_buf = (uint8_t *)CVI_SYS_Mmap(phy_y, len_y);
+    if (!y_buf || y_buf == (uint8_t *)-1) return;
+
+    uint8_t *uv_buf = NULL;
+    int uv_mapped = 0;
+    if (phy_uv != 0 && len_uv > 0 && stride_uv > 0 && (size_t)len_uv >= (size_t)stride_uv * (size_t)(h / 2)) {
+        uint8_t *m = (uint8_t *)CVI_SYS_Mmap(phy_uv, len_uv);
+        if (m && m != (uint8_t *)-1) {
+            uv_buf = m;
+            uv_mapped = 1;
         }
     }
 
+    int is_nv12 = (fmt == PIXEL_FORMAT_NV12) ? 1 : 0;
     for (int i = 0; i < count; i++) {
-        osd_put_rect_border(ci.pu8VirtAddr, ci.u32Stride, w, h, ci.enPixelFormat, &rects[i], 0);
-        g_osd_prev_rects[slot][i] = rects[i];
+        osd_draw_rect_yuv_plane(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, &local_rects[i]);
     }
-    g_osd_prev_count[slot] = count;
-    last_submitted_count = count;
 
-    ret = CVI_RGN_UpdateCanvas(g_osd_handle);
-    if (ret != CVI_SUCCESS) {
-        if (!g_osd_canvas_err_logged) {
-            printf("[WARN] CVI_RGN_UpdateCanvas failed: 0x%x\n", (unsigned int)ret);
-            g_osd_canvas_err_logged = 1;
-        }
-    } else if (!g_osd_canvas_ok_logged) {
-        printf("[OK] OSD bounding-box canvas ready (%dx%d, stride=%u, fmt=%d)\n",
-               w, h, ci.u32Stride, (int)ci.enPixelFormat);
-        g_osd_canvas_ok_logged = 1;
+    if (!g_osd_nv21_ok_logged) {
+        printf("[OK] Direct YUV OSD overlay active (%dx%d, strideY=%u, strideUV=%u, fmt=%d)\n",
+               w, h, stride_y, stride_uv, (int)fmt);
+        g_osd_nv21_ok_logged = 1;
     }
+
+    if (uv_mapped) CVI_SYS_Munmap(uv_buf, len_uv);
+    CVI_SYS_Munmap(y_buf, len_y);
+}
+
+static void *venc_feed_thread(void *arg) {
+    (void)arg;
+    int send_err_logged = 0;
+    int get_err_logged = 0;
+    printf("[INFO] VPSS Chn 1 -> YUV OSD -> VENC feeder thread started\n");
+    while (g_running) {
+        VIDEO_FRAME_INFO_S vframe;
+        CVI_S32 ret = CVI_VPSS_GetChnFrame(0, 1, &vframe, 1000);
+        if (ret != CVI_SUCCESS) {
+            if (!get_err_logged) {
+                printf("[WARN] VPSS Chn 1 GetChnFrame failed: 0x%x\n", (unsigned int)ret);
+                get_err_logged = 1;
+            }
+            usleep(10000);
+            continue;
+        }
+        osd_apply_boxes_nv21(&vframe);
+        CVI_S32 sret = CVI_VENC_SendFrame(0, &vframe, 1000);
+        if (sret != CVI_SUCCESS && !send_err_logged) {
+            printf("[WARN] CVI_VENC_SendFrame failed: 0x%x\n", (unsigned int)sret);
+            send_err_logged = 1;
+        }
+        CVI_VPSS_ReleaseChnFrame(0, 1, &vframe);
+    }
+    return NULL;
 }
 
 static int init_venc_and_osd(void) {
@@ -877,16 +895,7 @@ static int init_venc_and_osd(void) {
     }
     g_venc_created = 1;
     printf("[OK] VENC Chn 0 created\n");
-
-    MMF_CHN_S vpss_src = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
-    MMF_CHN_S venc_dst = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
-    s32Ret = CVI_SYS_Bind(&vpss_src, &venc_dst);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_SYS_Bind(VPSS->VENC) failed: 0x%x\n", s32Ret);
-        return -1;
-    }
-    g_vpss_bound_venc = 1;
-    printf("[OK] VPSS Chn 1 -> VENC Chn 0 bound\n");
+    printf("[OK] Direct YUV OSD mode: VPSS Chn 1 -> CPU box draw -> CVI_VENC_SendFrame\n");
 
     VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
     s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
@@ -895,46 +904,11 @@ static int init_venc_and_osd(void) {
         return -1;
     }
     printf("[OK] VENC Chn 0 started receiving frames\n");
-    RGN_ATTR_S rgn_attr;
-    memset(&rgn_attr, 0, sizeof(rgn_attr));
-    rgn_attr.enType = OVERLAY_RGN;
-    rgn_attr.unAttr.stOverlay.enPixelFormat = PIXEL_FORMAT_ARGB_1555;
-    rgn_attr.unAttr.stOverlay.stSize.u32Width = VPSS_CHN1_W;
-    rgn_attr.unAttr.stOverlay.stSize.u32Height = VPSS_CHN1_H;
-    rgn_attr.unAttr.stOverlay.u32BgColor = 0x0000;
-    rgn_attr.unAttr.stOverlay.u32CanvasNum = 2;
-    s32Ret = CVI_RGN_Create(g_osd_handle, &rgn_attr);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_RGN_Create(%ux%u, canvas=%u) failed: 0x%x\n",
-                rgn_attr.unAttr.stOverlay.stSize.u32Width,
-                rgn_attr.unAttr.stOverlay.stSize.u32Height,
-                rgn_attr.unAttr.stOverlay.u32CanvasNum,
-                s32Ret);
-        return -1;
-    }
-    printf("[OK] OSD RGN created\n");
-    g_osd_created = 1;
-    osd_clear_initial_canvases();
-
-    MMF_CHN_S rgn_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
-    RGN_CHN_ATTR_S rgn_chn_attr;
-    memset(&rgn_chn_attr, 0, sizeof(rgn_chn_attr));
-    rgn_chn_attr.bShow = OSD_SHOW_BBOX ? CVI_TRUE : CVI_FALSE;
-    rgn_chn_attr.enType = OVERLAY_RGN;
-    rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32X = 0;
-    rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32Y = 0;
-    rgn_chn_attr.unChnAttr.stOverlayChn.u32Layer = 0;
-    s32Ret = CVI_RGN_AttachToChn(g_osd_handle, &rgn_chn, &rgn_chn_attr);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_RGN_AttachToChn failed: 0x%x\n", s32Ret);
-        return -1;
-    }
-    g_osd_attached = 1;
-    printf("[OK] OSD RGN attached to VPSS Chn 1 (bShow=%d)\n", (int)rgn_chn_attr.bShow);
     return 0;
 }
 
 static int send_mailbox_ipc(target_msg_t msg) {
+    static int mailbox_err_logged = 0;
     if (g_mailbox_fd < 0) return -1;
     struct cmdqu_t cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -944,7 +918,10 @@ static int send_mailbox_ipc(target_msg_t msg) {
     cmd.resv.mstime = IPC_TIMEOUT_MS;
     cmd.param_ptr = msg.raw;
     if (ioctl(g_mailbox_fd, CMDQU_SEND, &cmd) < 0) {
-        fprintf(stderr, "[WARN] mailbox ioctl failed: %s\n", strerror(errno));
+        if (!mailbox_err_logged) {
+            fprintf(stderr, "[WARN] mailbox ioctl failed: %s (suppressing repeats)\n", strerror(errno));
+            mailbox_err_logged = 1;
+        }
         return -1;
     }
     return 0;
@@ -1571,6 +1548,8 @@ int main(int argc, char **argv) {
     int isp_started = 0;
     pthread_t venc_tid = 0;
     int venc_started = 0;
+    pthread_t venc_feed_tid = 0;
+    int venc_feed_started = 0;
     pthread_t rtsp_tid = 0;
     int rtsp_started = 0;
 
@@ -1624,6 +1603,12 @@ int main(int argc, char **argv) {
         goto out;
     }
     venc_started = 1;
+
+    if (pthread_create(&venc_feed_tid, NULL, venc_feed_thread, NULL) != 0) {
+        fprintf(stderr, "[ERROR] Failed to start VENC feeder thread\n");
+        goto out;
+    }
+    venc_feed_started = 1;
 
     while (g_running) {
         VIDEO_FRAME_INFO_S frame;
@@ -1726,6 +1711,7 @@ int main(int argc, char **argv) {
 
 out:
     g_running = 0;
+    if (venc_feed_started) pthread_join(venc_feed_tid, NULL);
     if (venc_started) pthread_join(venc_tid, NULL);
     if (rtsp_started) pthread_join(rtsp_tid, NULL);
     if (isp_started) {
