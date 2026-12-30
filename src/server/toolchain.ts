@@ -768,6 +768,7 @@ export async function runProjectBuild(
 
           const usesCviBin = /\bCVI_BIN_ImportBinData\b/.test(srcContent);
           let linkCviBin = false;
+          let linkAf = false;
           if (usesCviBin) {
             const cviBinHeader = await checkLinuxFile(ctx, path.posix.join(cviIncludeDir, 'cvi_bin.h'));
             const cviBinLib = await findExistingLinuxLibDir(ctx, [
@@ -776,6 +777,10 @@ export async function runProjectBuild(
             const cviBinIspLib = await findExistingLinuxLibDir(ctx, [
               { dir: cviLibDir, files: ['libcvi_bin_isp.so', 'libcvi_bin_isp.a'] },
             ]);
+            const afLib = await findExistingLinuxLibDir(ctx, [
+              { dir: cviLibDir, files: ['libaf.so', 'libaf.a'] },
+            ]);
+            linkAf = Boolean(afLib.dir);
             linkCviBin = Boolean(cviBinHeader.exists && cviBinLib.dir && cviBinIspLib.dir);
           }
 
@@ -809,6 +814,9 @@ export async function runProjectBuild(
             '-lrgn'
           );
           if (linkCviBin) {
+            if (linkAf) {
+              args.push('-laf');
+            }
             args.push('-lcvi_bin', '-lcvi_bin_isp');
           }
           args.push('-Wl,--end-group');
