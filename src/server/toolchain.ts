@@ -8,6 +8,7 @@ import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
 import { readProjectBundle, resolveProjectDir } from './projectStore.ts';
 import { recordBuild } from './db.ts';
 import { APP_ROOT, APP_ROOT_SOURCE, ENV_FILE_PATH } from './paths.ts';
+import { DUOS_MQTTD_SOURCE_C, INIT_SCRIPT_SH, RUNNER_SCRIPT_SH } from './boardRunner.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1094,17 +1095,22 @@ export async function runRealDeploy(
     '-o', 'StrictHostKeyChecking=accept-new',
   ];
 
-  // Ensure target directories exist on fresh boards before scp
-  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "mkdir -p /mnt/data/duos_app /mnt/data/models"`);
+  // Step 1: Cleanly stop any running app instance & backup previous release
+  const prepCmd =
+    'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh stop >/dev/null 2>&1 || true; ' +
+    'else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; killall -KILL duos_vision_app.elf 2>/dev/null || true; fi; ' +
+    'mkdir -p /mnt/data/duos_app /mnt/data/models; ' +
+    'if [ -d /mnt/data/duos_app ] && [ -f /mnt/data/duos_app/duos_vision_app.elf ]; then rm -rf /mnt/data/duos_app_bak && cp -a /mnt/data/duos_app /mnt/data/duos_app_bak; fi';
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "stop running app, backup /mnt/data/duos_app -> _bak, mkdir"`);
   const mkdirCode = await runSpawned(
     'ssh',
-    [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'mkdir -p /mnt/data/duos_app /mnt/data/models'],
+    [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, prepCmd],
     projectDir,
     push,
-    15_000
+    25_000
   );
   if (mkdirCode !== 0) {
-    const err = `ssh directory prep failed (exit ${mkdirCode}). Ensure SSH key auth is configured (BatchMode=yes).`;
+    const err = `ssh pre-flash prep failed (exit ${mkdirCode}). Ensure SSH key auth is configured (BatchMode=yes).`;
     push('ERROR', err);
     return { ok: false, error: err, logs };
   }
@@ -1146,10 +1152,16 @@ export async function runRealDeploy(
   }
 
   if (fs.existsSync(pinmuxPath)) {
-    push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "chmod +x /mnt/data/duos_app/pinmux_setup.sh && /mnt/data/duos_app/pinmux_setup.sh"`);
+    push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "chmod +x /mnt/data/duos_app/pinmux_setup.sh /mnt/data/duos_app/duos_vision_app.elf && /mnt/data/duos_app/pinmux_setup.sh"`);
     const sshCode = await runSpawned(
       'ssh',
-      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'chmod +x /mnt/data/duos_app/pinmux_setup.sh && /mnt/data/duos_app/pinmux_setup.sh'],
+      [
+        ...sshOpts,
+        '-p',
+        String(target.port),
+        `${sshUser}@${target.ip}`,
+        'chmod +x /mnt/data/duos_app/pinmux_setup.sh && (chmod +x /mnt/data/duos_app/duos_vision_app.elf 2>/dev/null || true) && /mnt/data/duos_app/pinmux_setup.sh',
+      ],
       projectDir,
       push,
       30_000
@@ -1161,7 +1173,25 @@ export async function runRealDeploy(
     }
   }
 
-  push('OK', `Deployed ${appArtifacts.map((p) => path.basename(p)).join(', ')} to ${target.ip}.`);
+  // Step 4: Auto-start app cleanly (prefers installed runner + MQTT broker)
+  const startCmd =
+    'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh start; ' +
+    'elif [ -x /mnt/data/duos_app/duos_vision_app.elf ]; then ' +
+    'DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 2; ' +
+    'kill -0 "$(cat /tmp/duos_vision_app.pid 2>/dev/null)" 2>/dev/null && echo "[OK] duos_vision_app.elf started (pid=$(cat /tmp/duos_vision_app.pid))" || { echo "[ERROR] App exited early"; tail -n 15 /tmp/duos_app.log; exit 1; }; fi';
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "auto-start duos_vision_app.elf"`);
+  const startCode = await runSpawned(
+    'ssh',
+    [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, startCmd],
+    projectDir,
+    push,
+    25_000
+  );
+  if (startCode !== 0) {
+    push('WARN', `App deployed to ${target.ip}, but auto-start exited with code ${startCode}. Check /tmp/duos_app.log.`);
+  } else {
+    push('OK', `Deployed & started ${appArtifacts.map((p) => path.basename(p)).join(', ')} on ${target.ip}.`);
+  }
   return { ok: true, logs };
 }
 
@@ -1472,3 +1502,196 @@ export async function installSshKeyToBoard(params: {
   }
 }
 
+export async function installBoardRunnerAndMqtt(
+  rawBoardIp: string,
+  emitLog: (entry: ConsoleEntry) => void,
+  override?: { sshUser?: string; sshPort?: number }
+): Promise<{ ok: boolean; error?: string; status?: Record<string, unknown>; logs: ConsoleEntry[] }> {
+  const logs: ConsoleEntry[] = [];
+  const push = (level: ConsoleEntry['level'], text: string) => {
+    const entry = makeLog('build', level, text);
+    logs.push(entry);
+    emitLog(entry);
+  };
+
+  const sshUser = String(override?.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(override?.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    push('ERROR', target.error);
+    return { ok: false, error: target.error, logs };
+  }
+
+  const ctx = resolveExecContext();
+  const toolchains = await probeToolchains(ctx);
+  if (!toolchains.bigCoreGcc) {
+    const err = `Missing cross-compiler "${ctx.bigCoreGcc}" to build duos_mqttd.elf.`;
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+  if (!toolchains.ssh || !toolchains.scp) {
+    const err = 'Missing ssh/scp client on host.';
+    push('ERROR', err);
+    return { ok: false, error: err, logs };
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'duos-runner-'));
+  try {
+    const srcC = path.join(tmpDir, 'duos_mqttd.c');
+    const outElf = path.join(tmpDir, 'duos_mqttd.elf');
+    const runnerSh = path.join(tmpDir, 'runner.sh');
+    const initSh = path.join(tmpDir, 'S99duos_runner');
+
+    fs.writeFileSync(srcC, DUOS_MQTTD_SOURCE_C, { encoding: 'utf8', mode: 0o644 });
+    fs.writeFileSync(runnerSh, RUNNER_SCRIPT_SH.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o755 });
+    fs.writeFileSync(initSh, INIT_SCRIPT_SH.replace(/\r\n/g, '\n'), { encoding: 'utf8', mode: 0o755 });
+
+    const gccArgs = ['-O2', '-Wall', '-Wextra', '-march=rv64gc', toTargetPath(ctx, srcC), '-o', toTargetPath(ctx, outElf)];
+    const wrapped = wrapLinuxCommand(ctx, ctx.bigCoreGcc, gccArgs);
+    push('INFO', 'Cross-compiling zero-dependency MQTT 3.1.1 broker (duos_mqttd.elf)...');
+    push('CMD', `${wrapped.bin} ${wrapped.args.join(' ')}`);
+    const ccCode = await runSpawned(wrapped.bin, wrapped.args, tmpDir, push, 45_000);
+    if (ccCode !== 0 || !fs.existsSync(outElf)) {
+      const err = `Failed to compile duos_mqttd.elf (exit ${ccCode}).`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+    push('OK', `Built duos_mqttd.elf (${fs.statSync(outElf).size} bytes).`);
+
+    const sshOpts = [
+      '-o', 'BatchMode=yes',
+      '-o', 'ConnectTimeout=5',
+      '-o', 'StrictHostKeyChecking=accept-new',
+    ];
+
+    push('INFO', `Uploading runner & MQTT broker to ${sshUser}@${target.ip}...`);
+    const mkCode = await runSpawned(
+      'ssh',
+      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'mkdir -p /mnt/data/duos_runner /etc/init.d'],
+      tmpDir,
+      push,
+      15_000
+    );
+    if (mkCode !== 0) {
+      return { ok: false, error: `SSH mkdir failed (exit ${mkCode}).`, logs };
+    }
+
+    const scpRunner = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), outElf, runnerSh, `${sshUser}@${target.ip}:/mnt/data/duos_runner/`],
+      tmpDir,
+      push,
+      30_000
+    );
+    if (scpRunner !== 0) {
+      return { ok: false, error: `SCP runner upload failed (exit ${scpRunner}).`, logs };
+    }
+
+    const scpInit = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), initSh, `${sshUser}@${target.ip}:/etc/init.d/S99duos_runner`],
+      tmpDir,
+      push,
+      20_000
+    );
+    if (scpInit !== 0) {
+      push('WARN', `Could not write /etc/init.d/S99duos_runner (exit ${scpInit}); runner installed manually.`);
+    }
+
+    const startCmd =
+      'chmod +x /mnt/data/duos_runner/duos_mqttd.elf /mnt/data/duos_runner/runner.sh && ' +
+      '(chmod +x /etc/init.d/S99duos_runner 2>/dev/null || true) && ' +
+      '/mnt/data/duos_runner/runner.sh mqtt-stop >/dev/null 2>&1 || true; ' +
+      '/mnt/data/duos_runner/runner.sh mqtt-start && /mnt/data/duos_runner/runner.sh status';
+    const actCode = await runSpawned(
+      'ssh',
+      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, startCmd],
+      tmpDir,
+      push,
+      20_000
+    );
+    if (actCode !== 0) {
+      return { ok: false, error: `Failed to start duos_mqttd on board (exit ${actCode}).`, logs };
+    }
+
+    const statusLine = logs.map((l) => l.text).reverse().find((t) => t.trim().startsWith('{'));
+    let status: Record<string, unknown> | undefined;
+    if (statusLine) {
+      try {
+        status = JSON.parse(statusLine) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+    }
+    push('OK', `Runner & MQTT broker (:1883, no-auth) active on ${target.ip}.`);
+    return { ok: true, status, logs };
+  } catch (err) {
+    const msg = (err as Error).message;
+    push('ERROR', msg);
+    return { ok: false, error: msg, logs };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function controlBoardApp(
+  rawBoardIp: string,
+  action: 'start' | 'stop' | 'restart' | 'status',
+  override?: { sshUser?: string; sshPort?: number }
+): Promise<{ ok: boolean; action: string; output: string; status?: Record<string, unknown>; error?: string }> {
+  const sshUser = String(override?.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(override?.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, action, output: '', error: target.error };
+  }
+
+  const allowedActions = new Set(['start', 'stop', 'restart', 'status']);
+  const safeAction = allowedActions.has(action) ? action : 'status';
+  const remoteCmd =
+    safeAction === 'status'
+      ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh status; else pid="$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\' || true)"; [ -n "$pid" ] && printf \'{"app_running":true,"app_pid":%s,"mqtt_running":false,"mqtt_pid":0}\\n\' "$pid" || echo \'{"app_running":false,"app_pid":0,"mqtt_running":false,"mqtt_pid":0}\'; fi'
+      : safeAction === 'stop'
+        ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh stop; else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; rm -f /tmp/duos_vision_app.pid; echo "[OK] App stopped"; fi'
+        : safeAction === 'start'
+          ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh start; else DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 1; echo "[OK] App started"; fi'
+          : 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh restart; else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 1; echo "[OK] App restarted"; fi';
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 20_000 }
+    );
+    const out = `${stdout}${stderr ? `\n${stderr}` : ''}`.trim();
+    const statusLine = stdout.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{'));
+    let status: Record<string, unknown> | undefined;
+    if (statusLine) {
+      try {
+        status = JSON.parse(statusLine) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+    }
+    return { ok: true, action: safeAction, output: out, status };
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    return {
+      ok: false,
+      action: safeAction,
+      output: `${e.stdout || ''}${e.stderr || ''}`.trim(),
+      error: e.message || 'SSH command failed',
+    };
+  }
+}

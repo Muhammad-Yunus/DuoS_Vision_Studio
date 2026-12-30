@@ -5,6 +5,7 @@ import {
   DrcIssue,
   EditorMode,
   IonBudget,
+  LiveDetectionsPacket,
   NodeConfig,
   PinAllocation,
   ProjectBundle,
@@ -114,6 +115,9 @@ interface StudioState {
   // Console & Telemetry
   consoleLogs: ConsoleEntry[];
   telemetry: TelemetryData;
+  liveDetections: LiveDetectionsPacket | null;
+  runnerBusy: 'install' | 'start' | 'stop' | 'restart' | 'status' | null;
+  osdDesignerOpen: boolean;
 
   // Actions
   setEditorMode: (mode: EditorMode) => void;
@@ -164,6 +168,21 @@ interface StudioState {
   pushConsoleLog: (entry: ConsoleEntry) => void;
   clearConsoleLogs: () => void;
   updateTelemetry: (patch: Partial<TelemetryData>) => void;
+  setLiveDetections: (pkt: LiveDetectionsPacket | null) => void;
+  setOsdDesignerOpen: (open: boolean) => void;
+  sendLiveConfig: (patch: {
+    conf?: number;
+    iou?: number;
+    osd_mode?: 'direct_yuv' | 'mqtt_only';
+    show_bbox?: boolean;
+    show_labels?: boolean;
+    show_hud?: boolean;
+  }) => Promise<{ ok: boolean; connected?: boolean; error?: string }>;
+  connectMqttBridge: (port?: number) => Promise<{ ok: boolean; error?: string }>;
+  installRunnerService: () => Promise<{ ok: boolean; error?: string }>;
+  controlApp: (
+    action: 'start' | 'stop' | 'restart' | 'status'
+  ) => Promise<{ ok: boolean; status?: { app_running?: boolean; app_pid?: number }; error?: string }>;
   updateBoardSettings: (patch: Partial<Pick<ProjectMetadata, 'boardIp' | 'sshUser' | 'sshPort' | 'baudRate'>>) => void;
   uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; error?: string }>;
   deleteModel: (name: string) => Promise<{ ok: boolean; error?: string }>;
@@ -347,6 +366,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       ffprobe: false,
     },
   },
+  liveDetections: null,
+  runnerBusy: null,
+  osdDesignerOpen: false,
 
   setEditorMode: (mode) =>
     set((s) => ({
@@ -1027,6 +1049,130 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => ({
       telemetry: { ...s.telemetry, ...patch },
     })),
+
+  setLiveDetections: (pkt) => set({ liveDetections: pkt }),
+
+  setOsdDesignerOpen: (open) => set({ osdDesignerOpen: open }),
+
+  sendLiveConfig: async (patch) => {
+    try {
+      const resp = await fetch('/api/board/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        connected?: boolean;
+        error?: string;
+      };
+      if (!resp.ok) {
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+      return { ok: Boolean(data.ok), connected: Boolean(data.connected) };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  },
+
+  connectMqttBridge: async (port = 1883) => {
+    const s = get();
+    try {
+      const resp = await fetch('/api/board/mqtt/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ boardIp: s.project.boardIp, port }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      set((prev) => ({
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'INFO', `Connecting MQTT bridge to ${prev.project.boardIp}:${port}...`),
+        ],
+      }));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  },
+
+  installRunnerService: async () => {
+    const s = get();
+    set({ runnerBusy: 'install', consoleTab: 'build', consoleCollapsed: false });
+    try {
+      const resp = await fetch('/api/board/runner/install', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      set({ runnerBusy: null });
+      if (!resp.ok || !data.ok) {
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+      set((prev) => ({
+        telemetry: { ...prev.telemetry, runnerInstalled: true },
+      }));
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      set((prev) => ({
+        runnerBusy: null,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'ERROR', `Install runner error: ${msg}`),
+        ],
+      }));
+      return { ok: false, error: msg };
+    }
+  },
+
+  controlApp: async (action) => {
+    const s = get();
+    set({ runnerBusy: action });
+    try {
+      const resp = await fetch('/api/board/app/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+          action,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        status?: { app_running?: boolean; app_pid?: number };
+        error?: string;
+      };
+      set({ runnerBusy: null });
+      if (!resp.ok || !data.ok) {
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+      set((prev) => ({
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole(
+            'build',
+            'INFO',
+            `Board app ${action}: running=${Boolean(data.status?.app_running)}, pid=${Number(data.status?.app_pid ?? 0)}`
+          ),
+        ],
+      }));
+      return { ok: true, status: data.status };
+    } catch (err) {
+      set({ runnerBusy: null });
+      return { ok: false, error: (err as Error).message };
+    }
+  },
 
   updateBoardSettings: (patch) =>
     set((s) => {

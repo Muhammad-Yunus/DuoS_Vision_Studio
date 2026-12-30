@@ -19,14 +19,18 @@ import {
 import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
 import {
   checkBoardConnection,
+  controlBoardApp,
   detectToolchains,
   generateLocalSshKey,
   getCachedToolchains,
+  installBoardRunnerAndMqtt,
   installSshKeyToBoard,
   probeRtspEndpoint,
   runProjectBuild,
   runRealDeploy,
+  validateBoardTarget,
 } from './src/server/toolchain.ts';
+import { BoardMqttBridge } from './src/server/boardRunner.ts';
 import { askEmbeddedAssistant } from './src/server/gemini.ts';
 import {
   closeAllWebRtcSessions,
@@ -110,6 +114,30 @@ async function startServer() {
       }
     }
   };
+
+  const mqttBridge = new BoardMqttBridge({
+    onTelemetry: (data) => {
+      broadcast('telemetry', data);
+    },
+    onDetections: (data) => {
+      broadcast('detections', data);
+    },
+    onStatus: (connected, host, port) => {
+      broadcast('telemetry', { mqttConnected: connected });
+      if (host) {
+        logServer(connected ? 'INFO' : 'WARN', `MQTT bridge ${connected ? 'connected' : 'disconnected'} (${host}:${port})`);
+      }
+    },
+    onLog: (level, message) => {
+      broadcast('console', {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+        channel: 'build',
+        level: level === 'ok' ? 'OK' : level === 'error' ? 'ERROR' : level === 'warn' ? 'WARN' : 'INFO',
+        text: message,
+      });
+    },
+  });
 
   // REST API Routes
   app.get('/api/health', async (_req, res) => {
@@ -269,6 +297,12 @@ async function startServer() {
         (entry: ConsoleEntry) => broadcast('console', entry),
         { sshUser, sshPort }
       );
+      if (result.ok && boardIp) {
+        const valid = validateBoardTarget(boardIp, 1883, { allowPrivateLan: true });
+        if (valid.ok) {
+          mqttBridge.connect(valid.ip, 1883);
+        }
+      }
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -321,6 +355,95 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
     }
+  });
+
+  app.post('/api/board/runner/install', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+      };
+      const result = await installBoardRunnerAndMqtt(
+        String(boardIp || ''),
+        (entry: ConsoleEntry) => broadcast('console', entry),
+        { sshUser, sshPort }
+      );
+      if (result.ok) {
+        const valid = validateBoardTarget(String(boardIp || ''), 1883, { allowPrivateLan: true });
+        if (valid.ok) {
+          mqttBridge.connect(valid.ip, 1883);
+        }
+      }
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/app/control', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, action } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        action?: 'start' | 'stop' | 'restart' | 'status';
+      };
+      const allowed = new Set(['start', 'stop', 'restart', 'status']);
+      const safeAction = allowed.has(action ?? '') ? (action as 'start' | 'stop' | 'restart' | 'status') : 'status';
+      const result = await controlBoardApp(String(boardIp || ''), safeAction, { sshUser, sshPort });
+      if (result.ok && result.status) {
+        broadcast('telemetry', {
+          appRunning: Boolean(result.status.app_running),
+          appPid: Number(result.status.app_pid ?? 0),
+          runnerInstalled: true,
+        });
+      }
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/mqtt/connect', (req, res) => {
+    const { boardIp, port } = req.body as { boardIp?: string; port?: number };
+    const safePort = Number(port || 1883);
+    const valid = validateBoardTarget(String(boardIp || ''), safePort, { allowPrivateLan: true });
+    if (!valid.ok) {
+      res.status(400).json({ ok: false, error: valid.error });
+      return;
+    }
+    mqttBridge.connect(valid.ip, valid.port);
+    res.json({ ok: true, target: mqttBridge.getTarget() });
+  });
+
+  app.get('/api/board/mqtt/status', (_req, res) => {
+    res.json({ ok: true, ...mqttBridge.getTarget() });
+  });
+
+  app.post('/api/board/config', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const payload: Record<string, unknown> = {};
+    if (typeof body.conf === 'number' && Number.isFinite(body.conf)) {
+      payload.conf = Math.max(0.05, Math.min(0.99, Number(body.conf.toFixed(2))));
+    }
+    if (typeof body.iou === 'number' && Number.isFinite(body.iou)) {
+      payload.iou = Math.max(0.05, Math.min(0.99, Number(body.iou.toFixed(2))));
+    }
+    if (body.osd_mode === 'direct_yuv' || body.osd_mode === 'mqtt_only') {
+      payload.osd_mode = body.osd_mode;
+    }
+    if (typeof body.show_bbox === 'boolean') payload.show_bbox = body.show_bbox;
+    if (typeof body.show_labels === 'boolean') payload.show_labels = body.show_labels;
+    if (typeof body.show_hud === 'boolean') payload.show_hud = body.show_hud;
+
+    if (Object.keys(payload).length === 0) {
+      res.status(400).json({ ok: false, error: 'No valid live configuration fields provided.' });
+      return;
+    }
+
+    const published = mqttBridge.publish('duos/config/set', payload);
+    res.json({ ok: published, published, payload, connected: mqttBridge.isConnected() });
   });
 
   app.get('/api/stream/status', async (req, res) => {
@@ -426,6 +549,7 @@ async function startServer() {
   // Graceful shutdown
   const shutdown = (sig: string) => {
     logServer('INFO', `Received ${sig}, shutting down cleanly...`);
+    mqttBridge.disconnect();
     closeAllWebRtcSessions();
     wss.close();
     server.close(() => {

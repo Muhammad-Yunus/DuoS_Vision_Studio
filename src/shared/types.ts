@@ -104,6 +104,11 @@ export interface NodeConfig {
   drawFps?: boolean;
   osdPosition?: 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT';
   osdFontSize?: number;
+  osdMode?: 'direct_yuv' | 'mqtt_only';
+  osdLayers?: OsdLayer[];
+  mqttEnabled?: boolean;
+  mqttHost?: string;
+  mqttPort?: number;
   // TPU / AI
   modelPath?: string;
   quantization?: 'INT8' | 'BF16' | 'FP16';
@@ -303,6 +308,62 @@ export interface ConsoleEntry {
   text: string;
 }
 
+export type OsdLayerType = 'boxes' | 'keypoints' | 'text' | 'rect' | 'circle' | 'line';
+export type OsdBoxStyle = 'rect' | 'brackets' | 'filled';
+export type OsdRuleField = 'label' | 'score' | 'w' | 'h' | 'x' | 'y';
+export type OsdRuleOp = '=' | '!=' | '>' | '<' | '>=' | '<=' | 'contains';
+export type OsdRuleTarget = 'both' | 'box' | 'text';
+
+export interface OsdRule {
+  id: string;
+  field: OsdRuleField;
+  op: OsdRuleOp;
+  value: string;
+  target: OsdRuleTarget;
+  color: string;
+}
+
+export interface OsdLayer {
+  id: string;
+  name: string;
+  type: OsdLayerType;
+  visible: boolean;
+  color: string;
+  thickness: number;
+  fontSize: number; // 1..4 integer scale
+  boxStyle?: OsdBoxStyle;
+  showLabel?: boolean;
+  text?: string;
+  x?: number; // normalized 0..1000 or canvas pixel coordinates in 1920x1080 space
+  y?: number;
+  w?: number;
+  h?: number;
+  x2?: number;
+  y2?: number;
+  rules?: OsdRule[];
+}
+
+export interface LiveDetectionBox {
+  id?: number;
+  label: string;
+  score: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kps?: Array<{ x: number; y: number }>;
+}
+
+export interface LiveDetectionsPacket {
+  ts: number;
+  frame: number;
+  model: string;
+  fps: number;
+  srcW: number;
+  srcH: number;
+  boxes: LiveDetectionBox[];
+}
+
 export interface TelemetryData {
   connected: boolean;
   boardIp: string;
@@ -314,6 +375,20 @@ export interface TelemetryData {
   tempC: number;
   ionUsedMb: number;
   ionTotalMb: number;
+  memUsedMb?: number;
+  memTotalMb?: number;
+  uptimeSec?: number;
+  load1m?: number;
+  appRunning?: boolean;
+  appPid?: number;
+  mqttConnected?: boolean;
+  runnerInstalled?: boolean;
+  detectionsCount?: number;
+  lastTelemetryAt?: string;
+  mailboxOk?: boolean;
+  liveConf?: number;
+  liveIou?: number;
+  liveOsdMode?: 'direct_yuv' | 'mqtt_only';
   toolchains: {
     bigCoreGcc: boolean;
     littleCoreGcc: boolean;

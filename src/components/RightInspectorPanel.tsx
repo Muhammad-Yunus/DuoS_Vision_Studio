@@ -12,6 +12,10 @@ import {
 } from '@fluentui/react-icons';
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
+import { OsdDesignerModal } from './OsdDesignerModal.tsx';
+import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
+import { DEFAULT_OSD_LAYERS } from '../shared/osdDefaults.ts';
+import { Paintbrush } from 'lucide-react';
 
 const DEFAULT_PANEL_WIDTH = 320;
 const MIN_PANEL_WIDTH = 280;
@@ -142,8 +146,41 @@ function CameraPreviewTab() {
   const project = useStudioStore((s) => s.project);
   const nodes = useStudioStore((s) => s.nodes);
   const telemetry = useStudioStore((s) => s.telemetry);
+  const boardStatus = useStudioStore((s) => s.boardStatus);
+  const liveDetections = useStudioStore((s) => s.liveDetections);
   const updateNodeConfig = useStudioStore((s) => s.updateNodeConfig);
+  const sendLiveConfig = useStudioStore((s) => s.sendLiveConfig);
+  const connectMqttBridge = useStudioStore((s) => s.connectMqttBridge);
   const pushConsoleLog = useStudioStore((s) => s.pushConsoleLog);
+
+  const liveCfgTimerRef = useRef<number | null>(null);
+  const scheduleLiveConfig = useCallback(
+    (patch: {
+      conf?: number;
+      iou?: number;
+      osd_mode?: 'direct_yuv' | 'mqtt_only';
+      show_bbox?: boolean;
+      show_labels?: boolean;
+      show_hud?: boolean;
+    }) => {
+      if (liveCfgTimerRef.current !== null) {
+        window.clearTimeout(liveCfgTimerRef.current);
+      }
+      liveCfgTimerRef.current = window.setTimeout(() => {
+        liveCfgTimerRef.current = null;
+        void sendLiveConfig(patch);
+      }, 120);
+    },
+    [sendLiveConfig]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (liveCfgTimerRef.current !== null) {
+        window.clearTimeout(liveCfgTimerRef.current);
+      }
+    };
+  }, []);
 
   const rtspNode = useMemo(() => nodes.find((n) => n.data.typeId === 'rtsp_server'), [nodes]);
   const nmsNode = useMemo(() => nodes.find((n) => n.data.typeId === 'nms_postproc'), [nodes]);
@@ -186,6 +223,8 @@ function CameraPreviewTab() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const expandedVideoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const expandedOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -256,6 +295,123 @@ function CameraPreviewTab() {
       expandedVideoRef.current.play().catch(() => {});
     }
   }, [isExpanded]);
+
+  const effectiveOsdMode: 'direct_yuv' | 'mqtt_only' =
+    osdNode?.data.config.osdMode === 'mqtt_only' || telemetry.liveOsdMode === 'mqtt_only'
+      ? 'mqtt_only'
+      : 'direct_yuv';
+
+  const drawMqttOverlay = useCallback(
+    (
+      canvas: HTMLCanvasElement | null,
+      video: HTMLVideoElement | null,
+      pkt: LiveDetectionsPacket | null
+    ) => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      const rect = canvas.getBoundingClientRect();
+      const cw = Math.max(1, Math.round(rect.width));
+      const ch = Math.max(1, Math.round(rect.height));
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      ctx.clearRect(0, 0, cw, ch);
+
+      if (effectiveOsdMode !== 'mqtt_only' || !pkt || Date.now() - pkt.ts > 1500) {
+        return;
+      }
+
+      const srcW = Math.max(1, pkt.srcW || video?.videoWidth || 1920);
+      const srcH = Math.max(1, pkt.srcH || video?.videoHeight || 1080);
+
+      // Compute object-contain display rectangle inside canvas
+      const srcAspect = srcW / srcH;
+      const dstAspect = cw / ch;
+      let drawW = cw;
+      let drawH = ch;
+      let offX = 0;
+      let offY = 0;
+      if (srcAspect > dstAspect) {
+        drawH = cw / srcAspect;
+        offY = (ch - drawH) / 2;
+      } else {
+        drawW = ch * srcAspect;
+        offX = (cw - drawW) / 2;
+      }
+      const scaleX = drawW / srcW;
+      const scaleY = drawH / srcH;
+
+      const layers = (osdNode?.data.config.osdLayers as OsdLayer[] | undefined) ?? DEFAULT_OSD_LAYERS;
+      const boxLayer = layers.find((l) => l.type === 'boxes' && l.visible !== false);
+      const color = boxLayer?.color || '#00FF88';
+      const boxStyle = boxLayer?.boxStyle || 'brackets';
+      const showLbl = boxLayer?.showLabel !== false && osdNode?.data.config.drawLabels !== false;
+      const lineW = Math.max(1.5, Math.min(4, ((boxLayer?.thickness || 4) / 2)));
+
+      if (showBbox) {
+        for (const box of pkt.boxes) {
+          const x = offX + box.x * scaleX;
+          const y = offY + box.y * scaleY;
+          const w = box.w * scaleX;
+          const h = box.h * scaleY;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lineW;
+          if (boxStyle === 'filled') {
+            ctx.fillStyle = `${color}28`;
+            ctx.fillRect(x, y, w, h);
+            ctx.strokeRect(x, y, w, h);
+          } else if (boxStyle === 'rect') {
+            ctx.strokeRect(x, y, w, h);
+          } else {
+            const arm = Math.max(8, Math.min(28, Math.min(w, h) * 0.25));
+            ctx.beginPath();
+            ctx.moveTo(x, y + arm); ctx.lineTo(x, y); ctx.lineTo(x + arm, y);
+            ctx.moveTo(x + w - arm, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + arm);
+            ctx.moveTo(x, y + h - arm); ctx.lineTo(x, y + h); ctx.lineTo(x + arm, y + h);
+            ctx.moveTo(x + w - arm, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - arm);
+            ctx.stroke();
+          }
+          if (showLbl) {
+            const text = `${box.label || 'face'} ${Math.round(box.score * 100)}%`;
+            ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+            const tw = ctx.measureText(text).width;
+            const ty = Math.max(14, y - 4);
+            ctx.fillStyle = 'rgba(15,23,42,0.78)';
+            ctx.fillRect(x, ty - 11, tw + 8, 14);
+            ctx.fillStyle = color;
+            ctx.fillText(text, x + 4, ty);
+          }
+        }
+      }
+      if (showFpsHud) {
+        const hud = `FPS:${pkt.fps || liveFps || 0} DET:${pkt.boxes.length}`;
+        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+        const hw = ctx.measureText(hud).width;
+        ctx.fillStyle = 'rgba(15,23,42,0.75)';
+        ctx.fillRect(offX + 6, offY + 6, hw + 10, 16);
+        ctx.fillStyle = '#34D399';
+        ctx.fillText(hud, offX + 11, offY + 18);
+      }
+    },
+    [effectiveOsdMode, liveFps, osdNode, showBbox, showFpsHud]
+  );
+
+  useEffect(() => {
+    drawMqttOverlay(overlayCanvasRef.current, videoRef.current, liveDetections);
+    if (isExpanded) {
+      drawMqttOverlay(expandedOverlayCanvasRef.current, expandedVideoRef.current, liveDetections);
+    }
+    if (!liveDetections || effectiveOsdMode !== 'mqtt_only') return;
+    const clearTimer = window.setTimeout(() => {
+      drawMqttOverlay(overlayCanvasRef.current, videoRef.current, liveDetections);
+      if (isExpanded) {
+        drawMqttOverlay(expandedOverlayCanvasRef.current, expandedVideoRef.current, liveDetections);
+      }
+    }, 1600);
+    return () => window.clearTimeout(clearTimer);
+  }, [liveDetections, effectiveOsdMode, isExpanded, drawMqttOverlay]);
 
   // Measure real decoded FPS from the active <video> element
   useEffect(() => {
@@ -665,6 +821,10 @@ function CameraPreviewTab() {
               hasVideoFrame ? 'opacity-100' : 'opacity-0'
             }`}
           />
+          <canvas
+            ref={overlayCanvasRef}
+            className="absolute inset-0 w-full h-full pointer-events-none z-10"
+          />
           {!hasVideoFrame && (
             <div className="relative z-10 flex flex-col items-center justify-center text-slate-500 gap-1.5 px-3 text-center">
               <CameraOffRegular className="w-7 h-7 text-slate-600" />
@@ -740,22 +900,39 @@ function CameraPreviewTab() {
                 <DismissRegular className="w-4 h-4" />
               </button>
             </div>
-            <video
-              ref={expandedVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className="w-full max-h-[80vh] object-contain bg-black"
-            />
+            <div className="relative bg-black flex items-center justify-center">
+              <video
+                ref={expandedVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className="w-full max-h-[80vh] object-contain bg-black"
+              />
+              <canvas
+                ref={expandedOverlayCanvasRef}
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              />
+            </div>
           </div>
         </div>
       )}
 
-      {/* Pipeline Parameters synced directly to NMS/TPU/OSD schematic nodes */}
+      {/* Pipeline Parameters synced directly to NMS/TPU/OSD schematic nodes + live MQTT */}
       <div className="border border-slate-200 rounded-md p-3 space-y-3 bg-white">
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[13px] font-semibold text-[#0F172A]">Pipeline Parameters</h3>
-          <span className="text-[9.5px] font-mono text-slate-400">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h3 className="text-[13px] font-semibold text-[#0F172A] truncate">Pipeline Parameters</h3>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide shrink-0 ${
+                telemetry.mqttConnected
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-slate-100 text-slate-500 border border-slate-200'
+              }`}
+            >
+              {telemetry.mqttConnected ? 'MQTT Live' : 'Build-time'}
+            </span>
+          </div>
+          <span className="text-[9.5px] font-mono text-slate-400 shrink-0">
             {targetThresholdNode ? targetThresholdNode.data.instanceName : 'No TPU/NMS'}
           </span>
         </div>
@@ -774,10 +951,10 @@ function CameraPreviewTab() {
             disabled={!targetThresholdNode}
             value={Math.max(10, Math.min(95, confidencePct))}
             onChange={(e) => {
+              const conf = Number((Number(e.target.value) / 100).toFixed(2));
               if (targetThresholdNode) {
-                updateNodeConfig(targetThresholdNode.id, {
-                  confidence: Number((Number(e.target.value) / 100).toFixed(2)),
-                });
+                updateNodeConfig(targetThresholdNode.id, { confidence: conf });
+                scheduleLiveConfig({ conf });
               }
             }}
             className="w-full milkv-slider disabled:cursor-not-allowed"
@@ -804,10 +981,10 @@ function CameraPreviewTab() {
             disabled={!targetThresholdNode}
             value={Math.max(10, Math.min(90, iouPct))}
             onChange={(e) => {
+              const iou = Number((Number(e.target.value) / 100).toFixed(2));
               if (targetThresholdNode) {
-                updateNodeConfig(targetThresholdNode.id, {
-                  iouThreshold: Number((Number(e.target.value) / 100).toFixed(2)),
-                });
+                updateNodeConfig(targetThresholdNode.id, { iouThreshold: iou });
+                scheduleLiveConfig({ iou });
               }
             }}
             className="w-full milkv-slider disabled:cursor-not-allowed"
@@ -825,24 +1002,123 @@ function CameraPreviewTab() {
             label={`Bounding Box${osdNode ? '' : ' (no OSD node)'}`}
             checked={showBbox}
             disabled={!osdNode}
-            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showBbox: v, drawBoxes: v })}
+            onChange={(v) => {
+              if (osdNode) {
+                updateNodeConfig(osdNode.id, { showBbox: v, drawBoxes: v });
+                void sendLiveConfig({ show_bbox: v });
+              }
+            }}
           />
           <CheckToggle
             label={`FPS / Latency HUD${osdNode ? '' : ' (no OSD node)'}`}
             checked={showFpsHud}
             disabled={!osdNode}
-            onChange={(v) => osdNode && updateNodeConfig(osdNode.id, { showFpsHud: v, drawFps: v })}
+            onChange={(v) => {
+              if (osdNode) {
+                updateNodeConfig(osdNode.id, { showFpsHud: v, drawFps: v });
+                void sendLiveConfig({ show_hud: v });
+              }
+            }}
           />
         </div>
       </div>
 
       {/* Live Resource Monitor Card */}
       <div className="border border-slate-200 rounded-md p-3 space-y-2.5 bg-white">
-        <h3 className="text-[13px] font-semibold text-[#0F172A]">Live Resource Monitor</h3>
-        <ResourceBar label="CPU" sub="Big Core" pct={telemetry.cpuBigCorePct} connected={telemetry.connected} />
-        <ResourceBar label="TPU" sub="" pct={telemetry.tpuPct} connected={telemetry.connected} />
-        <ResourceBar label="FreeRTOS" sub="" pct={telemetry.freertosPct} connected={telemetry.connected} />
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-[#0F172A]">Live Resource Monitor</h3>
+          {boardStatus.reachable && !telemetry.mqttConnected && (
+            <button
+              type="button"
+              onClick={() => void connectMqttBridge(1883)}
+              className="text-[10px] font-semibold text-[#107C41] hover:underline whitespace-nowrap"
+            >
+              Connect MQTT
+            </button>
+          )}
+        </div>
+        {(() => {
+          const active = Boolean(telemetry.mqttConnected || telemetry.connected);
+          const upSec = Number(telemetry.uptimeSec ?? 0);
+          const upStr =
+            upSec > 0
+              ? upSec >= 3600
+                ? `${Math.floor(upSec / 3600)}h ${Math.floor((upSec % 3600) / 60)}m`
+                : `${Math.floor(upSec / 60)}m ${upSec % 60}s`
+              : '--';
+          return (
+            <>
+              <ResourceBar label="CPU" sub="Big Core" pct={telemetry.cpuBigCorePct} connected={active} />
+              <ResourceBar label="TPU" sub="Duty" pct={telemetry.tpuPct} connected={active} />
+              <div className="grid grid-cols-[62px_1fr_auto] items-center gap-2 text-[11.5px]">
+                <div className="leading-tight">
+                  <div className="font-medium text-slate-800">FreeRTOS</div>
+                  <div className="text-[9.5px] text-slate-400">Mailbox</div>
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {active ? (telemetry.mailboxOk ? 'IPC device open' : 'Unavailable') : 'Offline'}
+                </div>
+                <span
+                  className={`font-mono font-semibold text-[10px] px-1.5 py-0.5 rounded border ${
+                    active && telemetry.mailboxOk
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-slate-100 text-slate-500 border-slate-200'
+                  }`}
+                >
+                  {active ? (telemetry.mailboxOk ? 'OK' : 'N/A') : '--'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-100 text-[10.5px]">
+                <StatCell
+                  label="RAM"
+                  value={
+                    active && telemetry.memTotalMb
+                      ? `${telemetry.memUsedMb ?? 0}/${telemetry.memTotalMb} MB`
+                      : '--'
+                  }
+                />
+                <StatCell
+                  label="Temp"
+                  value={active && telemetry.tempC > 0 ? `${telemetry.tempC.toFixed(1)} °C` : '--'}
+                />
+                <StatCell label="Uptime" value={active ? upStr : '--'} />
+                <StatCell
+                  label="Load 1m"
+                  value={active && telemetry.load1m !== undefined ? telemetry.load1m.toFixed(2) : '--'}
+                />
+                <StatCell
+                  label="App PID"
+                  value={
+                    telemetry.appRunning
+                      ? `${telemetry.appPid || 'Running'}`
+                      : active
+                        ? 'Stopped'
+                        : '--'
+                  }
+                />
+                <StatCell
+                  label="Infer / Det"
+                  value={
+                    active
+                      ? `${telemetry.inferenceMs || 0}ms · ${telemetry.detectionsCount ?? 0}`
+                      : '--'
+                  }
+                />
+              </div>
+            </>
+          );
+        })()}
       </div>
+    </div>
+  );
+}
+
+function StatCell({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="px-2 py-1 rounded bg-slate-50 border border-slate-100 flex items-center justify-between gap-1">
+      <span className="text-slate-500">{label}</span>
+      <span className="font-mono font-semibold text-slate-800 tabular-nums truncate">{value}</span>
     </div>
   );
 }
@@ -915,6 +1191,9 @@ function NodePropertiesTab() {
   const updateNodeConfig = useStudioStore((s) => s.updateNodeConfig);
   const renameNodeInstance = useStudioStore((s) => s.renameNodeInstance);
   const deleteNode = useStudioStore((s) => s.deleteNode);
+  const sendLiveConfig = useStudioStore((s) => s.sendLiveConfig);
+  const osdDesignerOpen = useStudioStore((s) => s.osdDesignerOpen);
+  const setOsdDesignerOpen = useStudioStore((s) => s.setOsdDesignerOpen);
 
   const node = nodes.find((n) => n.id === selectedNodeId);
   if (!node) {
@@ -1276,6 +1555,28 @@ function NodePropertiesTab() {
       {node.data.typeId === 'osd_overlay' && (
         <>
           <SectionTitle label="OSD / Region Overlay" />
+          <button
+            type="button"
+            onClick={() => setOsdDesignerOpen(true)}
+            className="w-full h-8 px-3 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <Paintbrush className="w-3.5 h-3.5 text-amber-600" />
+            <span>Open Overlay Designer</span>
+          </button>
+          <Field label="On-Board Render Mode">
+            <select
+              value={cfg.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv'}
+              onChange={(e) => {
+                const mode = e.target.value === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv';
+                updateNodeConfig(node.id, { osdMode: mode });
+                void sendLiveConfig({ osd_mode: mode });
+              }}
+              className={SELECT_CLS}
+            >
+              <option value="direct_yuv">Direct YUV NV21 (On-Board)</option>
+              <option value="mqtt_only">Clean Stream + MQTT Web Canvas</option>
+            </select>
+          </Field>
           <Field label="Overlay Pixel Format">
             <select
               value={String(cfg.pixelFormat ?? 'ARGB_1555')}
@@ -1321,19 +1622,39 @@ function NodePropertiesTab() {
             <CheckToggle
               label="Draw Bounding Boxes"
               checked={cfg.showBbox !== false && cfg.drawBoxes !== false}
-              onChange={(v) => updateNodeConfig(node.id, { showBbox: v, drawBoxes: v })}
+              onChange={(v) => {
+                updateNodeConfig(node.id, { showBbox: v, drawBoxes: v });
+                void sendLiveConfig({ show_bbox: v });
+              }}
             />
             <CheckToggle
               label="Draw Class Labels & Score"
               checked={cfg.drawLabels !== false}
-              onChange={(v) => updateNodeConfig(node.id, { drawLabels: v })}
+              onChange={(v) => {
+                updateNodeConfig(node.id, { drawLabels: v });
+                void sendLiveConfig({ show_labels: v });
+              }}
             />
             <CheckToggle
               label="Draw FPS / Latency HUD"
               checked={cfg.showFpsHud !== false && cfg.drawFps !== false}
-              onChange={(v) => updateNodeConfig(node.id, { showFpsHud: v, drawFps: v })}
+              onChange={(v) => {
+                updateNodeConfig(node.id, { showFpsHud: v, drawFps: v });
+                void sendLiveConfig({ show_hud: v });
+              }}
             />
           </div>
+          <OsdDesignerModal
+            open={osdDesignerOpen}
+            initialLayers={cfg.osdLayers as OsdLayer[] | undefined}
+            initialMode={cfg.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv'}
+            onClose={() => setOsdDesignerOpen(false)}
+            onSave={(layers, mode) => {
+              updateNodeConfig(node.id, { osdLayers: layers, osdMode: mode });
+              void sendLiveConfig({ osd_mode: mode });
+              setOsdDesignerOpen(false);
+            }}
+          />
         </>
       )}
 

@@ -373,6 +373,19 @@ export function BottomConsole() {
             ref={scrollRef}
             className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-[1.6] bg-white"
           >
+            {consoleTab === 'uart' && (
+              <div className="mb-2 px-2.5 py-1.5 rounded border border-sky-200 bg-sky-50 text-sky-900 text-[10.5px] font-sans leading-snug flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <InfoRegular className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                <span>
+                  Port <strong>USB-C onboard</strong> adalah jaringan <strong>USB RNDIS (192.168.42.1)</strong>, bukan serial UART.
+                  Untuk konsol Linux Buildroot, sambungkan adapter <strong>USB-to-TTL</strong> eksternal ke pin:{' '}
+                  <code className="font-mono bg-white px-1 rounded border border-sky-200">J4-39 (UART0_TX)</code>,{' '}
+                  <code className="font-mono bg-white px-1 rounded border border-sky-200">J4-40 (UART0_RX)</code>,{' '}
+                  <code className="font-mono bg-white px-1 rounded border border-sky-200">J4-38 (GND)</code>{' '}
+                  @ <strong>115200 8N1</strong>.
+                </span>
+              </div>
+            )}
             {consoleTab === 'problems' ? (
               drcIssues.length === 0 ? (
                 <div className="text-[#107C41] py-1">
@@ -413,7 +426,7 @@ export function BottomConsole() {
             ) : visibleLogs.length === 0 ? (
               <div className="text-slate-400 py-1">
                 {consoleTab === 'uart'
-                  ? 'UART disconnected. Click "Connect Serial" to attach a USB-to-TTL adapter via Web Serial API.'
+                  ? 'UART disconnected. Click "Connect Serial" to attach your USB-to-TTL adapter via Web Serial API.'
                   : 'No build logs yet. Click "Build" to run real toolchain checks and compilation.'}
               </div>
             ) : (

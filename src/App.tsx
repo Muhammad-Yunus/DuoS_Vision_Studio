@@ -30,6 +30,7 @@ export default function App() {
   const checkBoardStatus = useStudioStore((s) => s.checkBoardStatus);
   const pushConsoleLog = useStudioStore((s) => s.pushConsoleLog);
   const updateTelemetry = useStudioStore((s) => s.updateTelemetry);
+  const setLiveDetections = useStudioStore((s) => s.setLiveDetections);
   const setBackendError = useStudioStore((s) => s.setBackendError);
 
   // Hydrate default project from backend SQLite/folder store with explicit error reporting
@@ -98,6 +99,8 @@ export default function App() {
               pushConsoleLog(msg.payload);
             } else if (msg.type === 'telemetry' && msg.payload) {
               updateTelemetry(msg.payload);
+            } else if (msg.type === 'detections' && msg.payload) {
+              setLiveDetections(msg.payload);
             } else if (msg.type === 'connected' && msg.payload?.toolchains) {
               updateTelemetry({ toolchains: msg.payload.toolchains });
             }
@@ -128,7 +131,7 @@ export default function App() {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, [pushConsoleLog, updateTelemetry, setBackendError]);
+  }, [pushConsoleLog, updateTelemetry, setLiveDetections, setBackendError]);
 
   return (
     <FluentProvider theme={milkvLightTheme} className="h-full w-full">

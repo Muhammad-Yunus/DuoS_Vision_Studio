@@ -49,6 +49,8 @@ export function TopToolbar() {
   const sshUser = useStudioStore((s) => s.project.sshUser);
   const sshPort = useStudioStore((s) => s.project.sshPort);
   const boardStatus = useStudioStore((s) => s.boardStatus);
+  const telemetry = useStudioStore((s) => s.telemetry);
+  const runnerBusy = useStudioStore((s) => s.runnerBusy);
   const dirty = useStudioStore((s) => s.dirty);
   const saving = useStudioStore((s) => s.saving);
   const isBuilding = useStudioStore((s) => s.isBuilding);
@@ -68,6 +70,9 @@ export function TopToolbar() {
   const saveProjectToServer = useStudioStore((s) => s.saveProjectToServer);
   const buildProject = useStudioStore((s) => s.buildProject);
   const deployProject = useStudioStore((s) => s.deployProject);
+  const installRunnerService = useStudioStore((s) => s.installRunnerService);
+  const controlApp = useStudioStore((s) => s.controlApp);
+  const connectMqttBridge = useStudioStore((s) => s.connectMqttBridge);
   const updateBoardSettings = useStudioStore((s) => s.updateBoardSettings);
   const checkBoardStatus = useStudioStore((s) => s.checkBoardStatus);
   const applyBoardCheckResult = useStudioStore((s) => s.applyBoardCheckResult);
@@ -843,7 +848,90 @@ export function TopToolbar() {
                             : 'Waiting'
                       }
                     />
+                    <StatusCheckRow
+                      ok={Boolean(telemetry.mqttConnected)}
+                      label="MQTT Bridge (:1883)"
+                      detail={telemetry.mqttConnected ? 'Connected' : 'Offline'}
+                    />
+                    <StatusCheckRow
+                      ok={Boolean(telemetry.appRunning)}
+                      label="Vision App PID"
+                      detail={
+                        telemetry.appRunning
+                          ? `Running${telemetry.appPid ? ` (pid=${telemetry.appPid})` : ''}`
+                          : 'Stopped'
+                      }
+                    />
                   </div>
+
+                  {/* Runner & MQTT Service controls */}
+                  {boardStatus.sshOk && (
+                    <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-semibold text-slate-800">
+                          Runner &amp; MQTT Service
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setDeviceNotice(null);
+                            const r = await connectMqttBridge(1883);
+                            setDeviceNotice(
+                              r.ok
+                                ? { kind: 'ok', text: 'MQTT bridge connect requested (:1883).' }
+                                : { kind: 'err', text: r.error || 'MQTT connect failed.' }
+                            );
+                          }}
+                          className="text-[10px] font-medium text-[#107C41] hover:underline"
+                        >
+                          Reconnect MQTT
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={runnerBusy !== null}
+                        onClick={async () => {
+                          setDeviceNotice(null);
+                          const r = await installRunnerService();
+                          setDeviceNotice(
+                            r.ok
+                              ? { kind: 'ok', text: 'Runner & duos_mqttd (:1883) terpasang & aktif.' }
+                              : { kind: 'err', text: r.error || 'Gagal memasang runner.' }
+                          );
+                        }}
+                        className="w-full h-7 px-2.5 text-[11px] font-semibold bg-[#0F172A] hover:bg-slate-800 disabled:opacity-55 text-white rounded flex items-center justify-center gap-1.5"
+                      >
+                        <PlugConnectedRegular className="w-3.5 h-3.5" />
+                        <span>
+                          {runnerBusy === 'install' ? 'Installing Runner & MQTT...' : 'Install Runner & MQTT'}
+                        </span>
+                      </button>
+                      <div className="grid grid-cols-4 gap-1">
+                        {(['start', 'stop', 'restart', 'status'] as const).map((act) => (
+                          <button
+                            key={act}
+                            type="button"
+                            disabled={runnerBusy !== null}
+                            onClick={async () => {
+                              setDeviceNotice(null);
+                              const r = await controlApp(act);
+                              if (r.ok) {
+                                setDeviceNotice({
+                                  kind: 'ok',
+                                  text: `${act.toUpperCase()}: ${r.status?.app_running ? `running (pid=${r.status.app_pid ?? 0})` : 'stopped'}`,
+                                });
+                              } else {
+                                setDeviceNotice({ kind: 'err', text: r.error || `${act} failed` });
+                              }
+                            }}
+                            className="h-6 text-[10px] font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 capitalize text-slate-700"
+                          >
+                            {runnerBusy === act ? '...' : act === 'status' ? 'Sync' : act}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Generate SSH Key helper */}
                   {!boardStatus.hasLocalKey && (

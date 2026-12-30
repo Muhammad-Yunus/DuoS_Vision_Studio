@@ -332,9 +332,8 @@ const defaultNodes: StudioNode[] = [
   createNodeFromTemplate('isp_proc', 'ISP_0', pos(C2, R0)),
   createNodeFromTemplate('vpss_proc', 'VPSS_0', pos(C3, R0)),
 
-  // Row 1: TPU_0 -> NMS_0 -> OSD_0
-  createNodeFromTemplate('tpu_model', 'TPU_0', pos(C1, R1)),
-  createNodeFromTemplate('nms_postproc', 'NMS_0', pos(C2, R1)),
+  // Row 1: SCRFD_0 -> OSD_0
+  createNodeFromTemplate('scrfd_detector', 'SCRFD_0', pos(C1, R1)),
   createNodeFromTemplate('osd_overlay', 'OSD_0', pos(C3, R1)),
 
   // Row 2: VENC_0 -> RTSP_0
@@ -352,15 +351,14 @@ const defaultEdges: StudioEdge[] = [
   edge('e-vi-isp', 'VI_0', 'vi_out', 'ISP_0', 'vi_in', 'VI_FRAME', 'HW_BIND', 'HW Bind'),
   edge('e-isp-vpss', 'ISP_0', 'isp_out', 'VPSS_0', 'isp_in', 'ISP_YUV', 'HW_BIND', 'HW Bind'),
 
-  edge('e-vpss-tpu', 'VPSS_0', 'chn0_rgb', 'TPU_0', 'img_in', 'VPSS_CHN', 'DMA_PULL', 'DMA 640²'),
+  edge('e-vpss-scrfd', 'VPSS_0', 'chn0_rgb', 'SCRFD_0', 'img_in', 'VPSS_CHN', 'DMA_PULL', 'DMA 640²'),
   edge('e-vpss-osd', 'VPSS_0', 'chn1_nv21', 'OSD_0', 'video_in', 'VPSS_CHN', 'HW_BIND', 'NV21 1080p'),
 
-  edge('e-tpu-nms', 'TPU_0', 'tensor_out', 'NMS_0', 'tensor_in', 'TPU_TENSOR', 'DMA_PULL', 'Tensor'),
-  edge('e-nms-osd', 'NMS_0', 'boxes_out', 'OSD_0', 'overlay_in', 'BBOX_DATA', 'DMA_PULL', 'Boxes'),
+  edge('e-scrfd-osd', 'SCRFD_0', 'boxes_out', 'OSD_0', 'overlay_in', 'BBOX_DATA', 'DMA_PULL', 'Faces'),
   edge('e-osd-venc', 'OSD_0', 'video_out', 'VENC_0', 'venc_in', 'BITSTREAM', 'HW_BIND', 'RGN Frame'),
   edge('e-venc-rtsp', 'VENC_0', 'h264_out', 'RTSP_0', 'stream_in', 'BITSTREAM', 'HW_BIND', 'H.264'),
 
-  edge('e-nms-ipc', 'NMS_0', 'target_out', 'IPC_Bridge_0', 'ipc_in', 'IPC_MSG', 'IPC_QUEUE', 'Target'),
+  edge('e-scrfd-ipc', 'SCRFD_0', 'target_out', 'IPC_Bridge_0', 'ipc_in', 'IPC_MSG', 'IPC_QUEUE', 'Target'),
   edge('e-ipc-task', 'IPC_Bridge_0', 'ipc_out', 'Task_LC_0', 'cmd_in', 'IPC_MSG', 'IPC_QUEUE', 'CMDQU'),
   edge('e-task-pwm', 'Task_LC_0', 'hw_out', 'PWM_0', 'pwm_in', 'HW_SIGNAL', 'BUS_WIRE', 'PWM_4'),
 ];
@@ -668,7 +666,7 @@ export const STUDIO_PRESETS: PresetDefinition[] = [
     id: 'ov5647-ai-rtsp-pwm',
     name: 'OV5647 AI + RTSP + FreeRTOS PWM',
     level: 'advance',
-    description: 'Default dual-core vision pipeline: OV5647 → VI → ISP → VPSS → TPU/NMS → OSD → H.264 RTSP with Mailbox IPC to FreeRTOS PWM.',
+    description: 'Default dual-core vision pipeline: OV5647 → VI → ISP → VPSS → SCRFD Face → OSD → H.264 RTSP with Mailbox IPC to FreeRTOS PWM.',
     nodes: defaultNodes,
     edges: defaultEdges,
   },

@@ -181,27 +181,27 @@
       }
     },
     {
-      "id": "TPU_0",
+      "id": "SCRFD_0",
       "type": "schematic",
       "position": {
         "x": 304,
         "y": 240
       },
       "data": {
-        "typeId": "tpu_model",
-        "instanceName": "TPU_0",
-        "title": "TPU Model (.cvimodel)",
+        "typeId": "scrfd_detector",
+        "instanceName": "SCRFD_0",
+        "title": "SCRFD Face Detector",
         "category": "tpu_ai",
         "domain": "big_core",
         "headerBg": "#EDE9FE",
         "headerText": "#5B21B6",
         "borderColor": "#7C3AED",
         "bodyTint": "#FCFAFF",
-        "symbol": "tpu",
+        "symbol": "scrfd",
         "inputs": [
           {
             "id": "img_in",
-            "label": "Img",
+            "label": "Img In",
             "direction": "input",
             "busType": "VPSS_CHN",
             "transferHint": "DMA_PULL"
@@ -209,51 +209,8 @@
         ],
         "outputs": [
           {
-            "id": "tensor_out",
-            "label": "Out",
-            "direction": "output",
-            "busType": "TPU_TENSOR",
-            "transferHint": "DMA_PULL"
-          }
-        ],
-        "config": {
-          "modelPath": "/mnt/data/models/yolov8n_int8.cvimodel",
-          "quantization": "INT8",
-          "inputSize": "640x640"
-        },
-        "ionMb": 24
-      }
-    },
-    {
-      "id": "NMS_0",
-      "type": "schematic",
-      "position": {
-        "x": 560,
-        "y": 240
-      },
-      "data": {
-        "typeId": "nms_postproc",
-        "instanceName": "NMS_0",
-        "title": "Postprocess / NMS",
-        "category": "tpu_ai",
-        "domain": "big_core",
-        "headerBg": "#FAE8FF",
-        "headerText": "#86198F",
-        "borderColor": "#C026D3",
-        "bodyTint": "#FEF8FF",
-        "symbol": "nms",
-        "inputs": [
-          {
-            "id": "tensor_in",
-            "label": "In",
-            "direction": "input",
-            "busType": "TPU_TENSOR"
-          }
-        ],
-        "outputs": [
-          {
             "id": "boxes_out",
-            "label": "Boxes Out",
+            "label": "Faces Out",
             "direction": "output",
             "busType": "BBOX_DATA"
           },
@@ -266,11 +223,13 @@
           }
         ],
         "config": {
-          "confidence": 0.65,
-          "iouThreshold": 0.45,
-          "classes": "person, laptop, pcb, cup"
+          "modelPath": "/mnt/data/models/scrfd_768_432_int8_1x.cvimodel",
+          "quantization": "INT8",
+          "inputSize": "768x432",
+          "confidence": 0.5,
+          "iouThreshold": 0.45
         },
-        "ionMb": 0
+        "ionMb": 20
       }
     },
     {
@@ -596,10 +555,10 @@
       }
     },
     {
-      "id": "e-vpss-tpu",
+      "id": "e-vpss-scrfd",
       "source": "VPSS_0",
       "sourceHandle": "chn0_rgb",
-      "target": "TPU_0",
+      "target": "SCRFD_0",
       "targetHandle": "img_in",
       "type": "manhattan",
       "data": {
@@ -622,21 +581,8 @@
       }
     },
     {
-      "id": "e-tpu-nms",
-      "source": "TPU_0",
-      "sourceHandle": "tensor_out",
-      "target": "NMS_0",
-      "targetHandle": "tensor_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "TPU_TENSOR",
-        "transferMode": "DMA_PULL",
-        "label": "Tensor"
-      }
-    },
-    {
-      "id": "e-nms-osd",
-      "source": "NMS_0",
+      "id": "e-scrfd-osd",
+      "source": "SCRFD_0",
       "sourceHandle": "boxes_out",
       "target": "OSD_0",
       "targetHandle": "overlay_in",
@@ -644,7 +590,7 @@
       "data": {
         "busType": "BBOX_DATA",
         "transferMode": "DMA_PULL",
-        "label": "Boxes"
+        "label": "Faces"
       }
     },
     {
@@ -674,8 +620,8 @@
       }
     },
     {
-      "id": "e-nms-ipc",
-      "source": "NMS_0",
+      "id": "e-scrfd-ipc",
+      "source": "SCRFD_0",
       "sourceHandle": "target_out",
       "target": "IPC_Bridge_0",
       "targetHandle": "ipc_in",

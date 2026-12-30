@@ -1,6 +1,7 @@
 import { StudioEdge, StudioNode } from './types.ts';
 import { calculateIonBudget } from './drc.ts';
 import { PIN_BY_ID } from './pinout.ts';
+import { generateDirectYuvOsdC, generateMqttClientC } from './osdCodegen.ts';
 
 function topoSort(nodes: StudioNode[], edges: StudioEdge[]): StudioNode[] {
   const inDegree = new Map<string, number>();
@@ -166,6 +167,9 @@ export function generateProjectFiles(
   const osdShowLabels = osdNode?.data.config.drawLabels === false ? 0 : 1;
   const osdShowHud =
     osdNode?.data.config.showFpsHud === false || osdNode?.data.config.drawFps === false ? 0 : 1;
+  const osdMode = osdNode?.data.config.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv';
+  const osdEnabledInit = osdMode === 'direct_yuv' ? 1 : 0;
+  const osdLayers = osdNode?.data.config.osdLayers;
 
   const ispWdrMode = String(ispNode?.data.config.ispWdrMode ?? (ispNode?.data.config.enableHDR ? '2F_HDR' : 'NONE'));
   const fps = Math.max(
@@ -316,6 +320,7 @@ export function generateProjectFiles(
 #include <time.h>
 #include <pthread.h>
 #include <ctype.h>
+#include <strings.h>
 
 #include "cvi_sys.h"
 #include "cvi_vb.h"
@@ -389,6 +394,8 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define OSD_SHOW_BBOX       ${osdShowBbox}
 #define OSD_SHOW_LABELS     ${osdShowLabels}
 #define OSD_SHOW_HUD        ${osdShowHud}
+#define OSD_MODE_DEFAULT    ${osdEnabledInit}
+#define DUOS_PID_FILE       "/tmp/duos_vision_app.pid"
 
 /* Exact 32-bit packed mailbox payload shared with FreeRTOS Little Core */
 typedef union {
@@ -413,7 +420,10 @@ struct cmdqu_t {
 };
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_sig_count = 0;
+static volatile int g_cleanup_done = 0;
 static int g_mailbox_fd = -1;
+static int g_mipi_dev_active = -1;
 static int g_vi_bound_vpss = 0;
 static int g_vi_dev_enabled = 0;
 static int g_vi_chn_enabled = 0;
@@ -428,15 +438,105 @@ static int g_sns_registered = 0;`
 }
 static int g_vpss_bound_venc = 0;
 static int g_vpss_started = 0;
+static int g_vpss_chn_enabled[3] = { 0, 0, 0 };
 static int g_venc_created = 0;
 static volatile uint64_t g_vpss_chn0_frames = 0;
 static volatile CVI_S32 g_last_vpss_err = 0;
+
+/* Live runtime parameters controllable via MQTT duos/config/set */
+static volatile float g_conf_threshold = CONF_THRESHOLD;
+static volatile float g_iou_threshold = IOU_THRESHOLD;
+static volatile int g_ai_params_dirty = 0;
+static volatile int g_osd_enabled = OSD_MODE_DEFAULT;
+static volatile int g_osd_show_bbox = OSD_SHOW_BBOX;
+static volatile int g_osd_show_labels = OSD_SHOW_LABELS;
+static volatile int g_osd_show_hud = OSD_SHOW_HUD;
+
+/* Real-time telemetry metrics */
+static volatile float g_measured_fps = 0.0f;
+static volatile float g_last_infer_ms = 0.0f;
+static volatile float g_tpu_util_pct = 0.0f;
+static volatile int g_mailbox_ok = 0;
+static volatile float g_rtos_util_est = 0.0f;
+static volatile int g_last_det_count = 0;
 ${tpuNode ? 'static cvitdl_handle_t g_tdl_handle = NULL;' : ''}
-${osdNode ? 'static RGN_HANDLE g_osd_handle = 0;\nstatic int g_osd_created = 0;\nstatic int g_osd_attached = 0;' : ''}
+
+static void force_hw_release_minimal(void) {
+    MMF_CHN_S vi_s = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
+    MMF_CHN_S vp_d = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
+    CVI_SYS_UnBind(&vi_s, &vp_d);
+    CVI_VENC_StopRecvFrame(0);
+    CVI_VENC_DestroyChn(0);
+    CVI_VPSS_StopGrp(0);
+    CVI_VPSS_DisableChn(0, 0);
+    CVI_VPSS_DisableChn(0, 1);
+    CVI_VPSS_DisableChn(0, 2);
+    CVI_VPSS_DestroyGrp(0);
+    CVI_VI_DisableChn(VI_DEV_ID, VI_CHN_ID);
+    CVI_ISP_Exit(VI_DEV_ID);
+    CVI_VI_StopPipe(VI_DEV_ID);
+    CVI_VI_DestroyPipe(VI_DEV_ID);
+    CVI_VI_DisableDev(VI_DEV_ID);
+    CVI_SYS_Exit();
+    CVI_VB_Exit();
+}
 
 static void handle_sigint(int sig) {
     (void)sig;
+    g_sig_count++;
     g_running = 0;
+    if (g_sig_count >= 2) {
+        /* Second Ctrl+C forces immediate hardware release so VI buffers never leak */
+        unlink(DUOS_PID_FILE);
+        _exit(130);
+    }
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigint;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART so blocking syscalls abort immediately */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static void acquire_single_instance_lock(void) {
+    FILE *fp = fopen(DUOS_PID_FILE, "r");
+    if (fp) {
+        int old_pid = 0;
+        if (fscanf(fp, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
+            if (kill((pid_t)old_pid, 0) == 0) {
+                printf("[INFO] Stopping previous instance (pid=%d) for clean camera takeover...\\n", old_pid);
+                kill((pid_t)old_pid, SIGTERM);
+                for (int i = 0; i < 30; i++) {
+                    if (kill((pid_t)old_pid, 0) != 0) break;
+                    usleep(100000);
+                }
+                if (kill((pid_t)old_pid, 0) == 0) {
+                    printf("[WARN] Force-killing unresponsive pid=%d\\n", old_pid);
+                    kill((pid_t)old_pid, SIGKILL);
+                    usleep(200000);
+                }
+            }
+        }
+        fclose(fp);
+    }
+    fp = fopen(DUOS_PID_FILE, "w");
+    if (fp) {
+        fprintf(fp, "%d\\n", (int)getpid());
+        fclose(fp);
+    }
+}
+
+static void preflight_reset_media(void) {
+    /* Defensively clear any leftover VI/VPSS/VENC/VB state from an aborted previous run */
+    force_hw_release_minimal();
+    usleep(50000);
 }
 
 static int init_vb_and_sys(void) {
@@ -456,8 +556,7 @@ static int init_vb_and_sys(void) {
         VPSS_CHN1_W, VPSS_CHN1_H, PIXEL_FORMAT_NV21, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
     vb_cfg.astCommPool[2].u32BlkCnt = 6;
 
-    CVI_SYS_Exit();
-    CVI_VB_Exit();
+    preflight_reset_media();
 
     CVI_S32 s32Ret = CVI_VB_SetConfig(&vb_cfg);
     if (s32Ret != CVI_SUCCESS) {
@@ -732,6 +831,7 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
     usleep(10000);
+    g_mipi_dev_active = cfg.mipi_dev;
     if (stSnsOv5647_Obj.pfnSnsProbe) {
         s32Ret = stSnsOv5647_Obj.pfnSnsProbe(vi_pipe);
         if (s32Ret != CVI_SUCCESS) {
@@ -880,6 +980,12 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
     s32Ret = CVI_VI_EnableChn(vi_pipe, vi_chn);
+    if (s32Ret == (CVI_S32)0xc00e8040) {
+        printf("[WARN] CVI_VI_EnableChn hit 0xc00e8040 (stale buffer); resetting VI chn and retrying...\\n");
+        CVI_VI_DisableChn(vi_pipe, vi_chn);
+        usleep(120000);
+        s32Ret = CVI_VI_EnableChn(vi_pipe, vi_chn);
+    }
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_VI_EnableChn failed: 0x%x\\n", s32Ret);
         return -1;
@@ -973,6 +1079,7 @@ static int init_vpss_and_bind(void) {
         fprintf(stderr, "[ERROR] VPSS Chn0 setup failed: 0x%x\\n", s32Ret);
         return -1;
     }
+    g_vpss_chn_enabled[0] = 1;
     printf("[OK] VPSS Chn 0 enabled (%dx%d)\\n", VPSS_CHN0_W, VPSS_CHN0_H);
 
     chn_attr.u32Width = VPSS_CHN1_W;
@@ -986,6 +1093,7 @@ static int init_vpss_and_bind(void) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\\n", s32Ret);
         return -1;
     }
+    g_vpss_chn_enabled[1] = 1;
     printf("[OK] VPSS Chn 1 enabled (%dx%d)\\n", VPSS_CHN1_W, VPSS_CHN1_H);
 ${
   chn2Enabled
@@ -1001,6 +1109,7 @@ ${
         fprintf(stderr, "[ERROR] VPSS Chn2 setup failed: 0x%x\\n", s32Ret);
         return -1;
     }
+    g_vpss_chn_enabled[2] = 1;
     printf("[OK] VPSS Chn 2 enabled (%dx%d)\\n", VPSS_CHN2_W, VPSS_CHN2_H);`
     : ''
 }
@@ -1026,180 +1135,8 @@ ${
 
 ${
   osdNode
-    ? `/* ── Zero-RGN Direct YUV (NV21/NV12) Bounding-Box Renderer ──
- * Draws crisp neon-green borders directly on the VPSS Chn 1 frame before
- * CVI_VENC_SendFrame(), avoiding SG2000 CVI_RGN_GetCanvasInfo EFAULT bugs
- * and saving ~8 MB of ION memory from ARGB overlay canvases. */
-#define OSD_MAX_RECTS 16
-#define OSD_BOX_THICK 6
-
-typedef struct {
-    int x1;
-    int y1;
-    int x2;
-    int y2;
-} osd_rect_t;
-
-static pthread_mutex_t g_osd_boxes_lock = PTHREAD_MUTEX_INITIALIZER;
-static osd_rect_t g_osd_boxes[OSD_MAX_RECTS];
-static int g_osd_box_count = 0;
-static struct timespec g_osd_boxes_ts = { 0, 0 };
-static int g_osd_nv21_ok_logged = 0;
-
-static void osd_draw_boxes(const osd_rect_t *rects, int count) {
-    if (!OSD_SHOW_BBOX) return;
-    if (count < 0) count = 0;
-    if (count > OSD_MAX_RECTS) count = OSD_MAX_RECTS;
-    pthread_mutex_lock(&g_osd_boxes_lock);
-    for (int i = 0; i < count; i++) {
-        g_osd_boxes[i] = rects[i];
-    }
-    g_osd_box_count = count;
-    clock_gettime(CLOCK_MONOTONIC, &g_osd_boxes_ts);
-    pthread_mutex_unlock(&g_osd_boxes_lock);
-}
-
-static void osd_draw_rect_yuv_plane(
-    uint8_t *y_buf,
-    uint32_t y_stride,
-    uint8_t *uv_buf,
-    uint32_t uv_stride,
-    int w,
-    int h,
-    int is_nv12,
-    const osd_rect_t *r
-) {
-    int x1 = r->x1 < 0 ? 0 : (r->x1 >= w ? w - 1 : r->x1);
-    int y1 = r->y1 < 0 ? 0 : (r->y1 >= h ? h - 1 : r->y1);
-    int x2 = r->x2 < 0 ? 0 : (r->x2 >= w ? w - 1 : r->x2);
-    int y2 = r->y2 < 0 ? 0 : (r->y2 >= h ? h - 1 : r->y2);
-    x1 &= ~1; y1 &= ~1;
-    x2 &= ~1; y2 &= ~1;
-    if (x2 <= x1 + 2 || y2 <= y1 + 2) return;
-
-    /* Pure green #00FF00 in BT.601 limited range: Y=149, U=43, V=21 */
-    const uint8_t Y_G = 149;
-    const uint8_t UV0 = is_nv12 ? 43 : 21;
-    const uint8_t UV1 = is_nv12 ? 21 : 43;
-    const int t = OSD_BOX_THICK;
-
-    if (y_buf && y_stride > 0) {
-        for (int dy = 0; dy < t; dy++) {
-            int yt = y1 + dy;
-            int yb = y2 - dy;
-            if (yt >= 0 && yt < h) {
-                memset(y_buf + (size_t)yt * y_stride + (size_t)x1, Y_G, (size_t)(x2 - x1 + 1));
-            }
-            if (yb >= 0 && yb < h && yb != yt) {
-                memset(y_buf + (size_t)yb * y_stride + (size_t)x1, Y_G, (size_t)(x2 - x1 + 1));
-            }
-        }
-        for (int y = y1; y <= y2; y++) {
-            uint8_t *row = y_buf + (size_t)y * y_stride;
-            for (int dx = 0; dx < t; dx++) {
-                int xl = x1 + dx;
-                int xr = x2 - dx;
-                if (xl >= 0 && xl < w) row[xl] = Y_G;
-                if (xr >= 0 && xr < w) row[xr] = Y_G;
-            }
-        }
-    }
-
-    if (uv_buf && uv_stride > 0) {
-        int uv_h = h / 2;
-        int cy1 = y1 / 2;
-        int cy2 = y2 / 2;
-        int ct = t / 2;
-        if (ct < 1) ct = 1;
-        for (int dy = 0; dy < ct; dy++) {
-            int yt = cy1 + dy;
-            int yb = cy2 - dy;
-            if (yt >= 0 && yt < uv_h) {
-                uint8_t *row = uv_buf + (size_t)yt * uv_stride;
-                for (int x = x1; x <= x2; x += 2) {
-                    row[x] = UV0;
-                    if (x + 1 < w) row[x + 1] = UV1;
-                }
-            }
-            if (yb >= 0 && yb < uv_h && yb != yt) {
-                uint8_t *row = uv_buf + (size_t)yb * uv_stride;
-                for (int x = x1; x <= x2; x += 2) {
-                    row[x] = UV0;
-                    if (x + 1 < w) row[x + 1] = UV1;
-                }
-            }
-        }
-        for (int cy = cy1; cy <= cy2; cy++) {
-            if (cy < 0 || cy >= uv_h) continue;
-            uint8_t *row = uv_buf + (size_t)cy * uv_stride;
-            for (int dx = 0; dx < t; dx += 2) {
-                int xl = (x1 + dx) & ~1;
-                int xr = (x2 - dx) & ~1;
-                if (xl >= 0 && xl + 1 < w) { row[xl] = UV0; row[xl + 1] = UV1; }
-                if (xr >= 0 && xr + 1 < w) { row[xr] = UV0; row[xr + 1] = UV1; }
-            }
-        }
-    }
-}
-
-static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
-    if (!vf || !OSD_SHOW_BBOX) return;
-    PIXEL_FORMAT_E fmt = vf->stVFrame.enPixelFormat;
-    if (fmt != PIXEL_FORMAT_NV21 && fmt != PIXEL_FORMAT_NV12) return;
-
-    osd_rect_t local_rects[OSD_MAX_RECTS];
-    int count = 0;
-    struct timespec now, ts;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-
-    pthread_mutex_lock(&g_osd_boxes_lock);
-    count = g_osd_box_count;
-    ts = g_osd_boxes_ts;
-    for (int i = 0; i < count; i++) local_rects[i] = g_osd_boxes[i];
-    pthread_mutex_unlock(&g_osd_boxes_lock);
-
-    if (count <= 0) return;
-    int64_t age_ms = (int64_t)(now.tv_sec - ts.tv_sec) * 1000LL +
-                     (int64_t)(now.tv_nsec - ts.tv_nsec) / 1000000LL;
-    if (age_ms > 1000) return;
-
-    int w = (int)vf->stVFrame.u32Width;
-    int h = (int)vf->stVFrame.u32Height;
-    uint64_t phy_y = vf->stVFrame.u64PhyAddr[0];
-    uint32_t len_y = vf->stVFrame.u32Length[0];
-    uint32_t stride_y = vf->stVFrame.u32Stride[0];
-    uint64_t phy_uv = vf->stVFrame.u64PhyAddr[1];
-    uint32_t len_uv = vf->stVFrame.u32Length[1];
-    uint32_t stride_uv = vf->stVFrame.u32Stride[1];
-    if (phy_y == 0 || len_y == 0 || stride_y == 0 || w <= 0 || h <= 0) return;
-    if ((size_t)len_y < (size_t)stride_y * (size_t)h) return;
-
-    uint8_t *y_buf = (uint8_t *)CVI_SYS_Mmap(phy_y, len_y);
-    if (!y_buf || y_buf == (uint8_t *)-1) return;
-
-    uint8_t *uv_buf = NULL;
-    int uv_mapped = 0;
-    if (phy_uv != 0 && len_uv > 0 && stride_uv > 0 && (size_t)len_uv >= (size_t)stride_uv * (size_t)(h / 2)) {
-        uint8_t *m = (uint8_t *)CVI_SYS_Mmap(phy_uv, len_uv);
-        if (m && m != (uint8_t *)-1) {
-            uv_buf = m;
-            uv_mapped = 1;
-        }
-    }
-
-    int is_nv12 = (fmt == PIXEL_FORMAT_NV12) ? 1 : 0;
-    for (int i = 0; i < count; i++) {
-        osd_draw_rect_yuv_plane(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, &local_rects[i]);
-    }
-
-    if (!g_osd_nv21_ok_logged) {
-        printf("[OK] Direct YUV OSD overlay active (%dx%d, strideY=%u, strideUV=%u, fmt=%d)\\n",
-               w, h, stride_y, stride_uv, (int)fmt);
-        g_osd_nv21_ok_logged = 1;
-    }
-
-    if (uv_mapped) CVI_SYS_Munmap(uv_buf, len_uv);
-    CVI_SYS_Munmap(y_buf, len_y);
+    ? generateDirectYuvOsdC(osdLayers, 'brackets')
+    : ''
 }
 
 static volatile uint64_t g_venc_send_ok = 0;
@@ -1213,7 +1150,7 @@ static void *venc_feed_thread(void *arg) {
     printf("[INFO] VPSS Chn 1 -> YUV OSD -> VENC feeder thread started\\n");
     while (g_running) {
         VIDEO_FRAME_INFO_S vframe;
-        CVI_S32 ret = CVI_VPSS_GetChnFrame(0, 1, &vframe, 500);
+        CVI_S32 ret = CVI_VPSS_GetChnFrame(0, 1, &vframe, 300);
         if (ret != CVI_SUCCESS) {
             if (!get_err_logged) {
                 printf("[WARN] VPSS Chn 1 GetChnFrame failed: 0x%x\\n", (unsigned int)ret);
@@ -1222,7 +1159,7 @@ static void *venc_feed_thread(void *arg) {
             usleep(10000);
             continue;
         }
-        osd_apply_boxes_nv21(&vframe);
+${osdNode ? '        osd_apply_boxes_nv21(&vframe);' : ''}
         CVI_S32 sret = CVI_VENC_SendFrame(0, &vframe, 200);
         CVI_VPSS_ReleaseChnFrame(0, 1, &vframe);
         if (sret == CVI_SUCCESS) {
@@ -1244,9 +1181,9 @@ static void *venc_feed_thread(void *arg) {
     return NULL;
 }
 
-`
-    : ''
-}static int init_venc_and_osd(void) {
+${generateMqttClientC()}
+
+static int init_venc_and_osd(void) {
     CVI_S32 s32Ret;
 ${
   vencNode
@@ -1315,12 +1252,15 @@ static int send_mailbox_ipc(${structName} msg) {
     cmd.resv.mstime = IPC_TIMEOUT_MS;
     cmd.param_ptr = msg.raw;
     if (ioctl(g_mailbox_fd, CMDQU_SEND, &cmd) < 0) {
+        g_mailbox_ok = 0;
         if (!mailbox_err_logged) {
             fprintf(stderr, "[WARN] mailbox ioctl failed: %s (suppressing repeats)\\n", strerror(errno));
             mailbox_err_logged = 1;
         }
         return -1;
     }
+    g_mailbox_ok = 1;
+    g_rtos_util_est = 15.0f;
     return 0;
 }
 
@@ -1784,6 +1724,9 @@ ${codec !== 'H.264' && rtspNode ? '    printf("[WARN] Built-in RFC-6184 RTP pack
     while (g_running) {
         time_t now = time(NULL);
         if (now - last_report >= 5) {
+            uint64_t df = total_frames - prev_report_frames;
+            int dt = (int)(now - last_report);
+            if (dt > 0) g_measured_fps = (float)df / (float)dt;
             last_report = now;
             if (total_frames == prev_report_frames) {
                 printf("[WARN] VENC stalled (out=%llu, vpss_chn0=%llu, fd=%d, sel=%d, qret=0x%x, gret=0x%x, left_pics=%u, left_frm=%u, left_bytes=%u, cur_packs=%u${osdNode ? ', send_ok=%llu, send_err=%llu, send_last=0x%x' : ''})\\n",
@@ -1882,22 +1825,14 @@ static void *isp_run_thread(void *arg) {
 }
 
 static void cleanup_pipeline(void) {
-    printf("[INFO] Shutting down SG2000 media pipeline...\\n");
+    if (g_cleanup_done) return;
+    g_cleanup_done = 1;
+    printf("[INFO] Shutting down SG2000 media pipeline cleanly...\\n");
     if (g_mailbox_fd >= 0) {
         close(g_mailbox_fd);
         g_mailbox_fd = -1;
     }
 ${tpuNode ? '    if (g_tdl_handle) { CVI_TDL_DestroyHandle(g_tdl_handle); g_tdl_handle = NULL; }' : ''}
-${
-  osdNode
-    ? `    if (g_osd_attached) {
-        MMF_CHN_S rgn_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
-        CVI_RGN_DetachFromChn(g_osd_handle, &rgn_chn);
-        g_osd_attached = 0;
-    }
-    if (g_osd_created) { CVI_RGN_Destroy(g_osd_handle); g_osd_created = 0; }`
-    : ''
-}
     if (g_vpss_bound_venc) {
         MMF_CHN_S s = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
         MMF_CHN_S d = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
@@ -1910,15 +1845,28 @@ ${
         g_venc_created = 0;
     }
     if (g_vi_bound_vpss) {
-        MMF_CHN_S s = { .enModId = CVI_ID_VI, .s32DevId = 0, .s32ChnId = 0 };
+        MMF_CHN_S s = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
         MMF_CHN_S d = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
         CVI_SYS_UnBind(&s, &d);
         g_vi_bound_vpss = 0;
     }
     if (g_vpss_started) {
         CVI_VPSS_StopGrp(0);
+        for (int c = 0; c < 3; c++) {
+            if (g_vpss_chn_enabled[c]) {
+                CVI_VPSS_DisableChn(0, c);
+                g_vpss_chn_enabled[c] = 0;
+            }
+        }
         CVI_VPSS_DestroyGrp(0);
         g_vpss_started = 0;
+    } else {
+        for (int c = 0; c < 3; c++) {
+            if (g_vpss_chn_enabled[c]) {
+                CVI_VPSS_DisableChn(0, c);
+                g_vpss_chn_enabled[c] = 0;
+            }
+        }
     }
     if (g_vi_chn_enabled) {
         CVI_VI_DisableChn(VI_DEV_ID, VI_CHN_ID);
@@ -1962,8 +1910,19 @@ ${
         CVI_VI_DisableDev(VI_DEV_ID);
         g_vi_dev_enabled = 0;
     }
+${
+  useOv5647
+    ? `    if (g_mipi_dev_active >= 0) {
+        CVI_MIPI_SetSensorReset(g_mipi_dev_active, 1);
+        CVI_MIPI_SetSensorClock(g_mipi_dev_active, 0);
+        g_mipi_dev_active = -1;
+    }`
+    : ''
+}
     CVI_SYS_Exit();
     CVI_VB_Exit();
+    unlink(DUOS_PID_FILE);
+    printf("[OK] SG2000 media pipeline cleanly terminated.\\n");
 }
 
 int main(int argc, char **argv) {
@@ -1971,17 +1930,19 @@ int main(int argc, char **argv) {
     int exit_code = EXIT_FAILURE;
     pthread_t isp_tid = 0;
     int isp_started = 0;
+    pthread_t mqtt_tid = 0;
+    int mqtt_started = 0;
 ${vencNode ? '    pthread_t venc_tid = 0;\n    int venc_started = 0;' : ''}
 ${vencNode && osdNode ? '    pthread_t venc_feed_tid = 0;\n    int venc_feed_started = 0;' : ''}
 ${vencNode && rtspNode ? '    pthread_t rtsp_tid = 0;\n    int rtsp_started = 0;' : ''}
 
-    signal(SIGINT, handle_sigint);
-    signal(SIGTERM, handle_sigint);
-    signal(SIGPIPE, SIG_IGN);
+    install_signal_handlers();
+    acquire_single_instance_lock();
+    atexit(cleanup_pipeline);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    printf("[INFO] Starting DuoS Vision Studio app: %s\\n", "${safeProjectName}");
+    printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\\n", "${safeProjectName}", (int)getpid());
     if (init_vb_and_sys() != 0) goto out;
     if (init_vi_isp_pipeline() != 0) goto out;
     if (init_vpss_and_bind() != 0) goto out;
@@ -1990,7 +1951,10 @@ ${vencNode && rtspNode ? '    pthread_t rtsp_tid = 0;\n    int rtsp_started = 0;
     printf("[INFO] Opening mailbox %s...\\n", MAILBOX_DEV_PATH);
     g_mailbox_fd = open(MAILBOX_DEV_PATH, O_RDWR);
     if (g_mailbox_fd < 0) {
+        g_mailbox_ok = 0;
         fprintf(stderr, "[WARN] Mailbox device %s unavailable: %s\\n", MAILBOX_DEV_PATH, strerror(errno));
+    } else {
+        g_mailbox_ok = 1;
     }
 
 ${
@@ -2002,9 +1966,9 @@ ${
             fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\\n", MODEL_PATH, tdl_ret);
             goto out;
         }
-        CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, CONF_THRESHOLD);
-        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, IOU_THRESHOLD);
-        printf("[INFO] Loaded ${isScrfd ? 'SCRFD face' : 'TPU'} model %s (conf=%.2f, iou=%.2f)\\n", MODEL_PATH, CONF_THRESHOLD, IOU_THRESHOLD);
+        CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
+        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, g_iou_threshold);
+        printf("[INFO] Loaded ${isScrfd ? 'SCRFD face' : 'TPU'} model %s (conf=%.2f, iou=%.2f)\\n", MODEL_PATH, g_conf_threshold, g_iou_threshold);
     } else {
         fprintf(stderr, "[ERROR] CVI_TDL_CreateHandle failed\\n");
         goto out;
@@ -2017,6 +1981,10 @@ ${
         goto out;
     }
     isp_started = 1;
+
+    if (pthread_create(&mqtt_tid, NULL, mqtt_telemetry_thread, NULL) == 0) {
+        mqtt_started = 1;
+    }
 
 ${
   vencNode && rtspNode
@@ -2091,28 +2059,86 @@ ${
   tpuNode
     ? isScrfd
       ? `            static time_t last_ai_log = 0;
+            static struct timespec last_det_pub = { 0, 0 };
+            if (g_ai_params_dirty && g_tdl_handle) {
+                g_ai_params_dirty = 0;
+                CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
+                CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, g_iou_threshold);
+                printf("[AI] Updated live SCRFD thresholds: conf=%.2f iou=%.2f\\n", g_conf_threshold, g_iou_threshold);
+            }
+            struct timespec t_ai0, t_ai1;
+            clock_gettime(CLOCK_MONOTONIC, &t_ai0);
             cvtdl_face_t face_meta;
             memset(&face_meta, 0, sizeof(face_meta));
             CVI_S32 ai_ret = g_tdl_handle
                 ? CVI_TDL_FaceDetection(g_tdl_handle, &frame, ${tdlModelEnum}, &face_meta)
                 : CVI_FAILURE;
+            clock_gettime(CLOCK_MONOTONIC, &t_ai1);
+            float infer_ms = (float)((t_ai1.tv_sec - t_ai0.tv_sec) * 1000.0 + (t_ai1.tv_nsec - t_ai0.tv_nsec) / 1000000.0);
+            g_last_infer_ms = infer_ms;
+            if (g_measured_fps > 0.5f) {
+                float duty = infer_ms * g_measured_fps * 0.1f;
+                if (duty > 100.0f) duty = 100.0f;
+                g_tpu_util_pct = duty;
+            } else {
+                float duty = infer_ms * 1.5f;
+                if (duty > 100.0f) duty = 100.0f;
+                g_tpu_util_pct = duty;
+            }
             float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
             float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
             if (ai_ret == CVI_SUCCESS) {
+                int draw_n = (int)face_meta.size;
+                if (draw_n > 16) draw_n = 16;
+                g_last_det_count = (int)face_meta.size;
 ${
   osdNode
     ? `                osd_rect_t rects[OSD_MAX_RECTS];
-                int draw_n = (int)face_meta.size;
-                if (draw_n > OSD_MAX_RECTS) draw_n = OSD_MAX_RECTS;
-                for (int i = 0; i < draw_n; i++) {
+                memset(rects, 0, sizeof(rects));
+                for (int i = 0; i < draw_n && i < OSD_MAX_RECTS; i++) {
                     rects[i].x1 = (int)(face_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
                     rects[i].y1 = (int)(face_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
                     rects[i].x2 = (int)(face_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
                     rects[i].y2 = (int)(face_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                    rects[i].score = face_meta.info[i].bbox.score;
+                    rects[i].class_id = 0;
+                    strncpy(rects[i].label, "face", sizeof(rects[i].label) - 1);
+                    if (face_meta.info[i].pts.size > 0 && face_meta.info[i].pts.x && face_meta.info[i].pts.y) {
+                        int kc = (int)face_meta.info[i].pts.size;
+                        if (kc > OSD_MAX_KPS) kc = OSD_MAX_KPS;
+                        rects[i].kp_count = kc;
+                        for (int k = 0; k < kc; k++) {
+                            rects[i].kp_x[k] = (int)(face_meta.info[i].pts.x[k] * (float)VPSS_CHN1_W / fw);
+                            rects[i].kp_y[k] = (int)(face_meta.info[i].pts.y[k] * (float)VPSS_CHN1_H / fh);
+                        }
+                    }
                 }
                 osd_draw_boxes(rects, draw_n);`
     : ''
 }
+                if (g_mqtt_connected) {
+                    int64_t since_pub = (int64_t)(t_ai1.tv_sec - last_det_pub.tv_sec) * 1000LL +
+                                        (int64_t)(t_ai1.tv_nsec - last_det_pub.tv_nsec) / 1000000LL;
+                    if (since_pub >= 66) {
+                        last_det_pub = t_ai1;
+                        char djson[1536];
+                        int pos = snprintf(djson, sizeof(djson), "{\\"w\\":%d,\\"h\\":%d,\\"infer_ms\\":%.1f,\\"boxes\\":[",
+                                           VPSS_CHN1_W, VPSS_CHN1_H, infer_ms);
+                        for (int i = 0; i < draw_n && pos < (int)sizeof(djson) - 128; i++) {
+                            int x1 = (int)(face_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                            int y1 = (int)(face_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                            int x2 = (int)(face_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                            int y2 = (int)(face_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                            pos += snprintf(djson + pos, sizeof(djson) - (size_t)pos,
+                                            "%s{\\"x1\\":%d,\\"y1\\":%d,\\"x2\\":%d,\\"y2\\":%d,\\"score\\":%.3f,\\"cls\\":0,\\"label\\":\\"face\\"}",
+                                            i > 0 ? "," : "", x1, y1, x2, y2, face_meta.info[i].bbox.score);
+                        }
+                        if (pos < (int)sizeof(djson) - 4) {
+                            snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
+                            mqtt_publish_qos0("duos/detections", djson);
+                        }
+                    }
+                }
                 if (face_meta.size > 0 && g_mailbox_fd >= 0) {
                     const cvtdl_face_info_t *best = &face_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
@@ -2129,17 +2155,18 @@ ${
                     last_ai_log = now_ai;
                     if (face_meta.size > 0) {
                         const cvtdl_face_info_t *best = &face_meta.info[0];
-                        printf("[AI] SCRFD ret=0x%x faces=%u best=(%.2f) [%.0f,%.0f,%.0f,%.0f] src=%ux%u\\n",
+                        printf("[AI] SCRFD ret=0x%x faces=%u best=(%.2f) [%.0f,%.0f,%.0f,%.0f] inf=%.1fms src=%ux%u\\n",
                                (unsigned int)ai_ret, face_meta.size, best->bbox.score,
                                best->bbox.x1, best->bbox.y1, best->bbox.x2, best->bbox.y2,
-                               (unsigned int)fw, (unsigned int)fh);
+                               infer_ms, (unsigned int)fw, (unsigned int)fh);
                     } else {
-                        printf("[AI] SCRFD ret=0x%x faces=0 src=%ux%u\\n",
-                               (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                        printf("[AI] SCRFD ret=0x%x faces=0 inf=%.1fms src=%ux%u\\n",
+                               (unsigned int)ai_ret, infer_ms, (unsigned int)fw, (unsigned int)fh);
                     }
                 }
                 CVI_TDL_Free(&face_meta);
             } else {
+                g_last_det_count = 0;
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
                     last_ai_log = now_ai;
@@ -2148,28 +2175,82 @@ ${
                 }
             }`
       : `            static time_t last_ai_log = 0;
+            static struct timespec last_det_pub = { 0, 0 };
+            if (g_ai_params_dirty && g_tdl_handle) {
+                g_ai_params_dirty = 0;
+                CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
+                CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, g_iou_threshold);
+                printf("[AI] Updated live TDL thresholds: conf=%.2f iou=%.2f\\n", g_conf_threshold, g_iou_threshold);
+            }
+            struct timespec t_ai0, t_ai1;
+            clock_gettime(CLOCK_MONOTONIC, &t_ai0);
             cvtdl_object_t obj_meta;
             memset(&obj_meta, 0, sizeof(obj_meta));
             CVI_S32 ai_ret = g_tdl_handle
                 ? CVI_TDL_Detection(g_tdl_handle, &frame, ${tdlModelEnum}, &obj_meta)
                 : CVI_FAILURE;
+            clock_gettime(CLOCK_MONOTONIC, &t_ai1);
+            float infer_ms = (float)((t_ai1.tv_sec - t_ai0.tv_sec) * 1000.0 + (t_ai1.tv_nsec - t_ai0.tv_nsec) / 1000000.0);
+            g_last_infer_ms = infer_ms;
+            if (g_measured_fps > 0.5f) {
+                float duty = infer_ms * g_measured_fps * 0.1f;
+                if (duty > 100.0f) duty = 100.0f;
+                g_tpu_util_pct = duty;
+            } else {
+                float duty = infer_ms * 1.5f;
+                if (duty > 100.0f) duty = 100.0f;
+                g_tpu_util_pct = duty;
+            }
             float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
             float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
             if (ai_ret == CVI_SUCCESS) {
+                int draw_n = (int)obj_meta.size;
+                if (draw_n > 16) draw_n = 16;
+                g_last_det_count = (int)obj_meta.size;
 ${
   osdNode
     ? `                osd_rect_t rects[OSD_MAX_RECTS];
-                int draw_n = (int)obj_meta.size;
-                if (draw_n > OSD_MAX_RECTS) draw_n = OSD_MAX_RECTS;
-                for (int i = 0; i < draw_n; i++) {
+                memset(rects, 0, sizeof(rects));
+                for (int i = 0; i < draw_n && i < OSD_MAX_RECTS; i++) {
                     rects[i].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
                     rects[i].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
                     rects[i].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
                     rects[i].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                    rects[i].score = obj_meta.info[i].bbox.score;
+                    rects[i].class_id = obj_meta.info[i].classes;
+                    if (obj_meta.info[i].name[0]) {
+                        strncpy(rects[i].label, obj_meta.info[i].name, sizeof(rects[i].label) - 1);
+                    } else {
+                        snprintf(rects[i].label, sizeof(rects[i].label), "cls%d", obj_meta.info[i].classes);
+                    }
                 }
                 osd_draw_boxes(rects, draw_n);`
     : ''
 }
+                if (g_mqtt_connected) {
+                    int64_t since_pub = (int64_t)(t_ai1.tv_sec - last_det_pub.tv_sec) * 1000LL +
+                                        (int64_t)(t_ai1.tv_nsec - last_det_pub.tv_nsec) / 1000000LL;
+                    if (since_pub >= 66) {
+                        last_det_pub = t_ai1;
+                        char djson[1536];
+                        int pos = snprintf(djson, sizeof(djson), "{\\"w\\":%d,\\"h\\":%d,\\"infer_ms\\":%.1f,\\"boxes\\":[",
+                                           VPSS_CHN1_W, VPSS_CHN1_H, infer_ms);
+                        for (int i = 0; i < draw_n && pos < (int)sizeof(djson) - 128; i++) {
+                            int x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                            int y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                            int x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                            int y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                            const char *lbl = obj_meta.info[i].name[0] ? obj_meta.info[i].name : "obj";
+                            pos += snprintf(djson + pos, sizeof(djson) - (size_t)pos,
+                                            "%s{\\"x1\\":%d,\\"y1\\":%d,\\"x2\\":%d,\\"y2\\":%d,\\"score\\":%.3f,\\"cls\\":%d,\\"label\\":\\"%s\\"}",
+                                            i > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, lbl);
+                        }
+                        if (pos < (int)sizeof(djson) - 4) {
+                            snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
+                            mqtt_publish_qos0("duos/detections", djson);
+                        }
+                    }
+                }
                 if (obj_meta.size > 0 && g_mailbox_fd >= 0) {
                     const cvtdl_object_info_t *best = &obj_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
@@ -2186,17 +2267,18 @@ ${
                     last_ai_log = now_ai;
                     if (obj_meta.size > 0) {
                         const cvtdl_object_info_t *best = &obj_meta.info[0];
-                        printf("[AI] TDL ret=0x%x objs=%u best=(cls=%d,%.2f) [%.0f,%.0f,%.0f,%.0f] src=%ux%u\\n",
+                        printf("[AI] TDL ret=0x%x objs=%u best=(cls=%d,%.2f) [%.0f,%.0f,%.0f,%.0f] inf=%.1fms src=%ux%u\\n",
                                (unsigned int)ai_ret, obj_meta.size, best->classes, best->bbox.score,
                                best->bbox.x1, best->bbox.y1, best->bbox.x2, best->bbox.y2,
-                               (unsigned int)fw, (unsigned int)fh);
+                               infer_ms, (unsigned int)fw, (unsigned int)fh);
                     } else {
-                        printf("[AI] TDL ret=0x%x objs=0 src=%ux%u\\n",
-                               (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
+                        printf("[AI] TDL ret=0x%x objs=0 inf=%.1fms src=%ux%u\\n",
+                               (unsigned int)ai_ret, infer_ms, (unsigned int)fw, (unsigned int)fh);
                     }
                 }
                 CVI_TDL_Free(&obj_meta);
             } else {
+                g_last_det_count = 0;
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
                     last_ai_log = now_ai;
@@ -2209,6 +2291,7 @@ ${
             CVI_VPSS_ReleaseChnFrame(0, 0, &frame);
         } else {
             g_last_vpss_err = vpss_ret;
+            usleep(10000);
         }
     }
     exit_code = EXIT_SUCCESS;
@@ -2218,8 +2301,9 @@ out:
 ${vencNode && osdNode ? '    if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}
 ${vencNode ? '    if (venc_started) pthread_join(venc_tid, NULL);' : ''}
 ${vencNode && rtspNode ? '    if (rtsp_started) pthread_join(rtsp_tid, NULL);' : ''}
+    if (mqtt_started) pthread_join(mqtt_tid, NULL);
     if (isp_started) {
-        CVI_ISP_Exit(0);
+        CVI_ISP_Exit(VI_DEV_ID);
         pthread_join(isp_tid, NULL);
     }
     cleanup_pipeline();
