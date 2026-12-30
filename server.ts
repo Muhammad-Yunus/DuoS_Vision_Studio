@@ -6,16 +6,32 @@ import dotenv from 'dotenv';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
+  deleteCalibImage,
   deleteProject,
   deleteProjectModel,
   ensureDefaultProject,
+  getCalibImagePath,
+  listCalibImages,
   projectExists,
   readProjectBundle,
+  resolveSafeProjectFile,
   sanitizeSlug,
+  saveCalibImages,
   saveProjectModelBinary,
   writeProjectBundleToDisk,
   writeSingleProjectFile,
 } from './src/server/projectStore.ts';
+import {
+  analyzeOnnxFileOnDisk,
+  deploySingleModelToBoard,
+  detectTpuMlirEnv,
+  readMlirWorkState,
+  runModelCalibration,
+  runModelDeploy,
+  runModelTransform,
+  runOnnxDowngrade,
+  setupTpuMlirEnv,
+} from './src/server/tpuMlir.ts';
 import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
 import {
   checkBoardConnection,
@@ -248,6 +264,220 @@ async function startServer() {
       res.json({ ok: true, models });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/models/:name/deploy', async (req, res) => {
+    try {
+      const { boardIp, sshUser, sshPort } = (req.body || {}) as {
+        boardIp?: string;
+        sshUser?: string;
+        sshPort?: number;
+      };
+      const result = await deploySingleModelToBoard(
+        req.params.slug,
+        req.params.name,
+        (entry: ConsoleEntry) => broadcast('console', entry),
+        { boardIp, sshUser, sshPort }
+      );
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // TPU-MLIR 1.7 environment & pipeline endpoints
+  app.get('/api/tpu-mlir/status', async (_req, res) => {
+    try {
+      const status = await detectTpuMlirEnv();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/tpu-mlir/setup', async (_req, res) => {
+    try {
+      const result = await setupTpuMlirEnv((entry: ConsoleEntry) => broadcast('console', entry));
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  // Calibration image dataset endpoints (INT8 only; >= 10 images)
+  app.get('/api/projects/:slug/calib', (req, res) => {
+    try {
+      const images = listCalibImages(req.params.slug);
+      res.json({ ok: true, images });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/calib', (req, res) => {
+    try {
+      const { images } = (req.body || {}) as {
+        images?: Array<{ name: string; contentBase64: string }>;
+      };
+      const saved = saveCalibImages(req.params.slug, Array.isArray(images) ? images : []);
+      res.json({ ok: true, images: saved });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/calib/file/:name', (req, res) => {
+    try {
+      const filePath = getCalibImagePath(req.params.slug, req.params.name);
+      if (!filePath) {
+        res.status(404).json({ error: 'Calibration image not found' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.sendFile(filePath);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:slug/calib/:name', (req, res) => {
+    try {
+      const images = deleteCalibImage(req.params.slug, req.params.name);
+      res.json({ ok: true, images });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/mlir/state', (req, res) => {
+    try {
+      const state = readMlirWorkState(req.params.slug);
+      const calibCount = listCalibImages(req.params.slug).length;
+      res.json({ ok: true, state, calibCount });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/analyze', (req, res) => {
+    try {
+      const { modelFile } = (req.body || {}) as { modelFile?: string };
+      const safeName = path.basename(String(modelFile || '').trim());
+      if (!safeName || !safeName.toLowerCase().endsWith('.onnx')) {
+        res.status(400).json({ ok: false, error: 'File ONNX tidak valid.' });
+        return;
+      }
+      const absPath = resolveSafeProjectFile(req.params.slug, `models/${safeName}`);
+      const analysis = analyzeOnnxFileOnDisk(absPath);
+      res.json({ ok: true, analysis });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/downgrade', async (req, res) => {
+    try {
+      const { modelFile } = (req.body || {}) as { modelFile?: string };
+      const result = await runOnnxDowngrade(
+        req.params.slug,
+        String(modelFile || ''),
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      const models = readProjectBundle(req.params.slug).models;
+      const state = readMlirWorkState(req.params.slug);
+      res.status(result.ok ? 200 : 422).json({ ...result, models, state });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/transform', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        modelName?: string;
+        sourceOnnx?: string;
+        inputShapes?: string;
+        mean?: string;
+        scale?: string;
+        pixelFormat?: 'rgb' | 'bgr';
+        keepAspectRatio?: boolean;
+        outputNames?: string;
+      };
+      const result = await runModelTransform(
+        req.params.slug,
+        {
+          modelName: String(body.modelName || ''),
+          sourceOnnx: String(body.sourceOnnx || ''),
+          inputShapes: String(body.inputShapes || ''),
+          mean: String(body.mean || ''),
+          scale: String(body.scale || ''),
+          pixelFormat: body.pixelFormat === 'bgr' ? 'bgr' : 'rgb',
+          keepAspectRatio: Boolean(body.keepAspectRatio),
+          outputNames: body.outputNames ? String(body.outputNames) : '',
+        },
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/calibrate', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        modelName?: string;
+        inputNum?: number;
+        tableFile?: string;
+      };
+      const result = await runModelCalibration(
+        req.params.slug,
+        {
+          modelName: body.modelName ? String(body.modelName) : undefined,
+          inputNum: Number(body.inputNum || 10),
+          tableFile: body.tableFile ? String(body.tableFile) : undefined,
+        },
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/deploy', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        quantize?: 'INT8' | 'F16' | 'BF16';
+        quantInput?: boolean;
+        customizationFormat?: 'RGB_PLANAR' | 'BGR_PLANAR' | 'RGB_PACKED' | 'BGR_PACKED';
+        fusePreprocess?: boolean;
+        alignedInput?: boolean;
+        outputModel?: string;
+      };
+      const result = await runModelDeploy(
+        req.params.slug,
+        {
+          quantize: body.quantize === 'F16' || body.quantize === 'BF16' ? body.quantize : 'INT8',
+          quantInput: Boolean(body.quantInput),
+          customizationFormat:
+            body.customizationFormat === 'BGR_PLANAR' ||
+            body.customizationFormat === 'RGB_PACKED' ||
+            body.customizationFormat === 'BGR_PACKED'
+              ? body.customizationFormat
+              : 'RGB_PLANAR',
+          fusePreprocess: Boolean(body.fusePreprocess),
+          alignedInput: Boolean(body.alignedInput),
+          outputModel: body.outputModel ? String(body.outputModel) : undefined,
+        },
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      const models = readProjectBundle(req.params.slug).models;
+      res.status(result.ok ? 200 : 422).json({ ...result, models });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
     }
   });
 

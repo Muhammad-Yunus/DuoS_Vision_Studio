@@ -35,13 +35,14 @@ export interface ToolchainStatus {
   checkedAt: string;
 }
 
-interface DuosRuntimeEnv {
+export interface DuosRuntimeEnv {
   execBackend?: ExecBackend;
   wslDistro?: string;
   sdkDir?: string;
   bigCoreGcc?: string;
   littleCoreGcc?: string;
   sdcc?: string;
+  tpuEnvDir?: string;
 }
 
 const VALID_DISTRO_RE = /^[A-Za-z0-9._-]+$/;
@@ -54,7 +55,7 @@ function sanitizeDistro(raw: string | undefined): string {
   return val && VALID_DISTRO_RE.test(val) ? val : '';
 }
 
-function sanitizePosixPath(raw: string | undefined): string {
+export function sanitizePosixPath(raw: string | undefined): string {
   const val = String(raw || '').trim();
   if (!val || val.includes('..') || !VALID_POSIX_PATH_RE.test(val)) return '';
   return val;
@@ -108,19 +109,20 @@ function readDuosEnvFile(): LoadedEnvFile {
   }
 }
 
-interface ResolvedExecContext {
+export interface ResolvedExecContext {
   backend: ExecBackend;
   wslDistro: string;
   sdkDir: string;
   bigCoreGcc: string;
   littleCoreGcc: string;
   sdcc: string;
+  tpuEnvDir: string;
   configPath: string;
   configSource: string;
   configError?: string;
 }
 
-function resolveExecContext(): ResolvedExecContext {
+export function resolveExecContext(): ResolvedExecContext {
   const cfg = readDuosEnvFile();
   const errors: string[] = [];
 
@@ -133,6 +135,7 @@ function resolveExecContext(): ResolvedExecContext {
       bigCoreGcc: '',
       littleCoreGcc: '',
       sdcc: '',
+      tpuEnvDir: '',
       configPath: cfg.path,
       configSource: cfg.path,
       configError: cfg.error,
@@ -165,6 +168,9 @@ function resolveExecContext(): ResolvedExecContext {
       errors.push(`Missing or invalid sdcc "${rawSdcc}" in ${cfg.path} (expected absolute POSIX path).`);
     }
 
+    const rawTpuEnv = process.env.DUOS_TPU_ENV_DIR?.trim() || fileEnv.tpuEnvDir?.trim() || '';
+    const tpuEnvDir = rawTpuEnv ? sanitizePosixPath(rawTpuEnv) : '';
+
     let backend: ExecBackend = process.platform === 'win32' ? 'native-win32' : 'native-linux';
     let wslDistro = '';
 
@@ -195,6 +201,7 @@ function resolveExecContext(): ResolvedExecContext {
       bigCoreGcc,
       littleCoreGcc,
       sdcc,
+      tpuEnvDir,
       configPath: cfg.path,
       configSource: cfg.path,
       configError,
@@ -212,6 +219,7 @@ function resolveExecContext(): ResolvedExecContext {
       bigCoreGcc: '',
       littleCoreGcc: '',
       sdcc: '',
+      tpuEnvDir: '',
       configPath: cfg.path,
       configSource: 'missing',
       configError,
@@ -220,6 +228,8 @@ function resolveExecContext(): ResolvedExecContext {
 
   const rawSdk = process.env.MILKV_DUO_SDK?.trim() || '';
   const sdkDir = rawSdk ? sanitizePosixPath(rawSdk) : '';
+  const rawTpuEnv = process.env.DUOS_TPU_ENV_DIR?.trim() || '';
+  const tpuEnvDir = rawTpuEnv ? sanitizePosixPath(rawTpuEnv) : '';
   const configError =
     rawSdk && !sdkDir
       ? `Invalid MILKV_DUO_SDK "${rawSdk}" (expected absolute POSIX path).`
@@ -232,13 +242,14 @@ function resolveExecContext(): ResolvedExecContext {
     bigCoreGcc: 'riscv64-unknown-linux-musl-gcc',
     littleCoreGcc: 'riscv64-unknown-elf-gcc',
     sdcc: 'sdcc',
+    tpuEnvDir,
     configPath: cfg.path,
     configSource: 'PATH (no .duos-env.json)',
     configError,
   };
 }
 
-function wrapLinuxCommand(
+export function wrapLinuxCommand(
   ctx: ResolvedExecContext,
   cmd: string,
   args: string[]
@@ -252,7 +263,7 @@ function wrapLinuxCommand(
   return { bin: cmd, args };
 }
 
-function toTargetPath(ctx: ResolvedExecContext, filePath: string): string {
+export function toTargetPath(ctx: ResolvedExecContext, filePath: string): string {
   return ctx.backend === 'wsl2' ? winPathToWsl(filePath) : filePath;
 }
 
@@ -434,7 +445,7 @@ function makeLog(
   };
 }
 
-function runSpawned(
+export function runSpawned(
   cmd: string,
   args: string[],
   cwd: string,

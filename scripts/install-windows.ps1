@@ -13,6 +13,8 @@
 #   -SdkDir <wslPath>  Milk-V Duo SDK V2 path inside WSL (default: ~/milkv-duo-sdk)
 #   -SkipSdk           Skip Milk-V Duo SDK V2 clone inside WSL 2
 #   -SkipSdkBuild      Skip compiling Milk-V Duo S SDK V2 libraries
+#   -SkipTpuMlir       Skip installing TPU-MLIR 1.7 Python 3.10 venv (~/tpu_env)
+#   -TpuEnvDir <path>  Override TPU-MLIR venv directory inside WSL 2
 #   -BuildFullOs       Run full OS/image build (build_all) instead of modular SDK libs
 #   -SkipNpm           Skip Windows npm dependency installation
 #   -Help              Show usage
@@ -24,6 +26,8 @@ param(
     [string]$SdkDir = "",
     [switch]$SkipSdk,
     [switch]$SkipSdkBuild,
+    [switch]$SkipTpuMlir,
+    [string]$TpuEnvDir = "",
     [switch]$BuildFullOs,
     [switch]$SkipNpm,
     [switch]$Help
@@ -228,6 +232,8 @@ try {
     if ($DryRun) { $commonArgs += '--dry-run' }
     if ($SkipSdk) { $commonArgs += '--skip-sdk' }
     if ($SkipSdkBuild) { $commonArgs += '--skip-sdk-build' }
+    if ($SkipTpuMlir) { $commonArgs += '--skip-tpu-mlir' }
+    if ($TpuEnvDir) { $commonArgs += @('--tpu-env-dir', $TpuEnvDir) }
     if ($BuildFullOs) { $commonArgs += '--build-full-os' }
     if ($SdkDir) { $commonArgs += @('--sdk-dir', $SdkDir) }
     $esc = { param([string]$s) "'" + ($s -replace "'", "'\''") + "'" }
@@ -267,6 +273,8 @@ try {
     $parsedBigCc = ''
     $parsedLittleCc = ''
     $parsedSdcc = ''
+    $parsedTpuEnvDir = $TpuEnvDir
+    $parsedTpuMlirReady = '0'
     if ($DryRun -and ($installedDistros -notcontains $selectedDistro)) {
         Write-Log DRY-RUN "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
         Write-Log DRY-RUN "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
@@ -276,8 +284,8 @@ try {
         Write-Log CMD "wsl.exe -d $selectedDistro -u root -- bash /tmp/duos-install-linux.sh $($aptArgs -join ' ')"
         [void](& $invokeWslStream @('-d', $selectedDistro, '-u', 'root', '--', 'bash', '-c', $aptCmd) 'apt setup')
 
-        # Phase 3b: Clone SDK V2 & build modular libraries as normal WSL default user
-        Write-Log INFO "Step 3b/5: Cloning/building Milk-V Duo SDK V2 as default WSL user..."
+        # Phase 3b: Clone SDK V2, build modular libraries & setup TPU-MLIR 1.7 venv as normal WSL default user
+        Write-Log INFO "Step 3b/5: Cloning/building Milk-V Duo SDK V2 & TPU-MLIR 1.7 venv as default WSL user..."
         Write-Log CMD "wsl.exe -d $selectedDistro -- bash /tmp/duos-install-linux.sh $($sdkArgs -join ' ')"
         $wslOutput = & $invokeWslStream @('-d', $selectedDistro, '--', 'bash', '-c', $sdkCmd) 'toolchain setup'
 
@@ -289,6 +297,8 @@ try {
                 if ($kv -match 'bigCoreGcc=([^\s]*)')   { $parsedBigCc = $Matches[1] }
                 if ($kv -match 'littleCoreGcc=([^\s]*)'){ $parsedLittleCc = $Matches[1] }
                 if ($kv -match 'sdcc=([^\s]*)')         { $parsedSdcc = $Matches[1] }
+                if ($kv -match 'tpuEnvDir=([^\s]*)')    { $parsedTpuEnvDir = $Matches[1] }
+                if ($kv -match 'tpuMlirReady=([^\s]*)') { $parsedTpuMlirReady = $Matches[1] }
             }
         }
     }
@@ -303,6 +313,7 @@ try {
         bigCoreGcc    = $parsedBigCc
         littleCoreGcc = $parsedLittleCc
         sdcc          = $parsedSdcc
+        tpuEnvDir     = $parsedTpuEnvDir
         updatedAt     = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
     if ($DryRun) {
@@ -336,6 +347,7 @@ try {
     Write-Log INFO "  Backend mode  : wsl2 (no WSL background daemon)"
     Write-Log INFO "  WSL distro    : $selectedDistro"
     Write-Log INFO "  SDK dir (WSL) : $parsedSdkDir"
+    Write-Log INFO "  TPU-MLIR Env  : $(if ($parsedTpuEnvDir) { $parsedTpuEnvDir } else { '~/tpu_env' }) (ready=$parsedTpuMlirReady)"
     Write-Log INFO "  Big Core GCC  : $(if ($parsedBigCc) { $parsedBigCc } else { 'MISSING' })"
     Write-Log INFO "  Little Core   : $(if ($parsedLittleCc) { $parsedLittleCc } else { 'MISSING' })"
     Write-Log INFO "  SDCC (8051)   : $(if ($parsedSdcc) { $parsedSdcc } else { 'MISSING' })"

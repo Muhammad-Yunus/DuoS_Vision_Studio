@@ -297,7 +297,97 @@ export interface ProjectBundle {
     uploadedAt: string;
     sha256?: string;
     existsOnDisk?: boolean;
+    onnxInfo?: OnnxAnalysis;
   }>;
+}
+
+export interface OnnxAnalysis {
+  valid: boolean;
+  irVersion: number;
+  opsetVersion: number;
+  producerName?: string;
+  producerVersion?: string;
+  inputName?: string;
+  inputShape?: number[];
+  inputSize?: string;
+  outputNames?: string[];
+  needsDowngrade: boolean;
+  downgradeReasons: string[];
+  error?: string;
+}
+
+export interface CalibImageInfo {
+  name: string;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+export interface TpuMlirEnvStatus {
+  ready: boolean;
+  execBackend: 'native-linux' | 'wsl2' | 'native-win32';
+  wslDistro: string;
+  tpuEnvDir: string;
+  hasUv: boolean;
+  hasVenv: boolean;
+  hasTransform: boolean;
+  hasCalib: boolean;
+  hasDeploy: boolean;
+  tpuMlirVersion?: string;
+  onnxVersion?: string;
+  error?: string;
+  checkedAt: string;
+}
+
+export interface MlirAlignmentIssue {
+  level: 'error' | 'warning';
+  code: string;
+  message: string;
+}
+
+export interface MlirWorkState {
+  activeModel?: string;
+  downgradedModel?: string;
+  transform?: {
+    ok: boolean;
+    modelName: string;
+    sourceOnnx: string;
+    mlirFile: string;
+    mlirSizeBytes: number;
+    inputShapes: string;
+    mean: string;
+    scale: string;
+    pixelFormat: 'rgb' | 'bgr';
+    keepAspectRatio: boolean;
+    outputNames: string;
+    completedAt: string;
+  };
+  calibration?: {
+    ok: boolean;
+    skipped?: boolean;
+    tableFile: string;
+    tableLines: number;
+    inputNum: number;
+    completedAt: string;
+  };
+  deploy?: {
+    ok: boolean;
+    quantize: 'INT8' | 'F16' | 'BF16';
+    quantInput: boolean;
+    customizationFormat: 'RGB_PLANAR' | 'BGR_PLANAR' | 'RGB_PACKED' | 'BGR_PACKED';
+    fusePreprocess: boolean;
+    alignedInput: boolean;
+    outputModel: string;
+    sizeBytes: number;
+    completedAt: string;
+  };
+  boardDeploy?: {
+    ok: boolean;
+    modelName: string;
+    boardIp: string;
+    remotePath: string;
+    remoteSizeBytes?: number;
+    completedAt: string;
+  };
 }
 
 export interface ConsoleEntry {

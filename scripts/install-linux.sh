@@ -12,6 +12,8 @@
 #                     (used by install-windows.ps1 inside WSL 2; skips Node/npm)
 #   --skip-sdk        Skip cloning Milk-V Duo SDK V2 & host-tools
 #   --skip-sdk-build  Skip compiling Milk-V Duo S SDK V2 libraries
+#   --skip-tpu-mlir   Skip installing TPU-MLIR 1.7 Python 3.10 venv (~/tpu_env)
+#   --tpu-env-dir <p> Override TPU-MLIR venv directory (default: ~/tpu_env)
 #   --build-full-os   Run full OS/image build (build_all) instead of modular SDK libs
 #   --sdk-dir <path>  Override SDK installation directory (default: ~/milkv-duo-sdk)
 #   --yes             Non-interactive mode for package manager commands
@@ -32,9 +34,12 @@ SKIP_APT=0
 SDK_ONLY=0
 SKIP_SDK=0
 SKIP_SDK_BUILD=0
+SKIP_TPU_MLIR=0
 BUILD_FULL_OS=0
 AUTO_YES=0
 SDK_DIR="${MILKV_DUO_SDK:-${HOME}/milkv-duo-sdk}"
+TPU_ENV_DIR="${DUOS_TPU_ENV_DIR:-${HOME}/tpu_env}"
+TPU_MLIR_READY=0
 HOST_TOOLS_DIR=""
 PKG_MGR=""
 SUDO=""
@@ -87,6 +92,18 @@ while [[ $# -gt 0 ]]; do
     --skip-sdk-build)
       SKIP_SDK_BUILD=1
       shift
+      ;;
+    --skip-tpu-mlir)
+      SKIP_TPU_MLIR=1
+      shift
+      ;;
+    --tpu-env-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        log "ERROR" "--tpu-env-dir requires a non-empty path."
+        exit 2
+      fi
+      TPU_ENV_DIR="$2"
+      shift 2
       ;;
     --build-full-os)
       BUILD_FULL_OS=1
@@ -269,7 +286,7 @@ ensure_cmd sdcc sdcc sdcc sdcc
 # Extra Milk-V Duo SDK V2 build libs on Debian/Ubuntu (batched in one apt call)
 # Default installs only what cvi_mpi / tdl_sdk need; image-packing tools are gated behind --build-full-os.
 if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; then
-  sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd)
+  sdk_pkgs=(ninja-build pkg-config automake autoconf libtool wget bc jq python3-distutils scons python3-dev python3-pip libssl-dev device-tree-compiler rsync flex bison libncurses5 libncurses5-dev unzip python-is-python3 xz-utils xxd patchelf)
   if [[ "${BUILD_FULL_OS}" -eq 1 ]]; then
     sdk_pkgs+=(squashfs-tools android-sdk-libsparse-utils cpio fakeroot genext2fs dosfstools mtools tcl expect parallel slib)
   fi
@@ -291,6 +308,12 @@ if [[ "${PKG_MGR}" == "apt" && "${SKIP_SDK}" -eq 0 && "${SKIP_APT}" -eq 0 ]]; th
     [[ "${AUTO_YES}" -eq 1 ]] && yes_flag=(-y)
     run_cmd ${SUDO} env DEBIAN_FRONTEND=noninteractive apt-get install ${yes_flag[@]+"${yes_flag[@]}"} "${missing_sdk_pkgs[@]}"
   fi
+fi
+
+# Non-destructive libc backup for TPU-MLIR execstack compatibility on Ubuntu/WSL2
+if [[ "${DRY_RUN}" -eq 0 && "${EUID}" -eq 0 && -f "/lib/x86_64-linux-gnu/libc.so.6" && ! -f "/lib/x86_64-linux-gnu/libc.so.6.bak" ]]; then
+  cp -n /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6.bak || true
+  log "OK" "Backed up /lib/x86_64-linux-gnu/libc.so.6 -> libc.so.6.bak"
 fi
 
 if [[ "${APT_ONLY}" -eq 1 ]]; then
@@ -573,6 +596,62 @@ fi
 SDCC_BIN="$(command -v sdcc || true)"
 
 # ------------------------------------------------------------------------------
+# 3b. TPU-MLIR 1.7 Python 3.10 Environment (SG2000 / cv181x)
+# ------------------------------------------------------------------------------
+if [[ "${SKIP_TPU_MLIR}" -eq 1 ]]; then
+  log "INFO" "Skipping TPU-MLIR 1.7 Python environment setup (--skip-tpu-mlir)."
+elif [[ "${ARCH}" != "x86_64" ]]; then
+  log "WARN" "TPU-MLIR 1.7 wheels target x86_64 Linux (detected ${ARCH}). Skipping ~/tpu_env setup."
+else
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "DRY-RUN" "Install uv, Python 3.10 venv at ${TPU_ENV_DIR}, tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70, patchelf --clear-execstack"
+  else
+    log "INFO" "Setting up TPU-MLIR 1.7 Python 3.10 environment at ${TPU_ENV_DIR}..."
+    export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+    if ! command -v uv >/dev/null 2>&1; then
+      log "INFO" "Installing uv package manager..."
+      curl -LsSf https://astral.sh/uv/install.sh | sh
+      export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+    fi
+
+    if command -v uv >/dev/null 2>&1; then
+      if [[ ! -x "${TPU_ENV_DIR}/bin/python" ]]; then
+        run_cmd uv python install 3.10
+        run_cmd uv venv "${TPU_ENV_DIR}" --python 3.10
+      else
+        log "OK" "Found existing TPU venv: ${TPU_ENV_DIR}"
+      fi
+
+      if "${TPU_ENV_DIR}/bin/python" -c "import tpu_mlir, onnx" >/dev/null 2>&1 && [[ -x "${TPU_ENV_DIR}/bin/model_transform.py" ]]; then
+        log "OK" "TPU-MLIR 1.7 & onnx already installed in ${TPU_ENV_DIR}"
+        TPU_MLIR_READY=1
+      else
+        log "INFO" "Installing tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70..."
+        if uv pip install --python "${TPU_ENV_DIR}/bin/python" "tpu_mlir==1.7" "tpu_mlir[onnx]==1.7" "onnx" "setuptools<70"; then
+          if [[ -f "/lib/x86_64-linux-gnu/libc.so.6" && ! -f "/lib/x86_64-linux-gnu/libc.so.6.bak" && -n "${SUDO}" ]]; then
+            ${SUDO} cp -n /lib/x86_64-linux-gnu/libc.so.6 /lib/x86_64-linux-gnu/libc.so.6.bak || true
+          fi
+          if command -v patchelf >/dev/null 2>&1; then
+            log "INFO" "Clearing execstack flags on bundled TPU-MLIR shared libraries..."
+            find "${TPU_ENV_DIR}" -type f -name "*.so*" -exec patchelf --clear-execstack {} \; 2>/dev/null || true
+          fi
+          if "${TPU_ENV_DIR}/bin/python" -c "import tpu_mlir, onnx" >/dev/null 2>&1; then
+            log "OK" "TPU-MLIR 1.7 environment verified successfully at ${TPU_ENV_DIR}"
+            TPU_MLIR_READY=1
+          else
+            log "WARN" "TPU-MLIR 1.7 installed, but import check failed. Verify manually in ${TPU_ENV_DIR}."
+          fi
+        else
+          log "WARN" "TPU-MLIR 1.7 pip install failed. You can retry from the Models tab in DuoS Vision Studio."
+        fi
+      fi
+    else
+      log "WARN" "uv installation failed; skipping TPU-MLIR 1.7 setup."
+    fi
+  fi
+fi
+
+# ------------------------------------------------------------------------------
 # 4. Write non-secret environment configuration files
 # ------------------------------------------------------------------------------
 ENV_SH="${SCRIPT_DIR}/duos-env.sh"
@@ -581,6 +660,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
 # Auto-generated by scripts/install-linux.sh on ${TIMESTAMP}
 # Source this file before native Linux builds: source scripts/duos-env.sh
 export MILKV_DUO_SDK="${SDK_DIR}"
+export DUOS_TPU_ENV_DIR="${TPU_ENV_DIR}"
 EOF
   [[ -n "${BIG_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${BIG_CORE_CC}")" >> "${ENV_SH}"
   [[ -n "${LITTLE_CORE_CC}" ]] && printf 'export PATH="%s:$PATH"\n' "$(dirname "${LITTLE_CORE_CC}")" >> "${ENV_SH}"
@@ -589,9 +669,9 @@ EOF
 
   # Write .duos-env.json only on native Linux (on WSL 2, install-windows.ps1 writes the Windows host config)
   if [[ "${SDK_ONLY}" -eq 0 ]]; then
-    python3 - "${REPO_ROOT}/.duos-env.json" "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" <<'PY'
+    python3 - "${REPO_ROOT}/.duos-env.json" "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" "${TPU_ENV_DIR}" <<'PY'
 import json, sys
-out_path, sdk_dir, big_cc, little_cc, sdcc_bin = sys.argv[1:6]
+out_path, sdk_dir, big_cc, little_cc, sdcc_bin, tpu_env_dir = sys.argv[1:7]
 cfg = {
     "execBackend": "native-linux",
     "wslDistro": "",
@@ -599,6 +679,7 @@ cfg = {
     "bigCoreGcc": big_cc,
     "littleCoreGcc": little_cc,
     "sdcc": sdcc_bin,
+    "tpuEnvDir": tpu_env_dir,
 }
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
@@ -610,12 +691,13 @@ else
 fi
 
 # Emit machine-parseable summary line for install-windows.ps1
-printf 'DUOS_RESULT sdkDir=%s bigCoreGcc=%s littleCoreGcc=%s sdcc=%s\n' \
-  "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}"
+printf 'DUOS_RESULT sdkDir=%s bigCoreGcc=%s littleCoreGcc=%s sdcc=%s tpuEnvDir=%s tpuMlirReady=%s\n' \
+  "${SDK_DIR}" "${BIG_CORE_CC}" "${LITTLE_CORE_CC}" "${SDCC_BIN}" "${TPU_ENV_DIR}" "${TPU_MLIR_READY}"
 
 log "INFO" "================================================================="
 log "INFO" "Summary:"
 log "INFO" "  MILKV_DUO_SDK : ${SDK_DIR}"
+log "INFO" "  TPU-MLIR Env  : ${TPU_ENV_DIR} (ready=${TPU_MLIR_READY})"
 log "INFO" "  Big Core GCC  : ${BIG_CORE_CC:-MISSING}"
 log "INFO" "  Little Core   : ${LITTLE_CORE_CC:-MISSING}"
 log "INFO" "  SDCC (8051)   : ${SDCC_BIN:-MISSING}"

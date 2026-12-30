@@ -25,10 +25,12 @@ Opsi:
 - `--dry-run` — cetak rencana perintah tanpa mengubah sistem
 - `--sdk-only` — hanya dependensi build & SDK (dipakai otomatis dari WSL 2)
 - `--skip-sdk` — lewati clone `duo-buildroot-sdk-v2` & `host-tools`
+- `--skip-tpu-mlir` — lewati instalasi venv Python 3.10 `tpu_mlir==1.7` (`~/tpu_env`)
+- `--tpu-env-dir <path>` — lokasi venv TPU-MLIR (default: `~/tpu_env`)
 - `--sdk-dir <path>` — lokasi instalasi SDK (default: `~/milkv-duo-sdk`)
 - `--yes` — mode non-interaktif untuk package manager
 
-Helper environment shell akan ditulis ke `scripts/duos-env.sh` dan konfigurasi non-rahasia ke `.duos-env.json`.
+Helper environment shell akan ditulis ke `scripts/duos-env.sh` dan konfigurasi non-rahasia ke `.duos-env.json` (termasuk `tpuEnvDir` untuk konversi ONNX → `.cvimodel`).
 
 ---
 
@@ -40,7 +42,7 @@ Jalankan di **PowerShell**:
 # Simulasi / cek tanpa mengubah sistem
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -DryRun
 
-# Instalasi penuh
+# Instalasi penuh (otomatis termasuk venv TPU-MLIR 1.7 di dalam WSL 2)
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
 ```
 
@@ -49,6 +51,8 @@ Opsi:
 - `-Distro Ubuntu-22.04` — pilih distro WSL 2 (default: auto-deteksi Ubuntu)
 - `-SdkDir /home/<user>/milkv-duo-sdk` — lokasi SDK di dalam WSL 2
 - `-SkipSdk` — lewati clone SDK V2 di dalam WSL 2
+- `-SkipTpuMlir` — lewati instalasi venv Python 3.10 `tpu_mlir==1.7` di dalam WSL 2
+- `-TpuEnvDir /home/<user>/tpu_env` — lokasi venv TPU-MLIR di dalam WSL 2
 - `-SkipNpm` — lewati `npm ci` di Windows
 
 > Jika WSL 2 baru pertama kali diaktifkan, skrip akan berhenti dengan exit code `3010` dan meminta reboot Windows. Setelah reboot dan user Linux WSL dibuat, jalankan ulang perintah yang sama — semua langkah yang sudah selesai akan otomatis dilewati.
