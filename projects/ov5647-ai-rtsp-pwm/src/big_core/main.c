@@ -394,11 +394,6 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
     usleep(10000);
-    s32Ret = CVI_MIPI_SetMipiReset(cfg.mipi_dev, 0);
-    if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_MIPI_SetMipiReset(0) failed: 0x%x\n", s32Ret);
-        return -1;
-    }
     if (stSnsOv5647_Obj.pfnSnsProbe) {
         s32Ret = stSnsOv5647_Obj.pfnSnsProbe(vi_pipe);
         if (s32Ret != CVI_SUCCESS) {
