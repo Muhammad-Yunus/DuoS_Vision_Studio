@@ -661,6 +661,16 @@ static int init_vi_isp_pipeline(void) {
             return -1;
         }
     }
+    s32Ret = CVI_MIPI_SetSensorReset(cfg.mipi_dev, 1);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetSensorReset(1) failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    s32Ret = CVI_MIPI_SetMipiReset(cfg.mipi_dev, 1);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetMipiReset(1) failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
     s32Ret = CVI_MIPI_SetMipiAttr(vi_pipe, (CVI_VOID *)&combo_attr);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_MIPI_SetMipiAttr failed: 0x%x\\n", s32Ret);
@@ -678,6 +688,11 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
     usleep(10000);
+    s32Ret = CVI_MIPI_SetMipiReset(cfg.mipi_dev, 0);
+    if (s32Ret != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] CVI_MIPI_SetMipiReset(0) failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
     if (stSnsOv5647_Obj.pfnSnsProbe) {
         s32Ret = stSnsOv5647_Obj.pfnSnsProbe(vi_pipe);
         if (s32Ret != CVI_SUCCESS) {
@@ -699,6 +714,7 @@ static int init_vi_isp_pipeline(void) {
     vi_dev_attr.stSize.u32Height = VI_HEIGHT;
     vi_dev_attr.enInputDataType = VI_DATA_TYPE_RGB;
     vi_dev_attr.stWDRAttr.enWDRMode = WDR_MODE_NONE;
+    vi_dev_attr.snrFps = VI_FPS;
 
     s32Ret = CVI_VI_SetDevAttr(vi_dev, &vi_dev_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1030,7 +1046,8 @@ ${
     MMF_CHN_S rgn_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
     RGN_CHN_ATTR_S rgn_chn_attr;
     memset(&rgn_chn_attr, 0, sizeof(rgn_chn_attr));
-    rgn_chn_attr.bShow = CVI_TRUE;
+    /* Keep overlay hidden until a canvas update actually draws into it */
+    rgn_chn_attr.bShow = CVI_FALSE;
     rgn_chn_attr.enType = OVERLAY_RGN;
     rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32X = 0;
     rgn_chn_attr.unChnAttr.stOverlayChn.stPoint.s32Y = 0;
@@ -1776,6 +1793,40 @@ ${
         CVI_S32 vpss_ret = CVI_VPSS_GetChnFrame(0, 0, &frame, 1000);
         if (vpss_ret == CVI_SUCCESS) {
             g_vpss_chn0_frames++;
+            if (g_vpss_chn0_frames == 1 || g_vpss_chn0_frames == 30) {
+                uint64_t phy = frame.stVFrame.u64PhyAddr[0];
+                uint32_t len = frame.stVFrame.u32Length[0];
+                if (phy != 0 && len > 0) {
+                    uint8_t *buf = (uint8_t *)CVI_SYS_Mmap(phy, len);
+                    if (buf && buf != (uint8_t *)-1) {
+                        uint32_t samples = 0, nonzero = 0, pmin = 255, pmax = 0;
+                        uint64_t sum = 0;
+                        uint32_t step = len > 4096U ? (len / 4096U) : 1U;
+                        for (uint32_t i = 0; i < len && samples < 4096U; i += step) {
+                            uint8_t v = buf[i];
+                            if (v < pmin) pmin = v;
+                            if (v > pmax) pmax = v;
+                            if (v != 0) nonzero++;
+                            sum += v;
+                            samples++;
+                        }
+                        printf("[INFO] VPSS Chn0 frame #%llu: %ux%u fmt=%d phy=0x%llx len=%u min=%u max=%u avg=%u nonzero=%u/%u\\n",
+                               (unsigned long long)g_vpss_chn0_frames,
+                               frame.stVFrame.u32Width, frame.stVFrame.u32Height,
+                               (int)frame.stVFrame.enPixelFormat,
+                               (unsigned long long)phy, len,
+                               pmin, pmax, samples ? (unsigned int)(sum / samples) : 0U,
+                               nonzero, samples);
+                        CVI_SYS_Munmap(buf, len);
+                    } else {
+                        printf("[WARN] VPSS Chn0 frame #%llu mmap failed (phy=0x%llx, len=%u)\\n",
+                               (unsigned long long)g_vpss_chn0_frames, (unsigned long long)phy, len);
+                    }
+                } else {
+                    printf("[WARN] VPSS Chn0 frame #%llu empty buffer (phy=0x%llx, len=%u)\\n",
+                           (unsigned long long)g_vpss_chn0_frames, (unsigned long long)phy, len);
+                }
+            }
 ${
   tpuNode
     ? isScrfd
