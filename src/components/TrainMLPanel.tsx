@@ -823,12 +823,31 @@ export function TrainMLPanel() {
       pushToastLog('WARN', msg);
       return;
     }
-    updateNodeConfig(tpu.id, {
+    const lower = name.toLowerCase();
+    const inferredArch = /yolo[v_-]?11/.test(lower)
+      ? 'yolov11'
+      : /yolo[v_-]?10/.test(lower)
+        ? 'yolov10'
+        : /yolo[v_-]?8/.test(lower)
+          ? 'yolov8'
+          : undefined;
+    const inferredClasses =
+      /80[_-]?class/.test(lower) || /coco/.test(lower) ? 80 : undefined;
+    const patch: Record<string, unknown> = {
       modelPath: `/mnt/data/models/${name}`,
       inputSize,
       quantization: quantize === 'F16' ? 'BF16' : quantize,
-    });
-    const msg = `Bound /mnt/data/models/${name} → ${tpu.data.instanceName}.`;
+    };
+    if (tpu.data.typeId !== 'scrfd_detector') {
+      if (inferredArch) patch.modelArch = inferredArch;
+      if (inferredClasses) patch.numClasses = inferredClasses;
+    }
+    updateNodeConfig(tpu.id, patch);
+    const metaParts: string[] = [];
+    if (patch.modelArch) metaParts.push(`arch=${patch.modelArch}`);
+    if (patch.numClasses) metaParts.push(`cls=${patch.numClasses}`);
+    const suffix = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
+    const msg = `Bound /mnt/data/models/${name} → ${tpu.data.instanceName}${suffix}.`;
     setBanner({ type: 'ok', text: msg });
     pushToastLog('OK', msg);
   };

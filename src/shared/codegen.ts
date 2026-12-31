@@ -87,7 +87,17 @@ export function generateProjectFiles(
   // YOLOv11 .cvimodel with the YOLOv8 template fails in onModelOpened with
   // 0xc0010102 (EN_CVI_TDL_FAILED_OPEN_MODEL, "stride not equal"). Select the
   // matching template from the node config (default yolov8 for backward compat).
-  const modelArch = String(tpuNode?.data.config.modelArch ?? 'yolov8').toLowerCase();
+  const rawModelPath = String(tpuNode?.data.config.modelPath ?? '').toLowerCase();
+  const configuredArch = String(tpuNode?.data.config.modelArch ?? '').toLowerCase();
+  const inferredArchFromPath = /yolo[v_-]?11/.test(rawModelPath)
+    ? 'yolov11'
+    : /yolo[v_-]?10/.test(rawModelPath)
+      ? 'yolov10'
+      : '';
+  const modelArch =
+    configuredArch && configuredArch !== 'yolov8'
+      ? configuredArch
+      : inferredArchFromPath || configuredArch || 'yolov8';
   const tdlModelEnum = isScrfd
     ? 'CVI_TDL_SUPPORTED_MODEL_SCRFDFACE'
     : modelArch === 'yolov11'
@@ -2068,7 +2078,8 @@ ${isYoloDetection ? `        cvtdl_det_algo_param_t alg_param = CVI_TDL_GetDetec
         CVI_TDL_SetDetectionAlgoParam(g_tdl_handle, ${tdlModelEnum}, alg_param);
 ` : ''}        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, ${tdlModelEnum}, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
-            fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\\n", MODEL_PATH, tdl_ret);
+            fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x, arch=${tdlModelEnum}, cls=${numClasses})\\n", MODEL_PATH, tdl_ret);
+            fprintf(stderr, "[HINT] Check Model Arch/Num Classes, fused preprocess, or 6-branch raw head. Board syslog: grep TDLSDK /var/log/messages | tail -n 10\\n");
             goto out;
         }
 ${isFusedCvimodel ? `        /* Fused-preprocess model: the 1/255 normalize is baked into the TPU graph,
@@ -2329,7 +2340,7 @@ ${
                     rects[i].score = obj_meta.info[i].bbox.score;
                     rects[i].class_id = obj_meta.info[i].classes;
                     if (obj_meta.info[i].name[0]) {
-                        strncpy(rects[i].label, obj_meta.info[i].name, sizeof(rects[i].label) - 1);
+                        snprintf(rects[i].label, sizeof(rects[i].label), "%s", obj_meta.info[i].name);
                     } else {
                         snprintf(rects[i].label, sizeof(rects[i].label), "cls%d", obj_meta.info[i].classes);
                     }
