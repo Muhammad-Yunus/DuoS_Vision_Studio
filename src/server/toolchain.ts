@@ -391,7 +391,20 @@ async function hasLinuxCommandAsync(ctx: ResolvedExecContext, cmdOrPath: string)
   }
 }
 
+async function warmUpWsl(ctx: ResolvedExecContext): Promise<void> {
+  if (ctx.backend !== 'wsl2' || !ctx.wslDistro) return;
+  // WSL 3 suspends idle VMs; the first wsl.exe call pays a multi-second cold
+  // start that blows past the short probe/syntax-check timeouts. Resume the
+  // distro once with a generous budget so subsequent probes run on a live VM.
+  try {
+    await execFileAsync('wsl.exe', ['-d', ctx.wslDistro, '--', 'true'], { timeout: 90_000 });
+  } catch {
+    // distro missing or resume failed - probes below will report the real error
+  }
+}
+
 async function probeToolchains(ctx: ResolvedExecContext): Promise<ToolchainStatus> {
+  await warmUpWsl(ctx);
   const [bigCoreGcc, littleCoreGcc, sdcc, ssh, scp, ffprobe] = await Promise.all([
     hasLinuxCommandAsync(ctx, ctx.bigCoreGcc),
     hasLinuxCommandAsync(ctx, ctx.littleCoreGcc),
@@ -687,7 +700,7 @@ export async function runProjectBuild(
       const wrappedSh = wrapLinuxCommand(ctx, 'sh', shArgs);
       push('CMD', `${wrappedSh.bin} ${wrappedSh.args.join(' ')}`);
       try {
-        const shCode = await runSpawned(wrappedSh.bin, wrappedSh.args, projectDir, push, 10_000);
+        const shCode = await runSpawned(wrappedSh.bin, wrappedSh.args, projectDir, push, 30_000);
         if (shCode !== 0) {
           throw new Error(`pinmux_setup.sh syntax check failed (exit ${shCode})`);
         }

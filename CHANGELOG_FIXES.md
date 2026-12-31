@@ -2,6 +2,19 @@
 Catatan perbaikan terverifikasi. Terbaru di atas.
 <!-- ENTRI BARU DI BAWAH BARIS INI -->
 
+### Fix #10 — Build `sh -n pinmux_setup.sh` timeout 10000ms setiap kali WSL dingin (WSL 3 auto-suspend): Gejala + Akar
+| | |
+|---|---|
+| Tanggal | 2026-12-31 |
+| File | `src/server/toolchain.ts` (fungsi baru `warmUpWsl()` dipanggil di awal `probeToolchains()`, timeout `sh -n` 10_000 → 30_000) |
+| Masalah | Build (target=all maupun big_core) selalu gagal di step pre-check: `[ERROR] Command timed out after 10000ms: wsl.exe` saat menjalankan `sh -n .../pinmux_setup.sh`. WSL 3.0.5 meng-suspend VM setelah ~8 detik idle; cold-start/resume distro makan >10 detik sehingga setiap build setelah jeda (atau setelah `probeToolchains` menjalankan `which` beberapa kali) gagal di gate syntax check. |
+| Akar | `runProjectBuild()` memanggil `probeToolchains()` yang menjalankan 3 probe `which` (timeout 8s masing-masing) — di VM dingin, WSL cold-start terjadi di probe pertama dan memakan budget timeout berikutnya; lalu syntax check `sh -n` (timeout 10s) ikut gagal karena VM belum sepenuhnya siap. Tidak ada warm-up eksplisit. |
+| Fix | (1) `warmUpWsl(ctx)`: sebelum probe, jalankan `wsl.exe -d <distro> -- true` dengan timeout 90s — resume distro sekali, semua probe & compile berikutnya jalan di VM yang sudah hidup. (2) Timeout `sh -n` dinaikkan 10s → 30s sebagai jaring pengaman. Compile gcc tetap 60s (cukup karena VM sudah warm). |
+| Verifikasi | ✅ TERVERIFIKASI — build `face-detection` target=all setelah fix: SUCCESS, 3 artifact (`duos_vision_app.elf` 166248 B, `freertos_app.o` 5008 B, `mcu8051_main.ihx` 588 B), durasi 148.7s (termasuk warm-up saat WSL dingin). Sebelum fix: gagal 2× berturut di step `sh -n`. `npm run lint` (tsc --noEmit) bersih. |
+| Pelajaran | (1) WSL 3 auto-suspend idle VM — anggap WSL SELALU dingin di command pertama; siapkan budget cold-start (resumen distro ~10-90s). (2) Probe toolchain multi-`which` memperburuk cold-start karena tiap probe punya budget timeout sendiri. (3) Jangan pakai timeout 8-10s untuk command WSL pertama di satu sesi; minimal warm-up sekali dengan budget longgar. |
+| Log Keyword | `Command timed out after 10000ms: wsl.exe`, `sh -n`, `pinmux_setup.sh`, `warmUpWsl`, WSL auto-suspend, cold-start |
+| Deploy | ✅ LIVE di source (commit menyusul) — terverifikasi build lokal 2026-12-31 |
+
 ### Fix #9 — YOLOv11 objs=0 di semua threshold (INT8 & F16) — normalisasi ganda VPSS×TPU: Gejala + Akar
 | | |
 |---|---|
