@@ -63,6 +63,7 @@ export function TopToolbar() {
   const [keyBusy, setKeyBusy] = useState<'gen' | 'install' | null>(null);
   const [deviceNotice, setDeviceNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [confirmReboot, setConfirmReboot] = useState(false);
 
   const setEditorMode = useStudioStore((s) => s.setEditorMode);
   const setViewMode = useStudioStore((s) => s.setViewMode);
@@ -72,6 +73,7 @@ export function TopToolbar() {
   const deployProject = useStudioStore((s) => s.deployProject);
   const installRunnerService = useStudioStore((s) => s.installRunnerService);
   const controlApp = useStudioStore((s) => s.controlApp);
+  const rebootBoard = useStudioStore((s) => s.rebootBoard);
   const connectMqttBridge = useStudioStore((s) => s.connectMqttBridge);
   const updateBoardSettings = useStudioStore((s) => s.updateBoardSettings);
   const checkBoardStatus = useStudioStore((s) => s.checkBoardStatus);
@@ -97,6 +99,7 @@ export function TopToolbar() {
     setSshPassword('');
     setDeviceNotice(null);
     setCopiedCmd(false);
+    setConfirmReboot(false);
     setOpenMenu('device');
   };
 
@@ -929,6 +932,46 @@ export function TopToolbar() {
                             {runnerBusy === act ? '...' : act === 'status' ? 'Sync' : act}
                           </button>
                         ))}
+                      </div>
+                      <div className="pt-1 border-t border-slate-200/80">
+                        {!confirmReboot ? (
+                          <button
+                            type="button"
+                            disabled={runnerBusy !== null}
+                            onClick={() => setConfirmReboot(true)}
+                            className="w-full h-6 px-2 text-[10.5px] font-medium rounded border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 disabled:opacity-50 flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <ArrowSyncRegular className="w-3 h-3" />
+                            <span>{runnerBusy === 'reboot' ? 'Rebooting...' : 'Reboot Board'}</span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={runnerBusy !== null}
+                              onClick={async () => {
+                                setConfirmReboot(false);
+                                setDeviceNotice(null);
+                                const r = await rebootBoard();
+                                setDeviceNotice(
+                                  r.ok
+                                    ? { kind: 'ok', text: 'Reboot sent — waiting for board (~15–25s)...' }
+                                    : { kind: 'err', text: r.error || 'Reboot failed.' }
+                                );
+                              }}
+                              className="flex-1 h-6 px-2 text-[10.5px] font-semibold rounded bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-50"
+                            >
+                              Confirm Reboot
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmReboot(false)}
+                              className="h-6 px-2 text-[10.5px] font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}

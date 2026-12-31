@@ -1817,3 +1817,182 @@ export async function controlBoardApp(
     };
   }
 }
+
+export type BoardLogSource = 'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps';
+
+export interface BoardRuntimeSummary {
+  appRunning: boolean;
+  appPid: number;
+  appState: string;
+  mqttRunning: boolean;
+  mqttPid: number;
+  rtspListening: boolean;
+  mqttListening: boolean;
+  uptime: string;
+  memInfo: string;
+}
+
+export async function rebootBoard(
+  rawBoardIp: string,
+  override?: { sshUser?: string; sshPort?: number }
+): Promise<{ ok: boolean; output: string; error?: string }> {
+  const sshUser = String(override?.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(override?.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, output: '', error: target.error };
+  }
+
+  // Sync exFAT/filesystems first, then detach reboot so SSH exits cleanly instead of hanging.
+  const remoteCmd =
+    'sync; (sleep 1; /sbin/reboot || reboot || /sbin/reboot -f) >/dev/null 2>&1 </dev/null & echo "[OK] Reboot triggered"';
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 10_000 }
+    );
+    const out = `${stdout}${stderr ? `\n${stderr}` : ''}`.trim();
+    return { ok: true, output: out || '[OK] Reboot triggered' };
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const out = `${e.stdout || ''}${e.stderr || ''}`.trim();
+    // Connection drop right after issuing reboot is expected on fast kernels
+    if (out.includes('[OK] Reboot triggered') || /closed by remote host|broken pipe/i.test(out)) {
+      return { ok: true, output: out || '[OK] Reboot triggered' };
+    }
+    return { ok: false, output: out, error: out || e.message || 'SSH reboot failed' };
+  }
+}
+
+export async function fetchBoardLogs(
+  rawBoardIp: string,
+  options: {
+    source?: BoardLogSource;
+    lines?: number;
+    sshUser?: string;
+    sshPort?: number;
+  }
+): Promise<{
+  ok: boolean;
+  source: BoardLogSource;
+  lines: number;
+  output: string;
+  summary?: BoardRuntimeSummary;
+  fetchedAt: string;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const allowedSources = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'mqtt', 'ps']);
+  const source: BoardLogSource = allowedSources.has(options.source as BoardLogSource)
+    ? (options.source as BoardLogSource)
+    : 'runtime';
+  const lines = Math.max(20, Math.min(500, Math.round(Number(options.lines) || 120)));
+  const fetchedAt = new Date().toISOString();
+
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, source, lines, output: '', fetchedAt, error: target.error };
+  }
+
+  let remoteCmd: string;
+  if (source === 'dmesg') {
+    remoteCmd = `dmesg 2>&1 | tail -n ${lines}`;
+  } else if (source === 'app') {
+    remoteCmd = `if [ -f /tmp/duos_app.log ]; then tail -n ${lines} /tmp/duos_app.log 2>&1; else echo "(log file /tmp/duos_app.log not found)"; fi`;
+  } else if (source === 'mqtt') {
+    remoteCmd = `if [ -f /tmp/duos_mqttd.log ]; then tail -n ${lines} /tmp/duos_mqttd.log 2>&1; else echo "(log file /tmp/duos_mqttd.log not found)"; fi`;
+  } else if (source === 'ps') {
+    remoteCmd = 'ps -ef 2>/dev/null || ps';
+  } else {
+    remoteCmd = [
+      'app_pid="$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\' || true)"',
+      'app_state=""',
+      '[ -n "$app_pid" ] && [ -r "/proc/$app_pid/status" ] && app_state="$(awk \'/^State:/ {print $2}\' "/proc/$app_pid/status" 2>/dev/null || true)"',
+      'mqtt_pid="$(pidof duos_mqttd.elf 2>/dev/null | awk \'{print $1}\' || true)"',
+      'rtsp_listen=0',
+      '(grep -qE \':022A[[:space:]].*[[:space:]]0A[[:space:]]\' /proc/net/tcp /proc/net/tcp6 2>/dev/null) && rtsp_listen=1',
+      'mqtt_listen=0',
+      '(grep -qE \':075B[[:space:]].*[[:space:]]0A[[:space:]]\' /proc/net/tcp /proc/net/tcp6 2>/dev/null) && mqtt_listen=1',
+      'up="$(awk \'{s=int($1); m=int(s/60); h=int(m/60); m=m%60; s=s%60; if(h>0) printf "%dh %dm %ds",h,m,s; else printf "%dm %ds",m,s}\' /proc/uptime 2>/dev/null || echo \'?\')"',
+      'mem="$(awk \'/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} /^MemFree:/{f=int($2/1024)} END{avail=(a>0?a:f); printf "%d/%d MB free",avail,t}\' /proc/meminfo 2>/dev/null || echo \'?\')"',
+      'printf "__DUOS_SUMMARY__ app_pid=%s app_state=%s mqtt_pid=%s rtsp=%s mqtt=%s uptime=%s mem=%s\\n" "${app_pid:-0}" "${app_state:-NONE}" "${mqtt_pid:-0}" "$rtsp_listen" "$mqtt_listen" "$(echo "$up" | tr \' \' \'_\')" "$(echo "$mem" | tr \' \' \'_\')"',
+      'echo "=== Runtime Status ==="',
+      'echo "App    : $([ -n "$app_pid" ] && echo "RUNNING pid=$app_pid state=${app_state:-?}" || echo "STOPPED")"',
+      'echo "MQTT   : $([ -n "$mqtt_pid" ] && echo "RUNNING pid=$mqtt_pid" || echo "STOPPED")"',
+      'echo "RTSP   : $([ "$rtsp_listen" = "1" ] && echo ":554 LISTEN" || echo ":554 CLOSED")"',
+      'echo "Broker : $([ "$mqtt_listen" = "1" ] && echo ":1883 LISTEN" || echo ":1883 CLOSED")"',
+      'echo "Uptime : $up | Memory: $mem"',
+      'if [ -r /proc/cvitek/venc ]; then echo "--- /proc/cvitek/venc ---"; head -n 20 /proc/cvitek/venc 2>/dev/null || true; fi',
+      `echo "=== /tmp/duos_app.log (last ${lines}) ==="`,
+      `if [ -f /tmp/duos_app.log ]; then tail -n ${lines} /tmp/duos_app.log 2>&1; else echo "(log file /tmp/duos_app.log not found)"; fi`,
+    ].join('; ');
+  }
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 }
+    );
+
+    let summary: BoardRuntimeSummary | undefined;
+    const rawLines = stdout.split(/\r?\n/);
+    const filtered: string[] = [];
+    for (const line of rawLines) {
+      if (line.startsWith('__DUOS_SUMMARY__ ')) {
+        const kv: Record<string, string> = {};
+        for (const pair of line.slice('__DUOS_SUMMARY__ '.length).trim().split(/\s+/)) {
+          const eq = pair.indexOf('=');
+          if (eq > 0) kv[pair.slice(0, eq)] = pair.slice(eq + 1);
+        }
+        const appPid = Number(kv.app_pid || 0);
+        const mqttPid = Number(kv.mqtt_pid || 0);
+        summary = {
+          appRunning: appPid > 0,
+          appPid,
+          appState: kv.app_state && kv.app_state !== 'NONE' ? kv.app_state : '',
+          mqttRunning: mqttPid > 0,
+          mqttPid,
+          rtspListening: kv.rtsp === '1',
+          mqttListening: kv.mqtt === '1',
+          uptime: (kv.uptime || '?').replace(/_/g, ' '),
+          memInfo: (kv.mem || '?').replace(/_/g, ' '),
+        };
+      } else {
+        filtered.push(line);
+      }
+    }
+
+    const out = `${filtered.join('\n')}${stderr ? `\n${stderr}` : ''}`.trim();
+    return { ok: true, source, lines, output: out, summary, fetchedAt };
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const out = `${e.stdout || ''}${e.stderr || ''}`.trim();
+    return {
+      ok: false,
+      source,
+      lines,
+      output: out,
+      fetchedAt,
+      error: out || e.message || 'Failed to read board logs over SSH',
+    };
+  }
+}
+

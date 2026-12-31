@@ -84,7 +84,7 @@ interface StudioState {
   editorMode: EditorMode;
   viewMode: ViewMode;
   rightTab: 'preview' | 'properties';
-  consoleTab: 'build' | 'uart' | 'problems';
+  consoleTab: 'build' | 'uart' | 'board' | 'problems';
   consoleCollapsed: boolean;
   autoScroll: boolean;
   baudRate: number;
@@ -116,14 +116,14 @@ interface StudioState {
   consoleLogs: ConsoleEntry[];
   telemetry: TelemetryData;
   liveDetections: LiveDetectionsPacket | null;
-  runnerBusy: 'install' | 'start' | 'stop' | 'restart' | 'status' | null;
+  runnerBusy: 'install' | 'start' | 'stop' | 'restart' | 'status' | 'reboot' | null;
   osdDesignerOpen: boolean;
 
   // Actions
   setEditorMode: (mode: EditorMode) => void;
   setViewMode: (mode: ViewMode) => void;
   setRightTab: (tab: 'preview' | 'properties') => void;
-  setConsoleTab: (tab: 'build' | 'uart' | 'problems') => void;
+  setConsoleTab: (tab: 'build' | 'uart' | 'board' | 'problems') => void;
   setConsoleCollapsed: (collapsed: boolean) => void;
   setAutoScroll: (v: boolean) => void;
   setBaudRate: (baud: number) => void;
@@ -183,6 +183,28 @@ interface StudioState {
   controlApp: (
     action: 'start' | 'stop' | 'restart' | 'status'
   ) => Promise<{ ok: boolean; status?: { app_running?: boolean; app_pid?: number }; error?: string }>;
+  rebootBoard: () => Promise<{ ok: boolean; error?: string }>;
+  fetchBoardLogs: (
+    source: 'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps',
+    lines?: number
+  ) => Promise<{
+    ok: boolean;
+    source: string;
+    output: string;
+    fetchedAt?: string;
+    summary?: {
+      appRunning: boolean;
+      appPid: number;
+      appState: string;
+      mqttRunning: boolean;
+      mqttPid: number;
+      rtspListening: boolean;
+      mqttListening: boolean;
+      uptime: string;
+      memInfo: string;
+    };
+    error?: string;
+  }>;
   updateBoardSettings: (patch: Partial<Pick<ProjectMetadata, 'boardIp' | 'sshUser' | 'sshPort' | 'baudRate'>>) => void;
   uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; models?: ProjectBundle['models']; ptConvert?: { ok: boolean; outputFile?: string; error?: string }; error?: string }>;
   setModels: (models: ProjectBundle['models']) => void;
@@ -1172,6 +1194,144 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     } catch (err) {
       set({ runnerBusy: null });
       return { ok: false, error: (err as Error).message };
+    }
+  },
+
+  rebootBoard: async () => {
+    const s = get();
+    set({ runnerBusy: 'reboot', consoleTab: 'build', consoleCollapsed: false });
+    try {
+      const resp = await fetch('/api/board/reboot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!resp.ok || !data.ok) {
+        set({ runnerBusy: null });
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+
+      set((prev) => ({
+        runnerBusy: null,
+        boardStatus: {
+          ...prev.boardStatus,
+          status: 'checking',
+          reachable: false,
+          sshOk: false,
+          sshError: 'Rebooting board...',
+        },
+        telemetry: { ...prev.telemetry, appRunning: false, appPid: 0 },
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole(
+            'build',
+            'WARN',
+            `Board ${prev.project.boardIp} is rebooting — polling SSH until back online...`
+          ),
+        ],
+      }));
+
+      // Poll up to ~45s for the Milk-V Duo S to finish rebooting
+      let attempt = 0;
+      const maxAttempts = 15;
+      const pollTimer = window.setInterval(async () => {
+        attempt += 1;
+        const cur = get();
+        if (attempt === 1) return; // give board a few seconds to actually go down
+        const res = await cur.checkBoardStatus({
+          boardIp: cur.project.boardIp,
+          sshUser: cur.project.sshUser,
+          sshPort: cur.project.sshPort,
+        });
+        if (res?.sshOk) {
+          window.clearInterval(pollTimer);
+          set((prev) => ({
+            consoleLogs: [
+              ...prev.consoleLogs.slice(-399),
+              makeConsole(
+                'build',
+                'OK',
+                `Milk-V Duo S (${prev.project.boardIp}) is back online after reboot!`
+              ),
+            ],
+          }));
+          void get().connectMqttBridge(1883);
+        } else if (attempt >= maxAttempts) {
+          window.clearInterval(pollTimer);
+          set((prev) => ({
+            consoleLogs: [
+              ...prev.consoleLogs.slice(-399),
+              makeConsole(
+                'build',
+                'WARN',
+                'Board did not respond within 45s after reboot — check USB/network and click Check SSH.'
+              ),
+            ],
+          }));
+        }
+      }, 3000);
+
+      return { ok: true };
+    } catch (err) {
+      set({ runnerBusy: null });
+      return { ok: false, error: (err as Error).message };
+    }
+  },
+
+  fetchBoardLogs: async (source, lines = 120) => {
+    const s = get();
+    try {
+      const resp = await fetch('/api/board/logs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+          source,
+          lines,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        source?: string;
+        output?: string;
+        fetchedAt?: string;
+        summary?: {
+          appRunning: boolean;
+          appPid: number;
+          appState: string;
+          mqttRunning: boolean;
+          mqttPid: number;
+          rtspListening: boolean;
+          mqttListening: boolean;
+          uptime: string;
+          memInfo: string;
+        };
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        return {
+          ok: false,
+          source,
+          output: data.output || '',
+          error: data.error || `HTTP ${resp.status}`,
+        };
+      }
+      return {
+        ok: true,
+        source: data.source || source,
+        output: data.output || '',
+        fetchedAt: data.fetchedAt,
+        summary: data.summary,
+      };
+    } catch (err) {
+      return { ok: false, source, output: '', error: (err as Error).message };
     }
   },
 

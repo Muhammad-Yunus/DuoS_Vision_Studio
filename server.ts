@@ -35,9 +35,12 @@ import {
 } from './src/server/tpuMlir.ts';
 import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
 import {
+  BoardLogSource,
   checkBoardConnection,
   controlBoardApp,
   detectToolchains,
+  fetchBoardLogs,
+  rebootBoard,
   generateLocalSshKey,
   getCachedToolchains,
   installBoardRunnerAndMqtt,
@@ -658,6 +661,62 @@ async function startServer() {
           appRunning: Boolean(result.status.app_running),
           appPid: Number(result.status.app_pid ?? 0),
           runnerInstalled: true,
+        });
+      }
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/reboot', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+      };
+      const result = await rebootBoard(String(boardIp || ''), { sshUser, sshPort });
+      if (result.ok) {
+        broadcast('telemetry', { appRunning: false, appPid: 0 });
+        broadcast('console', {
+          id: `reboot-${Date.now()}`,
+          timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+          channel: 'build',
+          level: 'WARN',
+          text: `Reboot signal sent to ${String(boardIp || '')}. Waiting for board to come back online...`,
+        });
+      }
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/logs', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, source, lines } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        source?: BoardLogSource;
+        lines?: number;
+      };
+      const allowed = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'mqtt', 'ps']);
+      if (source !== undefined && !allowed.has(source)) {
+        res.status(400).json({ ok: false, error: 'Invalid log source.' });
+        return;
+      }
+      const result = await fetchBoardLogs(String(boardIp || ''), {
+        source,
+        lines,
+        sshUser,
+        sshPort,
+      });
+      if (result.ok && result.summary) {
+        broadcast('telemetry', {
+          appRunning: result.summary.appRunning,
+          appPid: result.summary.appPid,
         });
       }
       res.status(result.ok ? 200 : 422).json(result);
