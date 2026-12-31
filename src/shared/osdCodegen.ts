@@ -565,6 +565,7 @@ ${staticDrawCalls.join('\n')}
         int hlen = (int)strlen(hbuf);
         int hw = hlen * 6 * ${fpsScale} - ${fpsScale} + ${fpsPadX * 2};
         int hh = 7 * ${fpsScale} + ${fpsPadY * 2};
+        (void)hw; (void)hh;
         ${fpsCoordCode}
         if (hx < 0) hx = 0;
         if (hy < 0) hy = 0;

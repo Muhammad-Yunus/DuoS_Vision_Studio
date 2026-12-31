@@ -1146,22 +1146,30 @@ export async function runRealDeploy(
     '-o', 'StrictHostKeyChecking=accept-new',
   ];
 
-  // Step 1: Kill any running app instance (KILL-only) & backup previous binary.
-  // SIGTERM is deliberately NEVER used: on the old binary it triggers user-space
-  // media teardown (cleanup_pipeline), the kernel then releases the SG2000 driver
-  // AGAIN on close() -> double-release -> vi_stop_streaming busy-waits inside the
-  // kernel and the process becomes unkillable (the 467->882->1272 stuck loop).
-  // SIGKILL skips user-space teardown; the kernel's close() releases VI/VPSS
-  // cleanly. We do NOT delegate to the on-board runner here: the older installed
-  // runner stops via SIGTERM first and would itself trigger the stuck state.
+  // Step 1: Stop any running app instance safely via SIGUSR1 (VENC-only release),
+  // falling back to SIGKILL if it is an older/stuck binary.
+  // SIGTERM is deliberately NEVER used: on older binaries it triggers full
+  // user-space teardown (cleanup_pipeline) -> double-release -> vi_stop_streaming
+  // busy-wait. SIGUSR1 only releases VENC Chn 0 and calls _exit(0) on new binaries
+  // (preventing kernel cvi_venc "mod(VENC) job init fail, already inited" stale
+  // state across app restarts/flashes), and defaults to plain immediate termination
+  // on older binaries without a SIGUSR1 handler.
   // Step markers & MemAvailable help distinguish kernel lockup vs OOM vs exFAT stall.
   const prepCmd =
     'echo "[STEP] prep start"; ' +
     'MEM=$(awk \'/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} /^MemFree:/{f=int($2/1024)} END{avail=(a>0?a:f); printf "%d/%dMB",avail,t}\' /proc/meminfo 2>/dev/null || echo "?"); ' +
     'echo "[INFO] Board RAM free: $MEM"; ' +
-    'echo "[STEP] stopping app (SIGKILL)"; ' +
     'PIDS=$(pidof duos_vision_app.elf 2>/dev/null || true); ' +
-    'if [ -n "$PIDS" ]; then kill -9 $PIDS 2>/dev/null || true; sleep 1; fi; ' +
+    'if [ -n "$PIDS" ]; then ' +
+      'echo "[STEP] stopping app (SIGUSR1 VENC-only, fallback SIGKILL)"; ' +
+      'kill -USR1 $PIDS 2>/dev/null || true; ' +
+      'i=0; while [ "$i" -lt 25 ]; do ' +
+        'P=$(pidof duos_vision_app.elf 2>/dev/null || true); [ -z "$P" ] && break; ' +
+        'if sleep 0.1 2>/dev/null; then i=$((i+1)); else sleep 1; i=$((i+10)); fi; ' +
+      'done; ' +
+    'fi; ' +
+    'PIDS=$(pidof duos_vision_app.elf 2>/dev/null || true); ' +
+    'if [ -n "$PIDS" ]; then echo "[WARN] App still alive after SIGUSR1; sending SIGKILL"; kill -9 $PIDS 2>/dev/null || true; sleep 1; fi; ' +
     'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
     'if [ -n "$AP" ]; then kill -9 "$AP" 2>/dev/null || true; sleep 2; fi; ' +
     'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
@@ -1170,7 +1178,7 @@ export async function runRealDeploy(
     'mkdir -p /mnt/data/duos_app /mnt/data/duos_app_bak /mnt/data/models; ' +
     'if [ -f /mnt/data/duos_app/duos_vision_app.elf ]; then cp -f /mnt/data/duos_app/duos_vision_app.elf /mnt/data/duos_app_bak/duos_vision_app.elf 2>/dev/null || echo "[WARN] backup copy skipped"; fi; ' +
     'echo "[STEP] prep ok"';
-  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "check RAM, stop app (KILL-only), verify stopped, backup ELF, mkdir"`);
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "check RAM, stop app (SIGUSR1->SIGKILL), verify stopped, backup ELF, mkdir"`);
   const mkdirCode = await runSpawned(
     'ssh',
     [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, prepCmd],

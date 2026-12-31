@@ -437,6 +437,7 @@ struct cmdqu_t {
 };
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_venc_graceful_stop = 0;
 static volatile int g_cleanup_done = 0;
 static int g_mailbox_fd = -1;
 static int g_mipi_dev_active = -1;
@@ -513,6 +514,18 @@ static void handle_sigint(int sig) {
     _exit(128 + sig);
 }
 
+static void handle_sigusr1(int sig) {
+    /* Safe VENC-only graceful stop: sets a flag so main() joins ONLY encoder/RTSP
+     * threads, destroys ONLY VENC Chn 0, and calls _exit(0) — skipping VI/ISP/SYS/VB
+     * teardown entirely so the SG2000 driver can never hit the double-release
+     * vi_stop_streaming hang (Fix #4). Without this, SIGKILLing a streaming app
+     * leaves kernel cvi_venc stuck (base_mod_jobs_init: already inited) until reboot.
+     * On older binaries without this handler, POSIX default SIGUSR1 terminates cleanly. */
+    (void)sig;
+    g_venc_graceful_stop = 1;
+    g_running = 0;
+}
+
 static void install_signal_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -523,6 +536,14 @@ static void install_signal_handlers(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+
+    struct sigaction sa_usr1;
+    memset(&sa_usr1, 0, sizeof(sa_usr1));
+    sa_usr1.sa_handler = handle_sigusr1;
+    sigemptyset(&sa_usr1.sa_mask);
+    sa_usr1.sa_flags = 0;
+    sigaction(SIGUSR1, &sa_usr1, NULL);
+
     signal(SIGPIPE, SIG_IGN);
 }
 
@@ -532,18 +553,21 @@ static void acquire_single_instance_lock(void) {
         int old_pid = 0;
         if (fscanf(fp, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
             if (kill((pid_t)old_pid, 0) == 0) {
-                printf("[INFO] Stopping previous instance (pid=%d) for clean camera takeover...\\n", old_pid);
-                /* KILL-only: never SIGTERM. SIGTERM triggers the previous instance's
-                 * media teardown (cleanup_pipeline) and the kernel releases the
-                 * SG2000 driver AGAIN on close() -> double-release -> the old
-                 * process busy-waits vi_stop_streaming inside the kernel and holds
-                 * the media state (the 467->882->1272 stuck loop). A plain SIGKILL
-                 * skips user-space teardown; the kernel's close() releases VI/VPSS
-                 * cleanly (verified in dmesg). */
-                kill((pid_t)old_pid, SIGKILL);
-                for (int i = 0; i < 50; i++) {
+                printf("[INFO] Stopping previous instance (pid=%d) via SIGUSR1 (VENC-only release)...\\n", old_pid);
+                /* Try SIGUSR1 first so the previous instance releases VENC Chn 0 cleanly
+                 * without touching VI/ISP/SYS teardown; fall back to SIGKILL if stuck. */
+                kill((pid_t)old_pid, SIGUSR1);
+                for (int i = 0; i < 25; i++) {
                     if (kill((pid_t)old_pid, 0) != 0) break;
                     usleep(100000);
+                }
+                if (kill((pid_t)old_pid, 0) == 0) {
+                    printf("[WARN] Previous instance (pid=%d) did not exit after SIGUSR1; sending SIGKILL...\\n", old_pid);
+                    kill((pid_t)old_pid, SIGKILL);
+                    for (int i = 0; i < 50; i++) {
+                        if (kill((pid_t)old_pid, 0) != 0) break;
+                        usleep(100000);
+                    }
                 }
                 unlink(DUOS_PID_FILE);
             }
@@ -1279,7 +1303,8 @@ ${
          * channel created but stopped (the kernel close() stops, not destroys, it).
          * Destroy then retry. No-op on a fresh boot. */
         printf("[WARN] CVI_VENC_CreateChn failed 0x%x - clearing stale VENC chn and retrying...\\n", s32Ret);
-        CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_ResetChn(0);
         (void)CVI_VENC_DestroyChn(0);
         usleep(200000);
         s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
@@ -1305,6 +1330,7 @@ ${
     printf("[OK] VPSS Chn 1 -> VENC Chn 0 bound\\n");`
 }
 
+    printf("[INFO] Starting VENC Chn 0 recv frames...\\n");
     VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
     s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
     if (s32Ret != CVI_SUCCESS) {
@@ -2382,6 +2408,33 @@ ${
 
 out:
     g_running = 0;
+    if (g_venc_graceful_stop) {
+        /* VENC-only release: never call cleanup_pipeline() or CVI_ISP_Exit/VI/SYS/VB
+         * teardown here so the SG2000 driver cannot hit the double-release hang. */
+${vencNode && osdNode ? '        if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}
+${vencNode ? '        if (venc_started) pthread_join(venc_tid, NULL);' : ''}
+${vencNode && rtspNode ? '        if (rtsp_started) pthread_join(rtsp_tid, NULL);' : ''}
+${
+  vencNode
+    ? `        if (g_vpss_bound_venc) {
+            MMF_CHN_S vs = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
+            MMF_CHN_S vd = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
+            (void)CVI_SYS_UnBind(&vs, &vd);
+            g_vpss_bound_venc = 0;
+        }
+        if (g_venc_created) {
+            printf("[INFO] SIGUSR1: releasing VENC Chn 0 only (skipping VI/ISP/SYS teardown)...\\n");
+            (void)CVI_VENC_StopRecvFrame(0);
+            (void)CVI_VENC_ResetChn(0);
+            (void)CVI_VENC_DestroyChn(0);
+            g_venc_created = 0;
+            printf("[OK] VENC Chn 0 released; exiting cleanly.\\n");
+        }`
+    : ''
+}
+        unlink(DUOS_PID_FILE);
+        _exit(0);
+    }
 ${vencNode && osdNode ? '    if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}
 ${vencNode ? '    if (venc_started) pthread_join(venc_tid, NULL);' : ''}
 ${vencNode && rtspNode ? '    if (rtsp_started) pthread_join(rtsp_tid, NULL);' : ''}

@@ -459,26 +459,49 @@ app_stop() {
   apid="$(app_pid_now)"
   rm -f "$APP_STUCK_FILE"
   if is_pid_alive "$apid"; then
-    # KILL-only: the kernel's device-close path releases VI/VPSS/ISP cleanly on
-    # process exit. A graceful SIGTERM would trigger user-space cleanup_pipeline()
-    # and then the kernel releases AGAIN on close() -> double-release -> the SG2000
-    # driver busy-waits vi_stop_streaming forever and the process becomes immune to
-    # SIGKILL (the recurring 467->882->1272 stuck loop). So never send SIGTERM here.
-    echo "[INFO] Stopping duos_vision_app.elf (pid=$apid) with SIGKILL..."
-    kill -KILL "$apid" 2>/dev/null || true
+    # Never send SIGTERM (triggers full cleanup_pipeline -> SG2000 double-release).
+    # Try SIGUSR1 first: new binaries release ONLY VENC Chn 0 and call _exit(0)
+    # so cvi_venc does not stay stale ("mod(VENC) job init fail, already inited").
+    # Older binaries without a handler use default SIGUSR1 termination safely.
+    echo "[INFO] Stopping duos_vision_app.elf (pid=$apid) with SIGUSR1 (VENC-only release)..."
+    kill -USR1 "$apid" 2>/dev/null || true
     i=0
-    while [ "$i" -lt 20 ]; do
+    while [ "$i" -lt 25 ]; do
       is_pid_alive "$apid" || break
-      sleep 0.1 2>/dev/null || sleep 1
-      i=$((i + 1))
+      if sleep 0.1 2>/dev/null; then
+        i=$((i + 1))
+      else
+        sleep 1
+        i=$((i + 10))
+      fi
     done
+    if is_pid_alive "$apid"; then
+      echo "[WARN] duos_vision_app.elf (pid=$apid) still alive after SIGUSR1; falling back to SIGKILL..."
+      kill -KILL "$apid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 20 ]; do
+        is_pid_alive "$apid" || break
+        if sleep 0.1 2>/dev/null; then
+          i=$((i + 1))
+        else
+          sleep 1
+          i=$((i + 10))
+        fi
+      done
+    fi
     if is_pid_alive "$apid"; then
       # Survived SIGKILL: already kernel-stuck (stale binary busy on /mnt/data).
       echo "$apid" > "$APP_STUCK_FILE"
       echo "[FATAL] duos_vision_app.elf (pid=$apid) survived SIGKILL - kernel-stuck. REBOOT the board, then retry." >&2
     fi
   fi
-  killall -KILL duos_vision_app.elf 2>/dev/null || true
+  # Clean up any stray instances safely (SIGUSR1 -> brief wait -> SIGKILL)
+  strays="$(pidof duos_vision_app.elf 2>/dev/null || true)"
+  if [ -n "$strays" ]; then
+    kill -USR1 $strays 2>/dev/null || true
+    sleep 1
+    killall -KILL duos_vision_app.elf 2>/dev/null || true
+  fi
   rm -f "$APP_PID_FILE"
   if [ -s "$APP_STUCK_FILE" ]; then
     status_json
