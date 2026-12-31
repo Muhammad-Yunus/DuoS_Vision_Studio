@@ -263,6 +263,31 @@ export function wrapLinuxCommand(
   return { bin: cmd, args };
 }
 
+/**
+ * Run a multi-line shell script (with positional args $1..$n) on the WSL 2
+ * backend. wsl.exe re-serializes argv into a single command line, which
+ * mangles embedded newlines / double-quotes / `$(...)` in the script body.
+ * Workaround: embed `set -- <args>` + script into base64 and feed it through
+ * a single-line outer command (`printf %s B64 | base64 -d | bash`) that has
+ * no shell metacharacters of its own. Native Linux keeps plain `bash -c`.
+ */
+export function wrapLinuxScript(
+  ctx: ResolvedExecContext,
+  script: string,
+  args: string[]
+): { bin: string; args: string[] } {
+  if (ctx.backend === 'wsl2' && ctx.wslDistro) {
+    const quoted = args
+      .map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`)
+      .join(' ');
+    const full = `#!/bin/bash\nset -- ${quoted}\n${script}\n`;
+    const b64 = Buffer.from(full, 'utf8').toString('base64');
+    const outer = `printf %s ${b64} | base64 -d | bash`;
+    return { bin: 'wsl.exe', args: ['-d', ctx.wslDistro, '--', 'bash', '-c', outer] };
+  }
+  return { bin: 'bash', args: ['-c', script, '_', ...args] };
+}
+
 export function toTargetPath(ctx: ResolvedExecContext, filePath: string): string {
   return ctx.backend === 'wsl2' ? winPathToWsl(filePath) : filePath;
 }
@@ -1106,13 +1131,24 @@ export async function runRealDeploy(
     '-o', 'StrictHostKeyChecking=accept-new',
   ];
 
-  // Step 1: Cleanly stop any running app instance & backup previous release
+  // Step 1: Kill any running app instance (KILL-only) & backup previous release.
+  // SIGTERM is deliberately NEVER used: on the old binary it triggers user-space
+  // media teardown (cleanup_pipeline), the kernel then releases the SG2000 driver
+  // AGAIN on close() -> double-release -> vi_stop_streaming busy-waits inside the
+  // kernel and the process becomes unkillable (the 467->882->1272 stuck loop).
+  // SIGKILL skips user-space teardown; the kernel's close() releases VI/VPSS
+  // cleanly. We do NOT delegate to the on-board runner here: the older installed
+  // runner stops via SIGTERM first and would itself trigger the stuck state.
   const prepCmd =
-    'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh stop >/dev/null 2>&1 || true; ' +
-    'else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; killall -KILL duos_vision_app.elf 2>/dev/null || true; fi; ' +
+    'killall -KILL duos_vision_app.elf 2>/dev/null || true; ' +
+    'sleep 1; ' +
+    'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
+    'if [ -n "$AP" ]; then kill -9 "$AP" 2>/dev/null || true; sleep 2; fi; ' +
+    'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
+    'if [ -n "$AP" ]; then echo "[FATAL] duos_vision_app.elf (pid=$AP) survived SIGKILL - stuck process, binary is busy on /mnt/data (exFAT). REBOOT the board, then retry the deploy."; exit 7; fi; ' +
     'mkdir -p /mnt/data/duos_app /mnt/data/models; ' +
     'if [ -d /mnt/data/duos_app ] && [ -f /mnt/data/duos_app/duos_vision_app.elf ]; then rm -rf /mnt/data/duos_app_bak && cp -a /mnt/data/duos_app /mnt/data/duos_app_bak; fi';
-  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "stop running app, backup /mnt/data/duos_app -> _bak, mkdir"`);
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "stop running app, verify stopped, backup /mnt/data/duos_app -> _bak, mkdir"`);
   const mkdirCode = await runSpawned(
     'ssh',
     [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, prepCmd],
@@ -1127,20 +1163,61 @@ export async function runRealDeploy(
   }
 
   // Deploy app artifacts + pinmux_setup.sh
+  // The executable binary is staged to a `.new` name then renamed over the
+  // original. Writing to a fresh inode avoids ETXTBSY (text-file-busy) on
+  // /mnt/data (exFAT) if the old binary is still mapped by a running process.
   const filesToCopy = fs.existsSync(pinmuxPath) ? [...appArtifacts, pinmuxPath] : appArtifacts;
+  const stagedElf = appArtifacts.find((p) => path.basename(p) === 'duos_vision_app.elf');
+  const nonElfFiles = filesToCopy.filter((p) => p !== stagedElf);
   const remoteTarget = `${sshUser}@${target.ip}:/mnt/data/duos_app/`;
-  push('CMD', `scp -P ${target.port} ${filesToCopy.map((p) => path.relative(projectDir, p)).join(' ')} ${remoteTarget}`);
-  const scpCode = await runSpawned(
-    'scp',
-    [...sshOpts, '-P', String(target.port), ...filesToCopy, remoteTarget],
-    projectDir,
-    push,
-    45_000
-  );
-  if (scpCode !== 0) {
-    const err = `scp failed with exit code ${scpCode}`;
-    push('ERROR', err);
-    return { ok: false, error: err, logs };
+  const remoteStagedElf = stagedElf
+    ? `${sshUser}@${target.ip}:/mnt/data/duos_app/duos_vision_app.elf.new`
+    : null;
+  if (nonElfFiles.length > 0) {
+    push('CMD', `scp -P ${target.port} ${nonElfFiles.map((p) => path.relative(projectDir, p)).join(' ')} ${remoteTarget}`);
+    const scpCode = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), ...nonElfFiles, remoteTarget],
+      projectDir,
+      push,
+      45_000
+    );
+    if (scpCode !== 0) {
+      const err = `scp failed with exit code ${scpCode}`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+  }
+  if (stagedElf) {
+    push('CMD', `scp -P ${target.port} ${path.relative(projectDir, stagedElf)} ${remoteStagedElf}`);
+    const scpCode = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), stagedElf, remoteStagedElf!],
+      projectDir,
+      push,
+      45_000
+    );
+    if (scpCode !== 0) {
+      const err = `scp failed with exit code ${scpCode}`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+  }
+  if (remoteStagedElf) {
+    push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "mv -f duos_vision_app.elf.new duos_vision_app.elf"`);
+    const mvCode = await runSpawned(
+      'ssh',
+      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'cd /mnt/data/duos_app && mv -f duos_vision_app.elf.new duos_vision_app.elf && chmod +x duos_vision_app.elf'],
+      projectDir,
+      push,
+      15_000
+    );
+    if (mvCode !== 0) {
+      const err = `Staged binary rename failed (exit ${mvCode}).`;
+      push('ERROR', err);
+      return { ok: false, error: err, logs };
+    }
+    push('OK', 'Staged duos_vision_app.elf into place (rename avoids ETXTBSY on running binary).');
   }
 
   // Deploy any .cvimodel files on disk to /mnt/data/models/
@@ -1667,10 +1744,10 @@ export async function controlBoardApp(
     safeAction === 'status'
       ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh status; else pid="$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\' || true)"; [ -n "$pid" ] && printf \'{"app_running":true,"app_pid":%s,"mqtt_running":false,"mqtt_pid":0}\\n\' "$pid" || echo \'{"app_running":false,"app_pid":0,"mqtt_running":false,"mqtt_pid":0}\'; fi'
       : safeAction === 'stop'
-        ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh stop; else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; rm -f /tmp/duos_vision_app.pid; echo "[OK] App stopped"; fi'
+        ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh stop; else killall -KILL duos_vision_app.elf 2>/dev/null || true; sleep 1; rm -f /tmp/duos_vision_app.pid; echo "[OK] App stopped"; fi'
         : safeAction === 'start'
           ? 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh start; else DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 1; echo "[OK] App started"; fi'
-          : 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh restart; else killall -TERM duos_vision_app.elf 2>/dev/null || true; sleep 1; DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 1; echo "[OK] App restarted"; fi';
+          : 'if [ -x /mnt/data/duos_runner/runner.sh ]; then /mnt/data/duos_runner/runner.sh restart; else killall -KILL duos_vision_app.elf 2>/dev/null || true; sleep 1; DUOS_MQTT_HOST=127.0.0.1 DUOS_MQTT_PORT=1883 nohup /mnt/data/duos_app/duos_vision_app.elf >/tmp/duos_app.log 2>&1 </dev/null & echo $! > /tmp/duos_vision_app.pid; sleep 1; echo "[OK] App restarted"; fi';
 
   try {
     const { stdout, stderr } = await execFileAsync(
@@ -1697,12 +1774,33 @@ export async function controlBoardApp(
     }
     return { ok: true, action: safeAction, output: out, status };
   } catch (err) {
-    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const e = err as { stderr?: string; stdout?: string; message?: string; code?: string | number };
+    const out = `${e.stdout || ''}${e.stderr || ''}`.trim();
+    const statusLine = out.split(/\r?\n/).reverse().find((l) => l.trim().startsWith('{'));
+    let status: Record<string, unknown> | undefined;
+    if (statusLine) {
+      try {
+        status = JSON.parse(statusLine) as Record<string, unknown>;
+      } catch {
+        // ignore
+      }
+    }
+    const stuck = Number(status?.app_stuck === true ? 1 : 0) === 1 || out.includes('survived SIGKILL');
+    if (e.code === 7 || stuck) {
+      return {
+        ok: false,
+        action: safeAction,
+        output: out,
+        status,
+        error: `App nyangkut di kernel (survived SIGKILL) — binary busy di /mnt/data (exFAT). REBOOT board dulu, baru ulang ${safeAction}.`,
+      };
+    }
     return {
       ok: false,
       action: safeAction,
-      output: `${e.stdout || ''}${e.stderr || ''}`.trim(),
-      error: e.message || 'SSH command failed',
+      output: out,
+      status,
+      error: out || e.message || 'SSH command failed',
     };
   }
 }

@@ -246,6 +246,7 @@ export function TrainMLPanel() {
         hasTransform: false,
         hasCalib: false,
         hasDeploy: false,
+        hasTorch: false,
         error: (err as Error).message,
         checkedAt: new Date().toISOString(),
       });
@@ -451,6 +452,37 @@ export function TrainMLPanel() {
         type: 'ok',
         text: `Uploaded ${uploaded.name} (${formatBytes(uploaded.sizeBytes)}) siap di-bind ke node TPU atau dikirim ke board.`,
       });
+    } else if (lower.endsWith('.pt')) {
+      if (res.ptConvert?.ok) {
+        const out = res.models?.find((m) => m.name === res.ptConvert!.outputFile);
+        if (out) {
+          setActiveOnnx(out.name);
+          const base = out.name.replace(/\.onnx$/i, '').replace(/_ir8_op17$/i, '');
+          setModelName(base);
+          setCalibTable(`${base}_cali_table`);
+          setOutputModel(`${base}_${quantize.toLowerCase()}_cv181x.cvimodel`);
+          if (out.onnxInfo) applyOnnxAnalysisToForm(out.onnxInfo);
+          setBanner({
+            type: 'ok',
+            text: `Uploaded ${file.name} → dikonversi otomatis ke ${out.name} (IR v${out.onnxInfo?.irVersion ?? '?'}, Opset v${out.onnxInfo?.opsetVersion ?? '?'}) — siap di pipeline TPU-MLIR.`,
+          });
+        } else {
+          setBanner({
+            type: 'warn',
+            text: `${file.name} dikonversi ke ${res.ptConvert.outputFile}, tetapi model hasil belum ditemukan di list.`,
+          });
+        }
+      } else if (res.ptConvert) {
+        setBanner({
+          type: 'error',
+          text: `Uploaded ${file.name}, tetapi konversi PT → ONNX gagal: ${res.ptConvert.error || 'lihat console'}.`,
+        });
+      } else {
+        setBanner({
+          type: 'warn',
+          text: `Uploaded ${file.name} (${formatBytes(file.size)}). Konversi PT → ONNX tidak dijalankan — periksa environment TPU di Step 1.`,
+        });
+      }
     } else {
       setBanner({
         type: 'ok',
@@ -1174,7 +1206,7 @@ export function TrainMLPanel() {
               <MetricCell label="Backend" value={envStatus?.execBackend === 'wsl2' ? `WSL 2 (${envStatus.wslDistro})` : envStatus?.execBackend || '—'} />
               <MetricCell label="tpu_mlir" value={envStatus?.tpuMlirVersion || 'Belum terpasang'} ok={Boolean(envStatus?.tpuMlirVersion)} />
               <MetricCell label="onnx" value={envStatus?.onnxVersion || '—'} ok={Boolean(envStatus?.onnxVersion)} />
-              <MetricCell label="Path" value={envStatus?.tpuEnvDir || '~/tpu_env'} mono />
+              <MetricCell label="torch (.pt→ONNX)" value={envStatus?.hasTorch ? envStatus.torchVersion || 'siap' : 'Belum terpasang'} ok={Boolean(envStatus?.hasTorch)} />
             </div>
             <p className="text-[11px] text-slate-500 mt-2">
               Setup Python 3.10 &amp; <code>tpu_mlir==1.7</code> kini otomatis dijalankan oleh skrip instalasi (<code>install-windows.ps1</code> lewat WSL 2 atau <code>install-linux.sh</code> di Linux). Gunakan tombol di kanan hanya jika ingin memasang ulang atau memperbaiki environment.
@@ -1229,10 +1261,10 @@ export function TrainMLPanel() {
               >
                 <ArrowUploadRegular className="w-5 h-5 text-[#107C41] mx-auto mb-1" />
                 <div className="text-xs font-medium text-[#064E3B]">
-                  Pilih file <code>.onnx</code> untuk konversi (atau <code>.cvimodel</code> siap pakai)
+                  Pilih <code>.onnx</code> / <code>.pt</code> untuk konversi (atau <code>.cvimodel</code> siap pakai)
                 </div>
                 <div className="text-[10.5px] text-slate-500 mt-0.5">
-                  Versi IR, Opset, input shape, dan kebutuhan downgrade otomatis terdeteksi saat upload.
+                  <code>.pt</code> dikonversi otomatis ke ONNX (torch/ultralytics, opset ≤17). Versi IR, Opset, input shape, dan kebutuhan downgrade terdeteksi saat upload.
                 </div>
               </div>
             ) : (

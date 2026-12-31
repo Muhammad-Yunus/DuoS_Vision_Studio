@@ -334,6 +334,8 @@ export interface TpuMlirEnvStatus {
   hasDeploy: boolean;
   tpuMlirVersion?: string;
   onnxVersion?: string;
+  hasTorch: boolean;
+  torchVersion?: string;
   error?: string;
   checkedAt: string;
 }
@@ -386,6 +388,13 @@ export interface MlirWorkState {
     boardIp: string;
     remotePath: string;
     remoteSizeBytes?: number;
+    completedAt: string;
+  };
+  ptConvert?: {
+    ok: boolean;
+    sourcePt: string;
+    outputOnnx: string;
+    opsetDowngraded: boolean;
     completedAt: string;
   };
 }

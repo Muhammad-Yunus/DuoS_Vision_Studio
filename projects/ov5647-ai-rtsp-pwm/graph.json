@@ -36,6 +36,10 @@
           "pixelFormat": "RAW_BAYER_10BIT"
         },
         "ionMb": 12
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -79,6 +83,10 @@
           "pixelFormat": "RAW_BAYER_10BIT"
         },
         "ionMb": 28
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -126,6 +134,10 @@
           "enableLDC": false
         },
         "ionMb": 32
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -178,58 +190,10 @@
           "chn2Enabled": false
         },
         "ionMb": 39
-      }
-    },
-    {
-      "id": "SCRFD_0",
-      "type": "schematic",
-      "position": {
-        "x": 304,
-        "y": 240
       },
-      "data": {
-        "typeId": "scrfd_detector",
-        "instanceName": "SCRFD_0",
-        "title": "SCRFD Face Detector",
-        "category": "tpu_ai",
-        "domain": "big_core",
-        "headerBg": "#EDE9FE",
-        "headerText": "#5B21B6",
-        "borderColor": "#7C3AED",
-        "bodyTint": "#FCFAFF",
-        "symbol": "scrfd",
-        "inputs": [
-          {
-            "id": "img_in",
-            "label": "Img In",
-            "direction": "input",
-            "busType": "VPSS_CHN",
-            "transferHint": "DMA_PULL"
-          }
-        ],
-        "outputs": [
-          {
-            "id": "boxes_out",
-            "label": "Faces Out",
-            "direction": "output",
-            "busType": "BBOX_DATA"
-          },
-          {
-            "id": "target_out",
-            "label": "Target Data",
-            "direction": "output",
-            "busType": "IPC_MSG",
-            "transferHint": "IPC_QUEUE"
-          }
-        ],
-        "config": {
-          "modelPath": "/mnt/data/models/scrfd_768_432_int8_1x.cvimodel",
-          "quantization": "INT8",
-          "inputSize": "768x432",
-          "confidence": 0.5,
-          "iouThreshold": 0.45
-        },
-        "ionMb": 20
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -277,10 +241,47 @@
           "drawBoxes": true,
           "drawLabels": true,
           "drawFps": true,
-          "pixelFormat": "ARGB_1555"
+          "pixelFormat": "ARGB_1555",
+          "osdLayers": [
+            {
+              "id": "layer-boxes-default",
+              "name": "Detection Boxes",
+              "type": "boxes",
+              "visible": true,
+              "color": "#00FF88",
+              "thickness": 12,
+              "fontSize": 4,
+              "boxStyle": "rect",
+              "showLabel": true,
+              "rules": [
+                {
+                  "id": "rule-high-conf",
+                  "field": "score",
+                  "op": ">=",
+                  "value": "0.75",
+                  "target": "both",
+                  "color": "#00FF88"
+                },
+                {
+                  "id": "rule-low-conf",
+                  "field": "score",
+                  "op": "<",
+                  "value": "0.55",
+                  "target": "both",
+                  "color": "#F59E0B"
+                }
+              ]
+            }
+          ],
+          "osdMode": "direct_yuv"
         },
         "ionMb": 10
-      }
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
+      },
+      "selected": false
     },
     {
       "id": "VENC_0",
@@ -325,6 +326,10 @@
           "gop": 30
         },
         "ionMb": 28
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -360,6 +365,10 @@
           "maxClients": 4
         },
         "ionMb": 8
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -425,6 +434,10 @@
           ]
         },
         "ionMb": 0
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -475,6 +488,10 @@
           "periodMs": 20
         },
         "ionMb": 0
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
     },
     {
@@ -511,7 +528,118 @@
           "pwmDutyPct": 7.5
         },
         "ionMb": 0
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
       }
+    },
+    {
+      "id": "NMS_0",
+      "type": "schematic",
+      "position": {
+        "x": 512,
+        "y": 224
+      },
+      "data": {
+        "typeId": "nms_postproc",
+        "instanceName": "NMS_0",
+        "title": "Postprocess / NMS",
+        "category": "tpu_ai",
+        "domain": "big_core",
+        "headerBg": "#FAE8FF",
+        "headerText": "#86198F",
+        "borderColor": "#C026D3",
+        "bodyTint": "#FEF8FF",
+        "symbol": "nms",
+        "inputs": [
+          {
+            "id": "tensor_in",
+            "label": "In",
+            "direction": "input",
+            "busType": "TPU_TENSOR"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "boxes_out",
+            "label": "Boxes Out",
+            "direction": "output",
+            "busType": "BBOX_DATA"
+          },
+          {
+            "id": "target_out",
+            "label": "Target Data",
+            "direction": "output",
+            "busType": "IPC_MSG",
+            "transferHint": "IPC_QUEUE"
+          }
+        ],
+        "config": {
+          "confidence": 0.65,
+          "iouThreshold": 0.45,
+          "classes": "person, laptop, pcb, cup"
+        },
+        "ionMb": 0
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
+      },
+      "selected": false,
+      "dragging": false
+    },
+    {
+      "id": "TPU_0",
+      "type": "schematic",
+      "position": {
+        "x": 256,
+        "y": 224
+      },
+      "data": {
+        "typeId": "tpu_model",
+        "instanceName": "TPU_0",
+        "title": "TPU Model (.cvimodel)",
+        "category": "tpu_ai",
+        "domain": "big_core",
+        "headerBg": "#EDE9FE",
+        "headerText": "#5B21B6",
+        "borderColor": "#7C3AED",
+        "bodyTint": "#FCFAFF",
+        "symbol": "tpu",
+        "inputs": [
+          {
+            "id": "img_in",
+            "label": "Img",
+            "direction": "input",
+            "busType": "VPSS_CHN",
+            "transferHint": "DMA_PULL"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "tensor_out",
+            "label": "Out",
+            "direction": "output",
+            "busType": "TPU_TENSOR",
+            "transferHint": "DMA_PULL"
+          }
+        ],
+        "config": {
+          "modelPath": "/mnt/data/models/yolov11n_best_int8_cv181x.cvimodel",
+          "quantization": "INT8",
+          "inputSize": "640x640",
+          "modelArch": "yolov11",
+          "numClasses": 1
+        },
+        "ionMb": 24
+      },
+      "measured": {
+        "width": 192,
+        "height": 128
+      },
+      "selected": true,
+      "dragging": false
     }
   ],
   "edges": [
@@ -525,7 +653,9 @@
       "data": {
         "busType": "MIPI_RAW",
         "transferMode": "HW_BIND",
-        "label": "MIPI"
+        "label": "MIPI",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -538,7 +668,9 @@
       "data": {
         "busType": "VI_FRAME",
         "transferMode": "HW_BIND",
-        "label": "HW Bind"
+        "label": "HW Bind",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -551,7 +683,9 @@
       "data": {
         "busType": "ISP_YUV",
         "transferMode": "HW_BIND",
-        "label": "HW Bind"
+        "label": "HW Bind",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -564,7 +698,9 @@
       "data": {
         "busType": "VPSS_CHN",
         "transferMode": "DMA_PULL",
-        "label": "DMA 640²"
+        "label": "DMA 640²",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -577,7 +713,9 @@
       "data": {
         "busType": "VPSS_CHN",
         "transferMode": "HW_BIND",
-        "label": "NV21 1080p"
+        "label": "NV21 1080p",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -590,7 +728,9 @@
       "data": {
         "busType": "BBOX_DATA",
         "transferMode": "DMA_PULL",
-        "label": "Faces"
+        "label": "Faces",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -603,7 +743,9 @@
       "data": {
         "busType": "BITSTREAM",
         "transferMode": "HW_BIND",
-        "label": "RGN Frame"
+        "label": "RGN Frame",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -616,7 +758,9 @@
       "data": {
         "busType": "BITSTREAM",
         "transferMode": "HW_BIND",
-        "label": "H.264"
+        "label": "H.264",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -629,7 +773,9 @@
       "data": {
         "busType": "IPC_MSG",
         "transferMode": "IPC_QUEUE",
-        "label": "Target"
+        "label": "Target",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -642,7 +788,9 @@
       "data": {
         "busType": "IPC_MSG",
         "transferMode": "IPC_QUEUE",
-        "label": "CMDQU"
+        "label": "CMDQU",
+        "hasError": false,
+        "hasWarning": false
       }
     },
     {
@@ -655,8 +803,105 @@
       "data": {
         "busType": "HW_SIGNAL",
         "transferMode": "BUS_WIRE",
-        "label": "PWM_4"
+        "label": "PWM_4",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-YOLO_0-boxes_out-NMS_0-tensor_in-1798691237853",
+      "source": "YOLO_0",
+      "sourceHandle": "boxes_out",
+      "target": "NMS_0",
+      "targetHandle": "tensor_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "BBOX_DATA",
+        "transferMode": "DMA_PULL",
+        "label": "DMA Pull",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-VPSS_0-chn0_rgb-YOLO_0-img_in-1798691242562",
+      "source": "VPSS_0",
+      "sourceHandle": "chn0_rgb",
+      "target": "YOLO_0",
+      "targetHandle": "img_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "VPSS_CHN",
+        "transferMode": "DMA_PULL",
+        "label": "DMA Pull",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-NMS_0-boxes_out-OSD_0-overlay_in-1798691248899",
+      "source": "NMS_0",
+      "sourceHandle": "boxes_out",
+      "target": "OSD_0",
+      "targetHandle": "overlay_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "BBOX_DATA",
+        "transferMode": "DMA_PULL",
+        "label": "DMA Pull",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-NMS_0-target_out-IPC_Bridge_0-ipc_in-1798691255097",
+      "source": "NMS_0",
+      "sourceHandle": "target_out",
+      "target": "IPC_Bridge_0",
+      "targetHandle": "ipc_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "IPC_MSG",
+        "transferMode": "IPC_QUEUE",
+        "label": "CMDQU",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-TPU_0-tensor_out-NMS_0-tensor_in-1798691288181",
+      "source": "TPU_0",
+      "sourceHandle": "tensor_out",
+      "target": "NMS_0",
+      "targetHandle": "tensor_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "TPU_TENSOR",
+        "transferMode": "DMA_PULL",
+        "label": "DMA Pull",
+        "hasError": false,
+        "hasWarning": false
+      }
+    },
+    {
+      "id": "e-VPSS_0-chn0_rgb-TPU_0-img_in-1798691291620",
+      "source": "VPSS_0",
+      "sourceHandle": "chn0_rgb",
+      "target": "TPU_0",
+      "targetHandle": "img_in",
+      "type": "manhattan",
+      "data": {
+        "busType": "VPSS_CHN",
+        "transferMode": "DMA_PULL",
+        "label": "DMA Pull",
+        "hasError": false,
+        "hasWarning": false
       }
     }
-  ]
+  ],
+  "viewport": {
+    "x": 33.97,
+    "y": 136.44,
+    "zoom": 0.584
+  }
 }

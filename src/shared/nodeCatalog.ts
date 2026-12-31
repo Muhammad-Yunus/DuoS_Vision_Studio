@@ -338,6 +338,13 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       modelPath: '/mnt/data/models/yolov8n_int8.cvimodel',
       quantization: 'INT8',
       inputSize: '640x640',
+      // TDL post-process template. Must match the model architecture, else
+      // the .cvimodel fails to open (0xc0010102). yolov8 / yolov10 / yolov11.
+      modelArch: 'yolov8',
+      // Number of classes (cls tensor channels). Set via
+      // CVI_TDL_SetDetectionAlgoParam before OpenModel; TDL parser needs it
+      // to match the cls output branch (default template value is 80).
+      numClasses: 1,
     },
   },
   {

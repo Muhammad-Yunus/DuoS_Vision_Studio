@@ -4,8 +4,8 @@
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
  * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (2-lane MIPI-CSI)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
- * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> SCRFD_0 (SCRFD Face Detector) -> OSD_0 (OSD / Draw Overlay) -> IPC_Bridge_0 (Mailbox IPC Bridge) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> Task_LC_0 (FreeRTOS Task) -> RTSP_0 (RTSP Server) -> PWM_0 (PWM Output)
- * ION Est : 176 MB / 256 MB (69%)
+ * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> TPU_0 (TPU Model (.cvimodel)) -> NMS_0 (Postprocess / NMS) -> OSD_0 (OSD / Draw Overlay) -> IPC_Bridge_0 (Mailbox IPC Bridge) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> Task_LC_0 (FreeRTOS Task) -> RTSP_0 (RTSP Server) -> PWM_0 (PWM Output)
+ * ION Est : 181 MB / 256 MB (71%)
  *
  * Mailbox IPC note:
  *   cmdqu_t.param_ptr carries a 32-bit word directly over the SG2000 hardware
@@ -75,10 +75,10 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define VPSS_CHN2_W         640
 #define VPSS_CHN2_H         360
 #define VPSS_BIND_MODE      "HW_BIND"
-#define MODEL_PATH          "/mnt/data/models/scrfd_768_432_int8_1x.cvimodel"
+#define MODEL_PATH          "/mnt/data/models/yolov11n_best_int8_cv181x.cvimodel"
 #define MODEL_QUANT         "INT8"
-#define MODEL_INPUT_SIZE    "768x432"
-#define CONF_THRESHOLD      0.50f
+#define MODEL_INPUT_SIZE    "640x640"
+#define CONF_THRESHOLD      0.65f
 #define IOU_THRESHOLD       0.45f
 #define NMS_MAX_DETECTIONS  50
 #define NMS_CLASS_AWARE     1
@@ -126,7 +126,6 @@ struct cmdqu_t {
 };
 
 static volatile sig_atomic_t g_running = 1;
-static volatile sig_atomic_t g_sig_count = 0;
 static volatile int g_cleanup_done = 0;
 static int g_mailbox_fd = -1;
 static int g_mipi_dev_active = -1;
@@ -184,14 +183,19 @@ static void force_hw_release_minimal(void) {
 }
 
 static void handle_sigint(int sig) {
+    /* Any terminating signal (SIGTERM/SIGINT/SIGHUP/SIGQUIT) -> immediate exit.
+     *
+     * The kernel's device-close path releases VI/VPSS/VENC/ISP/MAILBOX cleanly on
+     * process exit (verified: dmesg shows vi_release/vpss_release complete after
+     * a plain SIGKILL). Running user-space cleanup_pipeline() on the first
+     * signal double-releases the SG2000 media driver (the kernel releases it
+     * AGAIN on close()), busy-waiting vi_stop_streaming and hanging the process
+     * inside the kernel forever -- immune to SIGKILL (SigPnd=0x100, wchan=0,
+     * ~1 core spun in stime). That is the recurring 467->882->1272 stuck loop.
+     * So we skip user-space teardown and let the kernel close the devices. */
     (void)sig;
-    g_sig_count++;
-    g_running = 0;
-    if (g_sig_count >= 2) {
-        /* Second Ctrl+C forces immediate hardware release so VI buffers never leak */
-        unlink(DUOS_PID_FILE);
-        _exit(130);
-    }
+    unlink(DUOS_PID_FILE);
+    _exit(128 + sig);
 }
 
 static void install_signal_handlers(void) {
@@ -214,16 +218,19 @@ static void acquire_single_instance_lock(void) {
         if (fscanf(fp, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
             if (kill((pid_t)old_pid, 0) == 0) {
                 printf("[INFO] Stopping previous instance (pid=%d) for clean camera takeover...\n", old_pid);
-                kill((pid_t)old_pid, SIGTERM);
-                for (int i = 0; i < 30; i++) {
+                /* KILL-only: never SIGTERM. SIGTERM triggers the previous instance's
+                 * media teardown (cleanup_pipeline) and the kernel releases the
+                 * SG2000 driver AGAIN on close() -> double-release -> the old
+                 * process busy-waits vi_stop_streaming inside the kernel and holds
+                 * the media state (the 467->882->1272 stuck loop). A plain SIGKILL
+                 * skips user-space teardown; the kernel's close() releases VI/VPSS
+                 * cleanly (verified in dmesg). */
+                kill((pid_t)old_pid, SIGKILL);
+                for (int i = 0; i < 50; i++) {
                     if (kill((pid_t)old_pid, 0) != 0) break;
                     usleep(100000);
                 }
-                if (kill((pid_t)old_pid, 0) == 0) {
-                    printf("[WARN] Force-killing unresponsive pid=%d\n", old_pid);
-                    kill((pid_t)old_pid, SIGKILL);
-                    usleep(200000);
-                }
+                unlink(DUOS_PID_FILE);
             }
         }
         fclose(fp);
@@ -236,7 +243,21 @@ static void acquire_single_instance_lock(void) {
 }
 
 static void preflight_reset_media(void) {
-    /* Defensively clear any leftover VI/VPSS/VENC/VB state from an aborted previous run */
+    /* Destructive media reset (CVI_ISP/SYS/VB_Exit + VPSS/VENC/VI teardown) is ONLY
+     * safe in a process that has already brought up the pipeline. Calling these _Exit
+     * routines on a fresh process (before CVI_SYS_Init) tears down the un-initialized
+     * ISP buffer manager / ION allocator, and the subsequent VIPipe Allocate then
+     * segfaults deterministically inside libisp.so (see kernel: "unhandled signal 11
+     * ... in libisp.so"). It is therefore gated off by default.
+     *
+     * Opt-in with DUOS_PREFLIGHT=1 when a previously CRASHED run left the VI/ISP
+     * hardware in a stuck state and you need a forced release before re-init.
+     */
+    const char *pref = getenv("DUOS_PREFLIGHT");
+    if (!pref || pref[0] != '1') {
+        printf("[INFO] Skipping preflight media reset (set DUOS_PREFLIGHT=1 to force VI/VPSS/VENC/ISP/SYS teardown)\n");
+        return;
+    }
     force_hw_release_minimal();
     usleep(50000);
 }
@@ -276,7 +297,7 @@ static int init_vb_and_sys(void) {
         CVI_VB_Exit();
         return -1;
     }
-    printf("[INFO] ION/VB initialized (budget est: 176/256 MB)\n");
+    printf("[INFO] ION/VB initialized (budget est: 181/256 MB)\n");
     return 0;
 }
 
@@ -709,8 +730,36 @@ static int init_vpss_and_bind(void) {
 
     s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
     if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_VPSS_CreateGrp failed: 0x%x\n", s32Ret);
-        return -1;
+        /* Stale-group recovery: when the previous app instance was SIGKILLed
+         * mid-stream, the kernel only STOPPED VPSS group 0 on close() but did
+         * not destroy the group object, so it stays "occupied" and this
+         * CreateGrp fails (0xc0068004) until a board reboot. A stopped group is
+         * safe to tear down: UnBind + StopGrp + DestroyGrp clears the stale state
+         * WITHOUT the full VI/ISP/SYS teardown (which double-releases the driver
+         * and hangs the kernel). No-op on a fresh boot. */
+        printf("[WARN] CVI_VPSS_CreateGrp failed 0x%x - clearing stale VPSS/VENC state and retrying...\n", s32Ret);
+        {
+            MMF_CHN_S s = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
+            MMF_CHN_S d = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
+            MMF_CHN_S s2 = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
+            MMF_CHN_S d2 = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
+            (void)CVI_SYS_UnBind(&s, &d);
+            (void)CVI_SYS_UnBind(&s2, &d2);
+            CVI_VENC_StopRecvFrame(0);
+            (void)CVI_VENC_DestroyChn(0);
+            CVI_VPSS_StopGrp(0);
+            for (int c = 0; c < 3; c++) {
+                CVI_VPSS_DisableChn(0, c);
+            }
+            CVI_VPSS_DestroyGrp(0);
+            usleep(200000);
+        }
+        s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] CVI_VPSS_CreateGrp failed after stale-state clear: 0x%x\n", s32Ret);
+            return -1;
+        }
+        printf("[OK] VPSS Grp 0 recovered from stale occupied state\n");
     }
     printf("[OK] VPSS Grp 0 created (%dx%d)\n", VI_WIDTH, VI_HEIGHT);
 
@@ -1129,15 +1178,15 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
             osd_draw_box_style(
                 y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12,
                 local_rects[i].x1, local_rects[i].y1, local_rects[i].x2, local_rects[i].y2,
-                5, 1, box_c
+                12, 0, box_c
             );
             if (show_labels && 1) {
                 char lbuf[48];
                 snprintf(lbuf, sizeof(lbuf), "%s %d%%", local_rects[i].label[0] ? local_rects[i].label : "obj",
                          (int)(local_rects[i].score * 100.0f));
-                int ty = local_rects[i].y1 - (7 * 3 + 10);
+                int ty = local_rects[i].y1 - (7 * 4 + 10);
                 if (ty < 4) ty = local_rects[i].y1 + 6;
-                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, local_rects[i].x1, ty, lbuf, 3, txt_c);
+                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, local_rects[i].x1, ty, lbuf, 4, txt_c);
             }
 
         }
@@ -1584,8 +1633,18 @@ static int init_venc_and_osd(void) {
            VENC_WIDTH, VENC_HEIGHT, venc_attr.stVencAttr.u32BufSize, (int)venc_attr.stVencAttr.bByFrame);
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
     if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_VENC_CreateChn failed: 0x%x\n", s32Ret);
-        return -1;
+        /* Stale-channel recovery: a SIGKILLed previous instance can leave the VENC
+         * channel created but stopped (the kernel close() stops, not destroys, it).
+         * Destroy then retry. No-op on a fresh boot. */
+        printf("[WARN] CVI_VENC_CreateChn failed 0x%x - clearing stale VENC chn and retrying...\n", s32Ret);
+        CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_DestroyChn(0);
+        usleep(200000);
+        s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] CVI_VENC_CreateChn failed after stale-state clear: 0x%x\n", s32Ret);
+            return -1;
+        }
     }
     g_venc_created = 1;
     printf("[OK] VENC Chn 0 created\n");
@@ -2300,14 +2359,22 @@ int main(int argc, char **argv) {
 
     printf("[INFO] Initializing TDL and loading model %s...\n", MODEL_PATH);
     if (CVI_TDL_CreateHandle(&g_tdl_handle) == CVI_SUCCESS) {
-        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, MODEL_PATH);
+        cvtdl_det_algo_param_t alg_param = CVI_TDL_GetDetectionAlgoParam(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION);
+        alg_param.cls = 1;
+        CVI_TDL_SetDetectionAlgoParam(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, alg_param);
+        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
             fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\n", MODEL_PATH, tdl_ret);
             goto out;
         }
-        CVI_TDL_SetModelThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, g_conf_threshold);
-        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, g_iou_threshold);
-        printf("[INFO] Loaded SCRFD face model %s (conf=%.2f, iou=%.2f)\n", MODEL_PATH, g_conf_threshold, g_iou_threshold);
+        /* Fused-preprocess model: the 1/255 normalize is baked into the TPU graph,
+            so VPSS preprocessing must be skipped. Otherwise the input is scaled
+            twice (x1/255^2 -> ~0) and no detection ever fires. Prebuilt SDK
+            models (SCRFD/YOLOv8) are non-fused and keep VPSS preprocessing. */
+        CVI_TDL_SetSkipVpssPreprocess(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, true);
+        CVI_TDL_SetModelThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, g_conf_threshold);
+        CVI_TDL_SetModelNmsThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, g_iou_threshold);
+        printf("[INFO] Loaded TPU model %s (conf=%.2f, iou=%.2f)\n", MODEL_PATH, g_conf_threshold, g_iou_threshold);
     } else {
         fprintf(stderr, "[ERROR] CVI_TDL_CreateHandle failed\n");
         goto out;
@@ -2384,16 +2451,16 @@ int main(int argc, char **argv) {
             static struct timespec last_det_pub = { 0, 0 };
             if (g_ai_params_dirty && g_tdl_handle) {
                 g_ai_params_dirty = 0;
-                CVI_TDL_SetModelThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, g_conf_threshold);
-                CVI_TDL_SetModelNmsThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, g_iou_threshold);
-                printf("[AI] Updated live SCRFD thresholds: conf=%.2f iou=%.2f\n", g_conf_threshold, g_iou_threshold);
+                CVI_TDL_SetModelThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, g_conf_threshold);
+                CVI_TDL_SetModelNmsThreshold(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, g_iou_threshold);
+                printf("[AI] Updated live TDL thresholds: conf=%.2f iou=%.2f\n", g_conf_threshold, g_iou_threshold);
             }
             struct timespec t_ai0, t_ai1;
             clock_gettime(CLOCK_MONOTONIC, &t_ai0);
-            cvtdl_face_t face_meta;
-            memset(&face_meta, 0, sizeof(face_meta));
+            cvtdl_object_t obj_meta;
+            memset(&obj_meta, 0, sizeof(obj_meta));
             CVI_S32 ai_ret = g_tdl_handle
-                ? CVI_TDL_FaceDetection(g_tdl_handle, &frame, CVI_TDL_SUPPORTED_MODEL_SCRFDFACE, &face_meta)
+                ? CVI_TDL_Detection(g_tdl_handle, &frame, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, &obj_meta)
                 : CVI_FAILURE;
             clock_gettime(CLOCK_MONOTONIC, &t_ai1);
             float infer_ms = (float)((t_ai1.tv_sec - t_ai0.tv_sec) * 1000.0 + (t_ai1.tv_nsec - t_ai0.tv_nsec) / 1000000.0);
@@ -2410,27 +2477,22 @@ int main(int argc, char **argv) {
             float fw = (float)(frame.stVFrame.u32Width > 0 ? frame.stVFrame.u32Width : VPSS_CHN0_W);
             float fh = (float)(frame.stVFrame.u32Height > 0 ? frame.stVFrame.u32Height : VPSS_CHN0_H);
             if (ai_ret == CVI_SUCCESS) {
-                int draw_n = (int)face_meta.size;
+                int draw_n = (int)obj_meta.size;
                 if (draw_n > 16) draw_n = 16;
-                g_last_det_count = (int)face_meta.size;
+                g_last_det_count = (int)obj_meta.size;
                 osd_rect_t rects[OSD_MAX_RECTS];
                 memset(rects, 0, sizeof(rects));
                 for (int i = 0; i < draw_n && i < OSD_MAX_RECTS; i++) {
-                    rects[i].x1 = (int)(face_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y1 = (int)(face_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
-                    rects[i].x2 = (int)(face_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y2 = (int)(face_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
-                    rects[i].score = face_meta.info[i].bbox.score;
-                    rects[i].class_id = 0;
-                    strncpy(rects[i].label, "face", sizeof(rects[i].label) - 1);
-                    if (face_meta.info[i].pts.size > 0 && face_meta.info[i].pts.x && face_meta.info[i].pts.y) {
-                        int kc = (int)face_meta.info[i].pts.size;
-                        if (kc > OSD_MAX_KPS) kc = OSD_MAX_KPS;
-                        rects[i].kp_count = kc;
-                        for (int k = 0; k < kc; k++) {
-                            rects[i].kp_x[k] = (int)(face_meta.info[i].pts.x[k] * (float)VPSS_CHN1_W / fw);
-                            rects[i].kp_y[k] = (int)(face_meta.info[i].pts.y[k] * (float)VPSS_CHN1_H / fh);
-                        }
+                    rects[i].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                    rects[i].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                    rects[i].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                    rects[i].score = obj_meta.info[i].bbox.score;
+                    rects[i].class_id = obj_meta.info[i].classes;
+                    if (obj_meta.info[i].name[0]) {
+                        strncpy(rects[i].label, obj_meta.info[i].name, sizeof(rects[i].label) - 1);
+                    } else {
+                        snprintf(rects[i].label, sizeof(rects[i].label), "cls%d", obj_meta.info[i].classes);
                     }
                 }
                 osd_draw_boxes(rects, draw_n);
@@ -2443,13 +2505,14 @@ int main(int argc, char **argv) {
                         int pos = snprintf(djson, sizeof(djson), "{\"w\":%d,\"h\":%d,\"infer_ms\":%.1f,\"boxes\":[",
                                            VPSS_CHN1_W, VPSS_CHN1_H, infer_ms);
                         for (int i = 0; i < draw_n && pos < (int)sizeof(djson) - 128; i++) {
-                            int x1 = (int)(face_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
-                            int y1 = (int)(face_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
-                            int x2 = (int)(face_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
-                            int y2 = (int)(face_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                            int x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                            int y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                            int x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                            int y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                            const char *lbl = obj_meta.info[i].name[0] ? obj_meta.info[i].name : "obj";
                             pos += snprintf(djson + pos, sizeof(djson) - (size_t)pos,
-                                            "%s{\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d,\"score\":%.3f,\"cls\":0,\"label\":\"face\"}",
-                                            i > 0 ? "," : "", x1, y1, x2, y2, face_meta.info[i].bbox.score);
+                                            "%s{\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d,\"score\":%.3f,\"cls\":%d,\"label\":\"%s\"}",
+                                            i > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, lbl);
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
@@ -2457,12 +2520,12 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-                if (face_meta.size > 0 && g_mailbox_fd >= 0) {
-                    const cvtdl_face_info_t *best = &face_meta.info[0];
+                if (obj_meta.size > 0 && g_mailbox_fd >= 0) {
+                    const cvtdl_object_info_t *best = &obj_meta.info[0];
                     float cx = 0.5f * (best->bbox.x1 + best->bbox.x2);
                     float cy = 0.5f * (best->bbox.y1 + best->bbox.y2);
                     target_msg_t msg;
-                    msg.fields.class_id = 0; /* face */
+                    msg.fields.class_id = (uint8_t)(best->classes & 0xFF);
                     msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
                     msg.fields.y_norm   = (uint8_t)((cy / fh) * 255.0f);
                     msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
@@ -2471,24 +2534,24 @@ int main(int argc, char **argv) {
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
                     last_ai_log = now_ai;
-                    if (face_meta.size > 0) {
-                        const cvtdl_face_info_t *best = &face_meta.info[0];
-                        printf("[AI] SCRFD ret=0x%x faces=%u best=(%.2f) [%.0f,%.0f,%.0f,%.0f] inf=%.1fms src=%ux%u\n",
-                               (unsigned int)ai_ret, face_meta.size, best->bbox.score,
+                    if (obj_meta.size > 0) {
+                        const cvtdl_object_info_t *best = &obj_meta.info[0];
+                        printf("[AI] TDL ret=0x%x objs=%u best=(cls=%d,%.2f) [%.0f,%.0f,%.0f,%.0f] inf=%.1fms src=%ux%u\n",
+                               (unsigned int)ai_ret, obj_meta.size, best->classes, best->bbox.score,
                                best->bbox.x1, best->bbox.y1, best->bbox.x2, best->bbox.y2,
                                infer_ms, (unsigned int)fw, (unsigned int)fh);
                     } else {
-                        printf("[AI] SCRFD ret=0x%x faces=0 inf=%.1fms src=%ux%u\n",
+                        printf("[AI] TDL ret=0x%x objs=0 inf=%.1fms src=%ux%u\n",
                                (unsigned int)ai_ret, infer_ms, (unsigned int)fw, (unsigned int)fh);
                     }
                 }
-                CVI_TDL_Free(&face_meta);
+                CVI_TDL_Free(&obj_meta);
             } else {
                 g_last_det_count = 0;
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
                     last_ai_log = now_ai;
-                    printf("[AI] SCRFD failed ret=0x%x src=%ux%u\n",
+                    printf("[AI] TDL failed ret=0x%x src=%ux%u\n",
                            (unsigned int)ai_ret, (unsigned int)fw, (unsigned int)fh);
                 }
             }

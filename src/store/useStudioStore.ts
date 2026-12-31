@@ -184,7 +184,7 @@ interface StudioState {
     action: 'start' | 'stop' | 'restart' | 'status'
   ) => Promise<{ ok: boolean; status?: { app_running?: boolean; app_pid?: number }; error?: string }>;
   updateBoardSettings: (patch: Partial<Pick<ProjectMetadata, 'boardIp' | 'sshUser' | 'sshPort' | 'baudRate'>>) => void;
-  uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; models?: ProjectBundle['models']; error?: string }>;
+  uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; models?: ProjectBundle['models']; ptConvert?: { ok: boolean; outputFile?: string; error?: string }; error?: string }>;
   setModels: (models: ProjectBundle['models']) => void;
   deleteModel: (name: string) => Promise<{ ok: boolean; error?: string }>;
 }
@@ -1220,6 +1220,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       });
       const data = (await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))) as {
         models?: ProjectBundle['models'];
+        ptConvert?: { ok: boolean; outputFile?: string; error?: string };
         error?: string;
       };
       if (!resp.ok || !data.models) {
@@ -1232,7 +1233,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
           makeConsole('build', 'OK', `Uploaded real model ${file.name} (${file.size} bytes) to ./projects/${prev.project.slug}/models/`),
         ],
       }));
-      return { ok: true, models: data.models! };
+      return { ok: true, models: data.models!, ptConvert: data.ptConvert };
     } catch (err) {
       const msg = (err as Error).message;
       set((prev) => ({

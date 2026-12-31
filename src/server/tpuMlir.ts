@@ -22,7 +22,7 @@ import {
   sanitizePosixPath,
   toTargetPath,
   validateBoardTarget,
-  wrapLinuxCommand,
+  wrapLinuxScript,
 } from './toolchain.ts';
 
 const execFileAsync = promisify(execFile);
@@ -520,13 +520,15 @@ HAS_VENV=0; [ -x "$ENV_DIR/bin/python" ] && HAS_VENV=1
 HAS_TF=0; [ -x "$ENV_DIR/bin/model_transform.py" ] && HAS_TF=1
 HAS_CB=0; [ -x "$ENV_DIR/bin/run_calibration.py" ] && HAS_CB=1
 HAS_DP=0; [ -x "$ENV_DIR/bin/model_deploy.py" ] && HAS_DP=1
-TPU_VER=""; ONNX_VER=""
+TPU_VER=""; ONNX_VER=""; HAS_TORCH=0; TORCH_VER=""
 if [ "$HAS_VENV" -eq 1 ]; then
   TPU_VER=$("$ENV_DIR/bin/python" -c "import importlib.metadata as m; print(m.version('tpu_mlir'))" 2>/dev/null || true)
   ONNX_VER=$("$ENV_DIR/bin/python" -c "import onnx; print(onnx.__version__)" 2>/dev/null || true)
+  TORCH_VER=$("$ENV_DIR/bin/python" -c "import torch; print(torch.__version__)" 2>/dev/null || true)
+  if [ -n "$TORCH_VER" ]; then HAS_TORCH=1; fi
 fi
-printf 'DUOS_TPU_ENV dir=%s uv=%s venv=%s tf=%s cb=%s dp=%s tpu_ver=%s onnx_ver=%s\\n' \
-  "$ENV_DIR" "$HAS_UV" "$HAS_VENV" "$HAS_TF" "$HAS_CB" "$HAS_DP" "$TPU_VER" "$ONNX_VER"
+printf 'DUOS_TPU_ENV dir=%s uv=%s venv=%s tf=%s cb=%s dp=%s tpu_ver=%s onnx_ver=%s torch=%s torch_ver=%s\\n' \
+  "$ENV_DIR" "$HAS_UV" "$HAS_VENV" "$HAS_TF" "$HAS_CB" "$HAS_DP" "$TPU_VER" "$ONNX_VER" "$HAS_TORCH" "$TORCH_VER"
 `;
 
 export async function detectTpuMlirEnv(): Promise<TpuMlirEnvStatus> {
@@ -543,13 +545,14 @@ export async function detectTpuMlirEnv(): Promise<TpuMlirEnvStatus> {
       hasTransform: false,
       hasCalib: false,
       hasDeploy: false,
+      hasTorch: false,
       error: 'Windows tanpa WSL 2 tidak mendukung TPU-MLIR. Jalankan scripts/install-windows.ps1.',
       checkedAt,
     };
   }
 
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', ['-c', PROBE_SCRIPT, '_', configuredDir]);
+  const wrapped = wrapLinuxScript(ctx, PROBE_SCRIPT, [configuredDir]);
   try {
     const { stdout } = await execFileAsync(wrapped.bin, wrapped.args, { timeout: 12_000 });
     const line = stdout.split(/\r?\n/).find((l) => l.startsWith('DUOS_TPU_ENV '));
@@ -559,12 +562,13 @@ export async function detectTpuMlirEnv(): Promise<TpuMlirEnvStatus> {
         execBackend: ctx.backend,
         wslDistro: ctx.wslDistro,
         tpuEnvDir: configuredDir || '~/tpu_env',
-        hasUv: false,
-        hasVenv: false,
-        hasTransform: false,
-        hasCalib: false,
-        hasDeploy: false,
-        error: 'Probe output unexpected.',
+      hasUv: false,
+      hasVenv: false,
+      hasTransform: false,
+      hasCalib: false,
+      hasDeploy: false,
+      hasTorch: false,
+      error: 'Probe output unexpected.',
         checkedAt,
       };
     }
@@ -588,6 +592,8 @@ export async function detectTpuMlirEnv(): Promise<TpuMlirEnvStatus> {
       hasTransform,
       hasCalib,
       hasDeploy,
+      hasTorch: kv.torch === '1',
+      torchVersion: kv.torch_ver || undefined,
       tpuMlirVersion: kv.tpu_ver || undefined,
       onnxVersion: kv.onnx_ver || undefined,
       checkedAt,
@@ -603,6 +609,7 @@ export async function detectTpuMlirEnv(): Promise<TpuMlirEnvStatus> {
       hasTransform: false,
       hasCalib: false,
       hasDeploy: false,
+      hasTorch: false,
       error: (err as Error).message,
       checkedAt,
     };
@@ -625,6 +632,15 @@ if [ ! -x "$ENV_DIR/bin/python" ]; then
   uv venv "$ENV_DIR" --python 3.10
 fi
 echo "[INFO] Installing tpu_mlir==1.7, tpu_mlir[onnx]==1.7, onnx, setuptools<70..."
+# opencv-python-headless==4.8.0.74 is a hard pin of tpu-mlir 1.7 that PyPI
+# has marked "yanked". uv refuses transitive yanked deps but allows an
+# explicit request, so pin it up-front (warning is expected, harmless).
+uv pip install --python "$ENV_DIR/bin/python" "opencv-python-headless==4.8.0.74" 2>/dev/null || true
+echo "[INFO] Installing torch (CPU) + ultralytics for .pt -> .onnx conversion..."
+# torch/ultralytics pull setuptools>=78; the final "setuptools<70" pin below
+# restores the tpu-mlir 1.7 requirement afterwards.
+uv pip install --python "$ENV_DIR/bin/python" torch --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python "$ENV_DIR/bin/python" ultralytics
 uv pip install --python "$ENV_DIR/bin/python" "tpu_mlir==1.7" "tpu_mlir[onnx]==1.7" "onnx" "setuptools<70"
 if command -v patchelf >/dev/null 2>&1; then
   echo "[INFO] Clearing execstack flags on bundled .so libraries..."
@@ -650,7 +666,7 @@ export async function setupTpuMlirEnv(
     return { ok: false, status, logs, error };
   }
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', ['-c', SETUP_SCRIPT, '_', configuredDir]);
+  const wrapped = wrapLinuxScript(ctx, SETUP_SCRIPT, [configuredDir]);
   push('INFO', `Menyiapkan environment TPU-MLIR 1.7 (${ctx.backend}${ctx.wslDistro ? `:${ctx.wslDistro}` : ''})...`);
   try {
     const code = await runSpawned(wrapped.bin, wrapped.args, process.cwd(), push, 300_000);
@@ -688,7 +704,7 @@ ENV_DIR="$1"; IN_FILE="$2"; OUT_FILE="$3"
 if [ -z "$ENV_DIR" ]; then ENV_DIR="$HOME/tpu_env"; fi
 "$ENV_DIR/bin/python" - "$IN_FILE" "$OUT_FILE" <<'PY'
 import sys, onnx
-from onnx import version_converter
+from onnx import version_converter, checker
 src, dst = sys.argv[1], sys.argv[2]
 print(f"[INFO] Loading {src}...")
 m = onnx.load(src)
@@ -697,7 +713,20 @@ old_op = max((op.version for op in m.opset_import if op.domain in ("", "ai.onnx"
 print(f"[INFO] Detected IR={old_ir}, Opset={old_op}")
 if old_op > 17:
     print("[INFO] Converting Opset -> 17...")
-    m = version_converter.convert_version(m, 17)
+    try:
+        m = version_converter.convert_version(m, 17)
+        print("[INFO] version_converter succeeded")
+    except Exception as e:
+        # onnx 1.14.0's version_converter lacks the opset-18 -> 17 "Split" adapter
+        # ("No Adapter From Version $18 for Split"). Fallback: manual opset_import
+        # downgrade. Valid only when no op in the graph uses an opset-18-only
+        # attribute/semantics; the checker validates that.
+        print(f"[WARN] version_converter failed ({e}); using manual opset downgrade")
+        for o in m.opset_import:
+            if o.domain in ("", "ai.onnx") and o.version > 17:
+                o.version = 17
+        checker.check_model(m)
+        print("[OK] Manual opset downgrade verified by onnx.checker")
 if m.ir_version > 8:
     print("[INFO] Downgrading IR version -> 8...")
     m.ir_version = 8
@@ -750,10 +779,7 @@ export async function runOnnxDowngrade(
   }
 
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', [
-    '-c',
-    DOWNGRADE_PY_WRAPPER,
-    '_',
+  const wrapped = wrapLinuxScript(ctx, DOWNGRADE_PY_WRAPPER, [
     configuredDir,
     toTargetPath(ctx, inPath),
     toTargetPath(ctx, outPath),
@@ -798,6 +824,224 @@ export async function runOnnxDowngrade(
 
     saveMlirWorkState(slug, { downgradedModel: outName, activeModel: outName });
     push('OK', `Downgrade selesai: ${outName} (${(stat.size / 1024).toFixed(1)} KB · IR v${analysis.irVersion}, Opset v${analysis.opsetVersion}).`);
+    return { ok: true, outputFile: outName, analysis, logs };
+  } catch (err) {
+    const error = (err as Error).message;
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+}
+
+// =============================================================================
+// PT -> ONNX Conversion (auto on upload .pt, via ultralytics / torch.jit)
+// =============================================================================
+
+const PT2ONNX_WRAPPER = `
+set -euo pipefail
+ENV_DIR="$1"; SRC_PT="$2"; OUT_ONNX="$3"; IMGSZ="$4"
+if [ -z "$ENV_DIR" ]; then ENV_DIR="$HOME/tpu_env"; fi
+"$ENV_DIR/bin/python" - "$SRC_PT" "$OUT_ONNX" "$IMGSZ" <<'PY'
+import os, sys
+src, dst, imgsz = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if not os.path.exists(src):
+    print(f"[ERROR] File .pt tidak ditemukan: {src}")
+    sys.exit(2)
+print(f"[INFO] Loading {src} (imgsz={imgsz})...")
+try:
+    import torch
+except Exception:
+    print("[ERROR] torch tidak terpasang di venv TPU. Jalankan 'Setup Environment' dulu (versi terbaru menginstall torch CPU + ultralytics).")
+    sys.exit(3)
+print(f"[INFO] torch {torch.__version__} terdeteksi")
+# TDL post-process (YoloV8/V10/V11 parser) REQUIRES the raw spatial per-stride
+# head outputs (6 tensors: box DFL [1,64,h,w] x3 + cls [1,C,h,w] x3), NOT the
+# single decoded [1,4+N,anchors] end2end output — onModelOpened computes
+# stride=input/feat per output and a single [1,C,8400] tensor fails with
+# "stride not equal" (0xc0010102). Patch Detect.forward to return the 6 raw
+# branches, exactly as the SDK TDL YOLOv8 deploy helper prescribes.
+import types
+mode = None
+try:
+    from ultralytics import YOLO
+    y = YOLO(src)
+    det = y.model.model[-1]
+    def forward6(self, x):
+        x_reg = [self.cv2[i](x[i]) for i in range(self.nl)]
+        x_cls = [self.cv3[i](x[i]) for i in range(self.nl)]
+        return x_reg + x_cls
+    det.forward = types.MethodType(forward6, det)
+    produced = os.path.splitext(src)[0] + ".onnx"
+    y.export(format="onnx", imgsz=imgsz)
+    if os.path.exists(produced):
+        os.replace(produced, dst)
+        mode = "ultralytics-6branch"
+        print(f"[INFO] ultralytics YOLO.export 6-branch head sukses (task={y.task}, nc={getattr(det, 'nc', '?')})")
+    else:
+        print(f"[WARN] ultralytics 6-branch export tak menghasilkan file - coba export default...")
+except Exception as e:
+    print(f"[WARN] ultralytics 6-branch export gagal ({type(e).__name__}: {str(e)[:160]}) - mencoba ultralytics default...")
+if mode is None:
+    try:
+        from ultralytics import YOLO
+        y2 = YOLO(src)
+        produced = os.path.splitext(src)[0] + ".onnx"
+        y2.export(format="onnx", imgsz=imgsz)
+        if os.path.exists(produced):
+            os.replace(produced, dst)
+            mode = "ultralytics-default"
+            print(f"[WARN] ultralytics export default (decoded head) — TDL mungkin gagal parse output")
+    except Exception as e:
+        print(f"[WARN] ultralytics export gagal ({type(e).__name__}: {str(e)[:160]}) - mencoba torch.jit scripted fallback...")
+if mode is None:
+    try:
+        jm = torch.jit.load(src, map_location="cpu")
+        jm.eval()
+        probe = torch.randn(1, 3, imgsz, imgsz)
+        with torch.no_grad():
+            sample_out = jm(probe)
+        outs = sample_out if isinstance(sample_out, (list, tuple)) else [sample_out]
+        torch.onnx.export(
+            jm, probe, dst,
+            input_names=["images"],
+            output_names=[f"out{i}" for i in range(len(outs))],
+            opset_version=17,
+        )
+        mode = "torch.jit"
+        print(f"[INFO] torch.jit scripted export sukses ({len(outs)} output tensor)")
+    except Exception as e:
+        print(f"[ERROR] torch.jit export gagal: {type(e).__name__}: {str(e)[:200]}")
+        sys.exit(4)
+# Normalize to TPU-MLIR 1.7 constraints: IR <= 8, opset <= 17
+import onnx
+m = onnx.load(dst)
+old_ir = m.ir_version
+old_op = max((o.version for o in m.opset_import if o.domain in ("", "ai.onnx")), default=0)
+if old_op > 17:
+    from onnx import checker
+    for o in m.opset_import:
+        if o.domain in ("", "ai.onnx") and o.version > 17:
+            o.version = 17
+    checker.check_model(m)
+    print(f"[INFO] Opset {old_op} -> 17 (manual downgrade, divalidasi onnx.checker)")
+if m.ir_version > 8:
+    m.ir_version = 8
+    print(f"[INFO] IR {old_ir} -> 8")
+onnx.save(m, dst)
+new_op = max((o.version for o in m.opset_import if o.domain in ("", "ai.onnx")), default=0)
+print(f"[OK] PT -> ONNX selesai: {dst} ({os.path.getsize(dst)} bytes) via {mode} (IR={m.ir_version}, Opset={new_op})")
+PY
+`;
+
+export async function runPtToOnnx(
+  slug: string,
+  ptFile: string,
+  emitLog: (entry: ConsoleEntry) => void,
+  imgsz = 640
+): Promise<{
+  ok: boolean;
+  outputFile?: string;
+  analysis?: OnnxAnalysis;
+  logs: ConsoleEntry[];
+  error?: string;
+}> {
+  const logs: ConsoleEntry[] = [];
+  const push = (level: ConsoleEntry['level'], text: string) => {
+    const entry = makeLog(level, text);
+    logs.push(entry);
+    emitLog(entry);
+  };
+
+  const safeName = path.basename(String(ptFile || '').trim());
+  if (!safeName || !SAFE_MODEL_FILE_RE.test(safeName) || !safeName.toLowerCase().endsWith('.pt')) {
+    const error = `File .pt tidak valid: "${ptFile}"`;
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+  const safeImgsz = Number.isFinite(imgsz) ? Math.max(320, Math.min(1280, Math.round(imgsz))) : 640;
+  const ptPath = resolveSafeProjectFile(slug, `models/${safeName}`);
+  if (!fs.existsSync(ptPath)) {
+    const error = `File .pt tidak ditemukan: models/${safeName}`;
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+
+  const ctx = resolveExecContext();
+  if (ctx.backend === 'native-win32') {
+    const error = 'WSL 2 tidak tersedia. Jalankan scripts/install-windows.ps1.';
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+
+  const status = await detectTpuMlirEnv();
+  if (!status.hasVenv) {
+    const error = 'Environment TPU belum disetup (venv tidak ada). Jalankan "Setup Environment" dulu.';
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+  if (!status.hasTorch) {
+    const error = 'torch belum terpasang di venv TPU. Jalankan ulang "Setup Environment" (versi terbaru menginstall torch CPU + ultralytics).';
+    push('ERROR', error);
+    return { ok: false, logs, error };
+  }
+
+  const outName = `${safeName.replace(/\.pt$/i, '')}.onnx`;
+  const outPath = resolveSafeProjectFile(slug, `models/${outName}`);
+  const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
+  const wrapped = wrapLinuxScript(ctx, PT2ONNX_WRAPPER, [
+    configuredDir,
+    toTargetPath(ctx, ptPath),
+    toTargetPath(ctx, outPath),
+    String(safeImgsz),
+  ]);
+
+  push('INFO', `Mengonversi ${safeName} -> ${outName} (imgsz ${safeImgsz}) via torch...`);
+  try {
+    const code = await runSpawned(wrapped.bin, wrapped.args, resolveProjectDir(slug), push, 300_000);
+    if (code !== 0 || !fs.existsSync(outPath)) {
+      const error = parseMlirErrors(logs) || `Konversi PT -> ONNX gagal (exit ${code})`;
+      push('ERROR', error);
+      return { ok: false, logs, error };
+    }
+    const analysis = analyzeOnnxFileOnDisk(outPath);
+    const stat = fs.statSync(outPath);
+    // Register converted ONNX in models.json
+    const modelsDir = resolveSafeProjectFile(slug, 'models');
+    const metaPath = path.join(modelsDir, 'models.json');
+    const list: Array<Record<string, unknown>> = fs.existsSync(metaPath)
+      ? (() => {
+          try {
+            const p = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            return Array.isArray(p) ? p : [];
+          } catch {
+            return [];
+          }
+        })()
+      : [];
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
+    const nextItem = {
+      name: outName,
+      inputSize: analysis.inputSize || '640x640',
+      quantization: 'INT8',
+      uploadedAt: new Date().toISOString(),
+      sha256,
+      onnxInfo: analysis,
+    };
+    const idx = list.findIndex((m) => m.name === outName);
+    if (idx >= 0) list[idx] = nextItem;
+    else list.unshift(nextItem);
+    fs.writeFileSync(metaPath, JSON.stringify(list, null, 2), 'utf8');
+
+    saveMlirWorkState(slug, {
+      activeModel: outName,
+      ptConvert: {
+        ok: true,
+        sourcePt: safeName,
+        outputOnnx: outName,
+        opsetDowngraded: true,
+        completedAt: new Date().toISOString(),
+      },
+    });
+    push('OK', `Konversi selesai: ${outName} (${(stat.size / 1024 / 1024).toFixed(1)} MB · IR v${analysis.irVersion}, Opset v${analysis.opsetVersion}).`);
     return { ok: true, outputFile: outName, analysis, logs };
   } catch (err) {
     const error = (err as Error).message;
@@ -900,10 +1144,7 @@ export async function runModelTransform(
   }
 
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', [
-    '-c',
-    TRANSFORM_SCRIPT,
-    '_',
+  const wrapped = wrapLinuxScript(ctx, TRANSFORM_SCRIPT, [
     configuredDir,
     toTargetPath(ctx, workDir),
     modelName,
@@ -960,6 +1201,11 @@ ENV_DIR="$1"; WORK_DIR="$2"; MLIR_FILE="$3"; DATASET_DIR="$4"; INPUT_NUM="$5"; T
 if [ -z "$ENV_DIR" ]; then ENV_DIR="$HOME/tpu_env"; fi
 export PATH="$ENV_DIR/bin:$PATH"
 cd "$WORK_DIR"
+# run_calibration.py suffixes the -o target (.1, .2, ...) when the file
+# already exists, which makes the output name non-deterministic and breaks
+# the later deploy step that looks for the canonical table name. Remove
+# stale outputs of THIS table first so -o always lands on TABLE_FILE.
+rm -f "$TABLE_FILE" "$TABLE_FILE".[0-9]
 "$ENV_DIR/bin/run_calibration.py" "$MLIR_FILE" --dataset "$DATASET_DIR" --input_num "$INPUT_NUM" -o "$TABLE_FILE"
 `;
 
@@ -1020,10 +1266,7 @@ export async function runModelCalibration(
   }
 
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', [
-    '-c',
-    CALIB_SCRIPT,
-    '_',
+  const wrapped = wrapLinuxScript(ctx, CALIB_SCRIPT, [
     configuredDir,
     toTargetPath(ctx, workDir),
     prevState.transform.mlirFile,
@@ -1034,7 +1277,11 @@ export async function runModelCalibration(
 
   push('INFO', `Menjalankan kalibrasi INT8 dengan ${inputNum} gambar (tersedia ${images.length})...`);
   try {
-    const code = await runSpawned(wrapped.bin, wrapped.args, workDir, push, 480_000);
+    // INT8 calibration runs a real inference pass per sample image on the
+    // CPU. A full model can easily exceed 8 minutes; 480s used to SIGKILL
+    // the WSL child mid-run (or right after the table finished), which
+    // also killed a completed calibration. 15 minutes is the safe ceiling.
+    const code = await runSpawned(wrapped.bin, wrapped.args, workDir, push, 900_000);
     if (code !== 0 || !fs.existsSync(tablePath)) {
       const error = parseMlirErrors(logs) || `run_calibration gagal (exit ${code})`;
       push('ERROR', error);
@@ -1154,10 +1401,7 @@ export async function runModelDeploy(
   }
 
   const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
-  const wrapped = wrapLinuxCommand(ctx, 'bash', [
-    '-c',
-    DEPLOY_SCRIPT,
-    '_',
+  const wrapped = wrapLinuxScript(ctx, DEPLOY_SCRIPT, [
     configuredDir,
     toTargetPath(ctx, workDir),
     prevState.transform!.mlirFile,
@@ -1172,7 +1416,9 @@ export async function runModelDeploy(
 
   push('INFO', `Menjalankan deploy MLIR → ${outputModel} (${quantize}, cv181x, ${customizationFormat})...`);
   try {
-    const code = await runSpawned(wrapped.bin, wrapped.args, workDir, push, 360_000);
+    // model_deploy compiles the full graph on the CPU (same 247-op class of
+    // work as calibration). 360s was too tight; use the same 15-minute ceiling.
+    const code = await runSpawned(wrapped.bin, wrapped.args, workDir, push, 900_000);
     if (code !== 0 || !fs.existsSync(workOutPath)) {
       const error = parseMlirErrors(logs) || `model_deploy gagal (exit ${code})`;
       push('ERROR', error);

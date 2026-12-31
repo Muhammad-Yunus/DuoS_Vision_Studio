@@ -1848,6 +1848,26 @@ function NodePropertiesTab() {
                 <option value="FP16">FP16</option>
               </select>
             </Field>
+            <Field label="Model Arch">
+              <select
+                value={String(cfg.modelArch ?? 'yolov8')}
+                onChange={(e) => updateNodeConfig(node.id, { modelArch: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="yolov8">YOLOv8 / custom YOLOv8</option>
+                <option value="yolov10">YOLOv10</option>
+                <option value="yolov11">YOLOv11</option>
+              </select>
+            </Field>
+            <Field label="Num Classes">
+              <input
+                type="number"
+                min={1}
+                value={String(cfg.numClasses ?? 1)}
+                onChange={(e) => updateNodeConfig(node.id, { numClasses: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+                className={SELECT_CLS}
+              />
+            </Field>
             <Field label="Input Tensor">
               <select
                 value={String(cfg.inputSize ?? (node.data.typeId === 'scrfd_detector' ? '768x432' : '640x640'))}

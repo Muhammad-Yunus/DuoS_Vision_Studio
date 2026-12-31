@@ -357,10 +357,12 @@ int main(int argc, char **argv) {
 
 export const RUNNER_SCRIPT_SH = `#!/bin/sh
 # DuoS Vision Studio — Board Runner & MQTT Lifecycle Service
+export LD_LIBRARY_PATH="/mnt/system/lib:/mnt/system/usr/lib:/mnt/system/usr/lib/3rd"
 RUNNER_DIR="/mnt/data/duos_runner"
 APP_DIR="/mnt/data/duos_app"
 APP_BIN="$APP_DIR/duos_vision_app.elf"
 APP_PID_FILE="/tmp/duos_vision_app.pid"
+APP_STUCK_FILE="/tmp/duos_vision_app.stuck"
 APP_LOG="/tmp/duos_app.log"
 MQTT_BIN="$RUNNER_DIR/duos_mqttd.elf"
 MQTT_PID_FILE="/tmp/duos_mqttd.pid"
@@ -373,6 +375,45 @@ is_pid_alive() {
 
 read_pid() {
   [ -f "$1" ] && tr -cd '0-9' < "$1" 2>/dev/null || true
+}
+
+STUCK_PID=""
+
+app_pid_now() {
+  _apid="$(read_pid "$APP_PID_FILE")"
+  if ! is_pid_alive "$_apid"; then
+    _apid="$(pidof duos_vision_app.elf 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  printf '%s' "$_apid"
+}
+
+mqtt_pid_now() {
+  _mpid="$(read_pid "$MQTT_PID_FILE")"
+  if ! is_pid_alive "$_mpid"; then
+    _mpid="$(pidof duos_mqttd.elf 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  printf '%s' "$_mpid"
+}
+
+# Single source of truth for status. app_stuck=true when the previous app
+# instance survived SIGKILL (kernel-stuck), meaning the binary is busy on
+# /mnt/data (exFAT) and a board REBOOT is required before re-deploy/restart.
+# The marker persists across invocations via $APP_STUCK_FILE.
+status_json() {
+  apid="$(app_pid_now)"
+  mpid="$(mqtt_pid_now)"
+  arun="false"; [ -n "$apid" ] && is_pid_alive "$apid" && arun="true" || apid="0"
+  mrun="false"; [ -n "$mpid" ] && is_pid_alive "$mpid" && mrun="true" || mpid="0"
+  stuck="false"
+  if [ -s "$APP_STUCK_FILE" ]; then
+    spid="$(tr -cd '0-9' < "$APP_STUCK_FILE")"
+    if [ -n "$spid" ] && is_pid_alive "$spid"; then
+      stuck="true"
+    else
+      rm -f "$APP_STUCK_FILE"
+    fi
+  fi
+  printf '{"app_running":%s,"app_pid":%s,"mqtt_running":%s,"mqtt_pid":%s,"app_stuck":%s}\\n' "$arun" "$apid" "$mrun" "$mpid" "$stuck"
 }
 
 mqtt_start() {
@@ -415,35 +456,44 @@ mqtt_stop() {
 }
 
 app_stop() {
-  apid="$(read_pid "$APP_PID_FILE")"
-  if ! is_pid_alive "$apid"; then
-    apid="$(pidof duos_vision_app.elf 2>/dev/null | awk '{print $1}' || true)"
-  fi
+  apid="$(app_pid_now)"
+  rm -f "$APP_STUCK_FILE"
   if is_pid_alive "$apid"; then
-    echo "[INFO] Stopping duos_vision_app.elf (pid=$apid) cleanly..."
-    kill -TERM "$apid" 2>/dev/null || true
+    # KILL-only: the kernel's device-close path releases VI/VPSS/ISP cleanly on
+    # process exit. A graceful SIGTERM would trigger user-space cleanup_pipeline()
+    # and then the kernel releases AGAIN on close() -> double-release -> the SG2000
+    # driver busy-waits vi_stop_streaming forever and the process becomes immune to
+    # SIGKILL (the recurring 467->882->1272 stuck loop). So never send SIGTERM here.
+    echo "[INFO] Stopping duos_vision_app.elf (pid=$apid) with SIGKILL..."
+    kill -KILL "$apid" 2>/dev/null || true
     i=0
-    while [ "$i" -lt 40 ]; do
+    while [ "$i" -lt 20 ]; do
       is_pid_alive "$apid" || break
       sleep 0.1 2>/dev/null || sleep 1
       i=$((i + 1))
     done
     if is_pid_alive "$apid"; then
-      echo "[WARN] App did not exit after SIGTERM, sending SIGKILL..."
-      kill -KILL "$apid" 2>/dev/null || true
-      sleep 1
+      # Survived SIGKILL: already kernel-stuck (stale binary busy on /mnt/data).
+      echo "$apid" > "$APP_STUCK_FILE"
+      echo "[FATAL] duos_vision_app.elf (pid=$apid) survived SIGKILL - kernel-stuck. REBOOT the board, then retry." >&2
     fi
   fi
-  killall -TERM duos_vision_app.elf 2>/dev/null || true
+  killall -KILL duos_vision_app.elf 2>/dev/null || true
   rm -f "$APP_PID_FILE"
-  echo "[OK] App stopped cleanly"
+  if [ -s "$APP_STUCK_FILE" ]; then
+    status_json
+    exit 7
+  fi
+  echo "[OK] App stopped"
+  return 0
 }
 
 app_start() {
   mqtt_start || true
-  app_stop >/dev/null 2>&1 || true
+  app_stop || { status_json; return 7; }
   if [ ! -x "$APP_BIN" ]; then
     echo "[ERROR] Missing executable $APP_BIN" >&2
+    status_json
     return 1
   fi
   if [ -f "$APP_DIR/pinmux_setup.sh" ]; then
@@ -452,28 +502,20 @@ app_start() {
   DUOS_MQTT_HOST="127.0.0.1" DUOS_MQTT_PORT="$MQTT_PORT" nohup "$APP_BIN" >"$APP_LOG" 2>&1 </dev/null &
   echo $! > "$APP_PID_FILE"
   sleep 2
-  apid="$(read_pid "$APP_PID_FILE")"
+  apid="$(app_pid_now)"
   if is_pid_alive "$apid"; then
     echo "[OK] duos_vision_app.elf running (pid=$apid)"
+    status_json
     return 0
   fi
   echo "[ERROR] duos_vision_app.elf exited early; tail $APP_LOG:" >&2
   tail -n 20 "$APP_LOG" >&2 2>/dev/null || true
+  status_json
   return 1
 }
 
 app_status() {
-  apid="$(read_pid "$APP_PID_FILE")"
-  if ! is_pid_alive "$apid"; then
-    apid="$(pidof duos_vision_app.elf 2>/dev/null | awk '{print $1}' || true)"
-  fi
-  mpid="$(read_pid "$MQTT_PID_FILE")"
-  if ! is_pid_alive "$mpid"; then
-    mpid="$(pidof duos_mqttd.elf 2>/dev/null | awk '{print $1}' || true)"
-  fi
-  arun="false"; [ -n "$apid" ] && is_pid_alive "$apid" && arun="true" || apid="0"
-  mrun="false"; [ -n "$mpid" ] && is_pid_alive "$mpid" && mrun="true" || mpid="0"
-  printf '{"app_running":%s,"app_pid":%s,"mqtt_running":%s,"mqtt_pid":%s}\\n' "$arun" "$apid" "$mrun" "$mpid"
+  status_json
 }
 
 case "\${1:-status}" in
@@ -627,6 +669,7 @@ export class BoardMqttBridge {
     this.socket = sock;
     this.rxBuf = Buffer.alloc(0);
     sock.setTimeout(10000);
+    sock.connect(this.port, this.host);
 
     sock.on('connect', () => {
       sock.setTimeout(0);

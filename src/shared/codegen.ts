@@ -82,9 +82,26 @@ export function generateProjectFiles(
       n.data.typeId === 'scrfd_detector'
   );
   const isScrfd = tpuNode?.data.typeId === 'scrfd_detector';
+  // TDL post-process template. YOLOv10/v11 heads (DFL end2end, [1,4+N,8400])
+  // do NOT match the YOLOv8 template's expected output layout, so opening a
+  // YOLOv11 .cvimodel with the YOLOv8 template fails in onModelOpened with
+  // 0xc0010102 (EN_CVI_TDL_FAILED_OPEN_MODEL, "stride not equal"). Select the
+  // matching template from the node config (default yolov8 for backward compat).
+  const modelArch = String(tpuNode?.data.config.modelArch ?? 'yolov8').toLowerCase();
   const tdlModelEnum = isScrfd
     ? 'CVI_TDL_SUPPORTED_MODEL_SCRFDFACE'
-    : 'CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION';
+    : modelArch === 'yolov11'
+      ? 'CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION'
+      : modelArch === 'yolov10'
+        ? 'CVI_TDL_SUPPORTED_MODEL_YOLOV10_DETECTION'
+        : 'CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION';
+  const numClasses = Math.max(1, parseInt(String(tpuNode?.data.config.numClasses ?? '1'), 10) || 1);
+  const isYoloDetection = !isScrfd;
+  // Studio-generated fused-preprocess cvimodels (from the MLIR pipeline) bake the
+  // 1/255 normalize into the TPU graph and must skip VPSS preprocess, while the
+  // prebuilt SDK models (SCRFD face, YOLOv8 detector) are non-fused and REQUIRE
+  // the VPSS 1/255 normalize. Gate the skip call to custom tpu_model nodes only.
+  const isFusedCvimodel = tpuNode?.data.typeId === 'tpu_model';
   const nmsNode = sorted.find((n) => n.data.typeId === 'nms_postproc');
   const trackerNode = sorted.find((n) => n.data.typeId === 'object_tracker');
   const osdNode = sorted.find((n) => n.data.typeId === 'osd_overlay');
@@ -420,7 +437,6 @@ struct cmdqu_t {
 };
 
 static volatile sig_atomic_t g_running = 1;
-static volatile sig_atomic_t g_sig_count = 0;
 static volatile int g_cleanup_done = 0;
 static int g_mailbox_fd = -1;
 static int g_mipi_dev_active = -1;
@@ -482,14 +498,19 @@ static void force_hw_release_minimal(void) {
 }
 
 static void handle_sigint(int sig) {
+    /* Any terminating signal (SIGTERM/SIGINT/SIGHUP/SIGQUIT) -> immediate exit.
+     *
+     * The kernel's device-close path releases VI/VPSS/VENC/ISP/MAILBOX cleanly on
+     * process exit (verified: dmesg shows vi_release/vpss_release complete after
+     * a plain SIGKILL). Running user-space cleanup_pipeline() on the first
+     * signal double-releases the SG2000 media driver (the kernel releases it
+     * AGAIN on close()), busy-waiting vi_stop_streaming and hanging the process
+     * inside the kernel forever -- immune to SIGKILL (SigPnd=0x100, wchan=0,
+     * ~1 core spun in stime). That is the recurring 467->882->1272 stuck loop.
+     * So we skip user-space teardown and let the kernel close the devices. */
     (void)sig;
-    g_sig_count++;
-    g_running = 0;
-    if (g_sig_count >= 2) {
-        /* Second Ctrl+C forces immediate hardware release so VI buffers never leak */
-        unlink(DUOS_PID_FILE);
-        _exit(130);
-    }
+    unlink(DUOS_PID_FILE);
+    _exit(128 + sig);
 }
 
 static void install_signal_handlers(void) {
@@ -512,16 +533,19 @@ static void acquire_single_instance_lock(void) {
         if (fscanf(fp, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
             if (kill((pid_t)old_pid, 0) == 0) {
                 printf("[INFO] Stopping previous instance (pid=%d) for clean camera takeover...\\n", old_pid);
-                kill((pid_t)old_pid, SIGTERM);
-                for (int i = 0; i < 30; i++) {
+                /* KILL-only: never SIGTERM. SIGTERM triggers the previous instance's
+                 * media teardown (cleanup_pipeline) and the kernel releases the
+                 * SG2000 driver AGAIN on close() -> double-release -> the old
+                 * process busy-waits vi_stop_streaming inside the kernel and holds
+                 * the media state (the 467->882->1272 stuck loop). A plain SIGKILL
+                 * skips user-space teardown; the kernel's close() releases VI/VPSS
+                 * cleanly (verified in dmesg). */
+                kill((pid_t)old_pid, SIGKILL);
+                for (int i = 0; i < 50; i++) {
                     if (kill((pid_t)old_pid, 0) != 0) break;
                     usleep(100000);
                 }
-                if (kill((pid_t)old_pid, 0) == 0) {
-                    printf("[WARN] Force-killing unresponsive pid=%d\\n", old_pid);
-                    kill((pid_t)old_pid, SIGKILL);
-                    usleep(200000);
-                }
+                unlink(DUOS_PID_FILE);
             }
         }
         fclose(fp);
@@ -534,7 +558,21 @@ static void acquire_single_instance_lock(void) {
 }
 
 static void preflight_reset_media(void) {
-    /* Defensively clear any leftover VI/VPSS/VENC/VB state from an aborted previous run */
+    /* Destructive media reset (CVI_ISP/SYS/VB_Exit + VPSS/VENC/VI teardown) is ONLY
+     * safe in a process that has already brought up the pipeline. Calling these _Exit
+     * routines on a fresh process (before CVI_SYS_Init) tears down the un-initialized
+     * ISP buffer manager / ION allocator, and the subsequent VIPipe Allocate then
+     * segfaults deterministically inside libisp.so (see kernel: "unhandled signal 11
+     * ... in libisp.so"). It is therefore gated off by default.
+     *
+     * Opt-in with DUOS_PREFLIGHT=1 when a previously CRASHED run left the VI/ISP
+     * hardware in a stuck state and you need a forced release before re-init.
+     */
+    const char *pref = getenv("DUOS_PREFLIGHT");
+    if (!pref || pref[0] != '1') {
+        printf("[INFO] Skipping preflight media reset (set DUOS_PREFLIGHT=1 to force VI/VPSS/VENC/ISP/SYS teardown)\\n");
+        return;
+    }
     force_hw_release_minimal();
     usleep(50000);
 }
@@ -1061,8 +1099,36 @@ static int init_vpss_and_bind(void) {
 
     s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
     if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_VPSS_CreateGrp failed: 0x%x\\n", s32Ret);
-        return -1;
+        /* Stale-group recovery: when the previous app instance was SIGKILLed
+         * mid-stream, the kernel only STOPPED VPSS group 0 on close() but did
+         * not destroy the group object, so it stays "occupied" and this
+         * CreateGrp fails (0xc0068004) until a board reboot. A stopped group is
+         * safe to tear down: UnBind + StopGrp + DestroyGrp clears the stale state
+         * WITHOUT the full VI/ISP/SYS teardown (which double-releases the driver
+         * and hangs the kernel). No-op on a fresh boot. */
+        printf("[WARN] CVI_VPSS_CreateGrp failed 0x%x - clearing stale VPSS/VENC state and retrying...\\n", s32Ret);
+        {
+            MMF_CHN_S s = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
+            MMF_CHN_S d = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
+            MMF_CHN_S s2 = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
+            MMF_CHN_S d2 = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
+            (void)CVI_SYS_UnBind(&s, &d);
+            (void)CVI_SYS_UnBind(&s2, &d2);
+            CVI_VENC_StopRecvFrame(0);
+            (void)CVI_VENC_DestroyChn(0);
+            CVI_VPSS_StopGrp(0);
+            for (int c = 0; c < 3; c++) {
+                CVI_VPSS_DisableChn(0, c);
+            }
+            CVI_VPSS_DestroyGrp(0);
+            usleep(200000);
+        }
+        s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] CVI_VPSS_CreateGrp failed after stale-state clear: 0x%x\\n", s32Ret);
+            return -1;
+        }
+        printf("[OK] VPSS Grp 0 recovered from stale occupied state\\n");
     }
     printf("[OK] VPSS Grp 0 created (%dx%d)\\n", VI_WIDTH, VI_HEIGHT);
 
@@ -1209,8 +1275,18 @@ ${
            VENC_WIDTH, VENC_HEIGHT, venc_attr.stVencAttr.u32BufSize, (int)venc_attr.stVencAttr.bByFrame);
     s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
     if (s32Ret != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] CVI_VENC_CreateChn failed: 0x%x\\n", s32Ret);
-        return -1;
+        /* Stale-channel recovery: a SIGKILLed previous instance can leave the VENC
+         * channel created but stopped (the kernel close() stops, not destroys, it).
+         * Destroy then retry. No-op on a fresh boot. */
+        printf("[WARN] CVI_VENC_CreateChn failed 0x%x - clearing stale VENC chn and retrying...\\n", s32Ret);
+        CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_DestroyChn(0);
+        usleep(200000);
+        s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] CVI_VENC_CreateChn failed after stale-state clear: 0x%x\\n", s32Ret);
+            return -1;
+        }
     }
     g_venc_created = 1;
     printf("[OK] VENC Chn 0 created\\n");
@@ -1961,12 +2037,20 @@ ${
   tpuNode
     ? `    printf("[INFO] Initializing TDL and loading model %s...\\n", MODEL_PATH);
     if (CVI_TDL_CreateHandle(&g_tdl_handle) == CVI_SUCCESS) {
-        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, ${tdlModelEnum}, MODEL_PATH);
+${isYoloDetection ? `        cvtdl_det_algo_param_t alg_param = CVI_TDL_GetDetectionAlgoParam(g_tdl_handle, ${tdlModelEnum});
+        alg_param.cls = ${numClasses};
+        CVI_TDL_SetDetectionAlgoParam(g_tdl_handle, ${tdlModelEnum}, alg_param);
+` : ''}        CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, ${tdlModelEnum}, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
             fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\\n", MODEL_PATH, tdl_ret);
             goto out;
         }
-        CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
+${isFusedCvimodel ? `        /* Fused-preprocess model: the 1/255 normalize is baked into the TPU graph,
+            so VPSS preprocessing must be skipped. Otherwise the input is scaled
+            twice (x1/255^2 -> ~0) and no detection ever fires. Prebuilt SDK
+            models (SCRFD/YOLOv8) are non-fused and keep VPSS preprocessing. */
+        CVI_TDL_SetSkipVpssPreprocess(g_tdl_handle, ${tdlModelEnum}, true);
+` : ''}        CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
         CVI_TDL_SetModelNmsThreshold(g_tdl_handle, ${tdlModelEnum}, g_iou_threshold);
         printf("[INFO] Loaded ${isScrfd ? 'SCRFD face' : 'TPU'} model %s (conf=%.2f, iou=%.2f)\\n", MODEL_PATH, g_conf_threshold, g_iou_threshold);
     } else {

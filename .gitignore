@@ -10,3 +10,16 @@ scripts/duos-env.sh
 .env*
 !.env.example
 public/assets/aistudio/
+
+# Native launcher build (local dev artifacts)
+native/
+
+# Studio backend runtime SQLite (regenerable)
+data/duos_studio.db
+data/duos_studio.db-shm
+data/duos_studio.db-wal
+
+# Heavy / regenerable project artifacts (keep only small *.json state)
+projects/*/calib_images/
+projects/*/mlir_work/
+projects/*/models/

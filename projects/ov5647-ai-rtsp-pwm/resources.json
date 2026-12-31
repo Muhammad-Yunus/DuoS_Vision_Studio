@@ -1,0 +1,64 @@
+{
+  "usedMb": 181,
+  "totalMb": 256,
+  "percentage": 71,
+  "status": "ok",
+  "breakdown": [
+    {
+      "nodeId": "Cam_1",
+      "instanceName": "Cam_1",
+      "typeId": "ov5647_cam",
+      "mb": 12,
+      "detail": "MIPI ring buffer (1920x1080)"
+    },
+    {
+      "nodeId": "VI_0",
+      "instanceName": "VI_0",
+      "typeId": "vi_input",
+      "mb": 28,
+      "detail": "4x RAW Bayer VB blocks"
+    },
+    {
+      "nodeId": "ISP_0",
+      "instanceName": "ISP_0",
+      "typeId": "isp_proc",
+      "mb": 32,
+      "detail": "3A/ISP working pool"
+    },
+    {
+      "nodeId": "VPSS_0",
+      "instanceName": "VPSS_0",
+      "typeId": "vpss_proc",
+      "mb": 39,
+      "detail": "Chn0 RGB (6MB) + Chn1 NV21 (33MB)"
+    },
+    {
+      "nodeId": "OSD_0",
+      "instanceName": "OSD_0",
+      "typeId": "osd_overlay",
+      "mb": 10,
+      "detail": "ARGB1555 RGN canvas pool"
+    },
+    {
+      "nodeId": "VENC_0",
+      "instanceName": "VENC_0",
+      "typeId": "venc_enc",
+      "mb": 28,
+      "detail": "H.264 bitstream & ref frames"
+    },
+    {
+      "nodeId": "RTSP_0",
+      "instanceName": "RTSP_0",
+      "typeId": "rtsp_server",
+      "mb": 8,
+      "detail": "Live555 ring buffer (:554)"
+    },
+    {
+      "nodeId": "TPU_0",
+      "instanceName": "TPU_0",
+      "typeId": "tpu_model",
+      "mb": 24,
+      "detail": "cviruntime weights & arena (INT8)"
+    }
+  ]
+}

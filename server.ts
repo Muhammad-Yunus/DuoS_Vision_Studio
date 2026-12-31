@@ -30,6 +30,7 @@ import {
   runModelDeploy,
   runModelTransform,
   runOnnxDowngrade,
+  runPtToOnnx,
   setupTpuMlirEnv,
 } from './src/server/tpuMlir.ts';
 import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
@@ -234,7 +235,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/projects/:slug/models', (req, res) => {
+  app.post('/api/projects/:slug/models', async (req, res) => {
     try {
       const { name, contentBase64, inputSize, quantization } = req.body as {
         name?: string;
@@ -252,9 +253,39 @@ async function startServer() {
         inputSize: String(inputSize || '640x640'),
         quantization: String(quantization || 'INT8'),
       });
-      res.json({ ok: true, models });
+      const isPt = name.toLowerCase().endsWith('.pt');
+      let ptConvert: { ok: boolean; outputFile?: string; error?: string } | undefined;
+      if (isPt) {
+        ptConvert = await runPtToOnnx(
+          req.params.slug,
+          name,
+          (entry: ConsoleEntry) => broadcast('console', entry),
+          Number((String(inputSize || '640x640').split('x')[1] || '640')) || 640
+        );
+        // runPtToOnnx rewrites models.json with the converted .onnx entry,
+        // so the list captured above is stale — re-read it.
+        return res.json({ ok: true, models: readProjectBundle(req.params.slug).models, ptConvert });
+      }
+      res.json({ ok: true, models, ptConvert });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/mlir/convert-pt', async (req, res) => {
+    try {
+      const { modelFile, imgsz } = (req.body || {}) as { modelFile?: string; imgsz?: number };
+      const result = await runPtToOnnx(
+        req.params.slug,
+        String(modelFile || ''),
+        (entry: ConsoleEntry) => broadcast('console', entry),
+        Number(imgsz || 640)
+      );
+      const models = readProjectBundle(req.params.slug).models;
+      const state = readMlirWorkState(req.params.slug);
+      res.status(result.ok ? 200 : 422).json({ ...result, models, state });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
     }
   });
 
