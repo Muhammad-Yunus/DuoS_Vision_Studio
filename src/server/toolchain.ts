@@ -1141,10 +1141,12 @@ export async function runRealDeploy(
   const sshOpts = [
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=5',
+    '-o', 'ServerAliveInterval=3',
+    '-o', 'ServerAliveCountMax=2',
     '-o', 'StrictHostKeyChecking=accept-new',
   ];
 
-  // Step 1: Kill any running app instance (KILL-only) & backup previous release.
+  // Step 1: Kill any running app instance (KILL-only) & backup previous binary.
   // SIGTERM is deliberately NEVER used: on the old binary it triggers user-space
   // media teardown (cleanup_pipeline), the kernel then releases the SG2000 driver
   // AGAIN on close() -> double-release -> vi_stop_streaming busy-waits inside the
@@ -1152,16 +1154,23 @@ export async function runRealDeploy(
   // SIGKILL skips user-space teardown; the kernel's close() releases VI/VPSS
   // cleanly. We do NOT delegate to the on-board runner here: the older installed
   // runner stops via SIGTERM first and would itself trigger the stuck state.
+  // Step markers & MemAvailable help distinguish kernel lockup vs OOM vs exFAT stall.
   const prepCmd =
-    'killall -KILL duos_vision_app.elf 2>/dev/null || true; ' +
-    'sleep 1; ' +
+    'echo "[STEP] prep start"; ' +
+    'MEM=$(awk \'/^MemTotal:/{t=int($2/1024)} /^MemAvailable:/{a=int($2/1024)} /^MemFree:/{f=int($2/1024)} END{avail=(a>0?a:f); printf "%d/%dMB",avail,t}\' /proc/meminfo 2>/dev/null || echo "?"); ' +
+    'echo "[INFO] Board RAM free: $MEM"; ' +
+    'echo "[STEP] stopping app (SIGKILL)"; ' +
+    'PIDS=$(pidof duos_vision_app.elf 2>/dev/null || true); ' +
+    'if [ -n "$PIDS" ]; then kill -9 $PIDS 2>/dev/null || true; sleep 1; fi; ' +
     'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
     'if [ -n "$AP" ]; then kill -9 "$AP" 2>/dev/null || true; sleep 2; fi; ' +
     'AP=$(pidof duos_vision_app.elf 2>/dev/null | awk \'{print $1}\'); ' +
-    'if [ -n "$AP" ]; then echo "[FATAL] duos_vision_app.elf (pid=$AP) survived SIGKILL - stuck process, binary is busy on /mnt/data (exFAT). REBOOT the board, then retry the deploy."; exit 7; fi; ' +
-    'mkdir -p /mnt/data/duos_app /mnt/data/models; ' +
-    'if [ -d /mnt/data/duos_app ] && [ -f /mnt/data/duos_app/duos_vision_app.elf ]; then rm -rf /mnt/data/duos_app_bak && cp -a /mnt/data/duos_app /mnt/data/duos_app_bak; fi';
-  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "stop running app, verify stopped, backup /mnt/data/duos_app -> _bak, mkdir"`);
+    'if [ -n "$AP" ]; then ST=$(awk \'/^State:/{print $2}\' "/proc/$AP/status" 2>/dev/null || echo "?"); echo "[FATAL] duos_vision_app.elf (pid=$AP state=$ST) survived SIGKILL - kernel-stuck, binary is busy on /mnt/data (exFAT). Power-cycle/REBOOT the board, then retry."; exit 7; fi; ' +
+    'echo "[STEP] mkdir & lightweight backup"; ' +
+    'mkdir -p /mnt/data/duos_app /mnt/data/duos_app_bak /mnt/data/models; ' +
+    'if [ -f /mnt/data/duos_app/duos_vision_app.elf ]; then cp -f /mnt/data/duos_app/duos_vision_app.elf /mnt/data/duos_app_bak/duos_vision_app.elf 2>/dev/null || echo "[WARN] backup copy skipped"; fi; ' +
+    'echo "[STEP] prep ok"';
+  push('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "check RAM, stop app (KILL-only), verify stopped, backup ELF, mkdir"`);
   const mkdirCode = await runSpawned(
     'ssh',
     [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, prepCmd],
@@ -1170,7 +1179,10 @@ export async function runRealDeploy(
     25_000
   );
   if (mkdirCode !== 0) {
-    const err = `ssh pre-flash prep failed (exit ${mkdirCode}). Ensure SSH key auth is configured (BatchMode=yes).`;
+    const err =
+      mkdirCode === 7
+        ? 'App nyangkut di kernel (survived SIGKILL). Power-cycle/reboot board dulu lalu Flash ulang.'
+        : `ssh pre-flash prep failed (exit ${mkdirCode}). Jika board tidak merespon SSH, kemungkinan CPU/kernel hang (single-core C906B) atau I/O exFAT stall — power-cycle board lalu cek tab Board Logs -> dmesg.`;
     push('ERROR', err);
     return { ok: false, error: err, logs };
   }
@@ -1853,6 +1865,8 @@ export async function rebootBoard(
       [
         '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=5',
+        '-o', 'ServerAliveInterval=3',
+        '-o', 'ServerAliveCountMax=2',
         '-o', 'StrictHostKeyChecking=accept-new',
         '-p', String(target.port),
         `${sshUser}@${target.ip}`,

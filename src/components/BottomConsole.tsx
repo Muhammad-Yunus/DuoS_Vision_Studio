@@ -119,12 +119,31 @@ export function BottomConsole() {
   }, [consoleTab, consoleCollapsed, boardStatus.sshOk, boardLogSource, boardLogLines, refreshBoardLogs]);
 
   useEffect(() => {
-    if (consoleTab !== 'board' || consoleCollapsed || !boardLogAutoRefresh || !boardStatus.sshOk) return;
+    if (
+      consoleTab !== 'board' ||
+      consoleCollapsed ||
+      !boardLogAutoRefresh ||
+      !boardStatus.sshOk ||
+      isBuilding ||
+      isDeploying ||
+      runnerBusy !== null
+    ) {
+      return;
+    }
     const id = window.setInterval(() => {
       void refreshBoardLogs();
     }, 3000);
     return () => window.clearInterval(id);
-  }, [consoleTab, consoleCollapsed, boardLogAutoRefresh, boardStatus.sshOk, refreshBoardLogs]);
+  }, [
+    consoleTab,
+    consoleCollapsed,
+    boardLogAutoRefresh,
+    boardStatus.sshOk,
+    isBuilding,
+    isDeploying,
+    runnerBusy,
+    refreshBoardLogs,
+  ]);
 
   const filteredBoardLogLines = boardLogFilter.trim()
     ? boardLogText
