@@ -230,7 +230,8 @@ export function TopToolbar() {
   };
 
   const flashReady = boardStatus.sshOk;
-  const flashDisabled = isDeploying || !flashReady;
+  const boardActionBusy = runnerBusy !== null || isBuilding || isDeploying;
+  const flashDisabled = isDeploying || isBuilding || runnerBusy === 'reboot' || !flashReady;
   const statusDotCls =
     boardStatus.status === 'ready'
       ? 'bg-emerald-500 ring-2 ring-emerald-200'
@@ -464,8 +465,9 @@ export function TopToolbar() {
                         />
                         <MenuItem
                           icon={<WrenchRegular className="w-3.5 h-3.5" />}
-                          label="Build All Cores"
+                          label={isBuilding ? 'Building...' : 'Build All Cores'}
                           onClick={() => {
+                            if (isBuilding || isDeploying || runnerBusy === 'reboot') return;
                             void buildProject('all');
                             setOpenMenu(null);
                           }}
@@ -675,8 +677,8 @@ export function TopToolbar() {
           <button
             type="button"
             onClick={() => void buildProject()}
-            disabled={isBuilding}
-            className="h-8 px-3 text-[11.5px] font-semibold bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
+            disabled={isBuilding || isDeploying || runnerBusy === 'reboot'}
+            className="h-8 px-3 text-[11.5px] font-semibold bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
             <WrenchRegular className="w-3.5 h-3.5" />
             <span>{isBuilding ? 'Building...' : 'Build'}</span>
@@ -687,11 +689,15 @@ export function TopToolbar() {
             onClick={() => void deployProject()}
             disabled={flashDisabled}
             title={
-              isDeploying
-                ? 'Flashing to Milk-V Duo S...'
-                : flashReady
-                  ? 'Flash / Deploy to Milk-V Duo S'
-                  : statusTitle
+              isBuilding
+                ? 'Disabled while building...'
+                : isDeploying
+                  ? 'Flashing to Milk-V Duo S...'
+                  : runnerBusy === 'reboot'
+                    ? 'Waiting for board reboot...'
+                    : flashReady
+                      ? 'Flash / Deploy to Milk-V Duo S'
+                      : statusTitle
             }
             className="h-8 px-3 text-[11.5px] font-semibold bg-[#0D6835] hover:bg-[#084724] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
@@ -892,7 +898,7 @@ export function TopToolbar() {
                       </div>
                       <button
                         type="button"
-                        disabled={runnerBusy !== null}
+                        disabled={boardActionBusy}
                         onClick={async () => {
                           setDeviceNotice(null);
                           const r = await installRunnerService();
@@ -902,7 +908,7 @@ export function TopToolbar() {
                               : { kind: 'err', text: r.error || 'Gagal memasang runner.' }
                           );
                         }}
-                        className="w-full h-7 px-2.5 text-[11px] font-semibold bg-[#0F172A] hover:bg-slate-800 disabled:opacity-55 text-white rounded flex items-center justify-center gap-1.5"
+                        className="w-full h-7 px-2.5 text-[11px] font-semibold bg-[#0F172A] hover:bg-slate-800 disabled:opacity-55 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1.5"
                       >
                         <PlugConnectedRegular className="w-3.5 h-3.5" />
                         <span>
@@ -914,7 +920,7 @@ export function TopToolbar() {
                           <button
                             key={act}
                             type="button"
-                            disabled={runnerBusy !== null}
+                            disabled={boardActionBusy}
                             onClick={async () => {
                               setDeviceNotice(null);
                               const r = await controlApp(act);
@@ -927,7 +933,7 @@ export function TopToolbar() {
                                 setDeviceNotice({ kind: 'err', text: r.error || `${act} failed` });
                               }
                             }}
-                            className="h-6 text-[10px] font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 capitalize text-slate-700"
+                            className="h-6 text-[10px] font-medium rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 disabled:cursor-not-allowed capitalize text-slate-700"
                           >
                             {runnerBusy === act ? '...' : act === 'status' ? 'Sync' : act}
                           </button>
@@ -937,9 +943,9 @@ export function TopToolbar() {
                         {!confirmReboot ? (
                           <button
                             type="button"
-                            disabled={runnerBusy !== null}
+                            disabled={boardActionBusy}
                             onClick={() => setConfirmReboot(true)}
-                            className="w-full h-6 px-2 text-[10.5px] font-medium rounded border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 disabled:opacity-50 flex items-center justify-center gap-1.5 transition-colors"
+                            className="w-full h-6 px-2 text-[10.5px] font-medium rounded border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-1.5 transition-colors"
                           >
                             <ArrowSyncRegular className="w-3 h-3" />
                             <span>{runnerBusy === 'reboot' ? 'Rebooting...' : 'Reboot Board'}</span>
@@ -948,7 +954,7 @@ export function TopToolbar() {
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={runnerBusy !== null}
+                              disabled={boardActionBusy}
                               onClick={async () => {
                                 setConfirmReboot(false);
                                 setDeviceNotice(null);
@@ -959,7 +965,7 @@ export function TopToolbar() {
                                     : { kind: 'err', text: r.error || 'Reboot failed.' }
                                 );
                               }}
-                              className="flex-1 h-6 px-2 text-[10.5px] font-semibold rounded bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-50"
+                              className="flex-1 h-6 px-2 text-[10.5px] font-semibold rounded bg-rose-600 hover:bg-rose-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                               Confirm Reboot
                             </button>

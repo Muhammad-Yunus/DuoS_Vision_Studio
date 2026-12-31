@@ -38,6 +38,36 @@ import {
   formatOsdLabel,
   resolveHudCoords,
 } from '../shared/osdDefaults.ts';
+import {
+  buildOsdBitmapRuns,
+  clampOsdFontScale,
+  clampOsdThickness,
+  getOsdBitmapTextSize,
+  getOsdBracketArm,
+} from '../shared/osdFont.ts';
+
+function BitmapText5x7({
+  text,
+  x,
+  y,
+  scale,
+  fill,
+}: {
+  text: string;
+  x: number;
+  y: number;
+  scale: number;
+  fill: string;
+}) {
+  const runs = useMemo(() => buildOsdBitmapRuns(text, x, y, scale), [text, x, y, scale]);
+  return (
+    <g fill={fill} shapeRendering="crispEdges">
+      {runs.map((r, i) => (
+        <rect key={i} x={r.x} y={r.y} width={r.w} height={r.h} />
+      ))}
+    </g>
+  );
+}
 
 interface OsdDesignerModalProps {
   open: boolean;
@@ -151,10 +181,10 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
 
   const previewBoxColors = useMemo(() => {
     const scoreNum = Math.max(0, Math.min(1, Number(testScore) || 0));
-    const wNum = Math.max(40, Number(testW) || 460);
-    const hNum = Math.max(40, Number(testH) || 520);
-    const xNum = Math.round((1920 - wNum) / 2);
-    const yNum = Math.round((1080 - hNum) / 2);
+    const wNum = Math.max(40, Math.min(previewRes.w, Number(testW) || 460));
+    const hNum = Math.max(40, Math.min(previewRes.h, Number(testH) || 520));
+    const xNum = Math.round((previewRes.w - wNum) / 2);
+    const yNum = Math.round((previewRes.h - hNum) / 2);
     const boxLayer = layers.find((l) => l.type === 'boxes');
     let boxColor = boxLayer?.color || '#00FF88';
     let textColor = boxLayer?.color || '#00FF88';
@@ -179,7 +209,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
       }
     }
     return { boxColor, textColor, textBgColor, matchedRuleId, x: xNum, y: yNum, w: wNum, h: hNum, score: scoreNum };
-  }, [layers, testLabel, testScore, testW, testH]);
+  }, [layers, previewRes.w, previewRes.h, testLabel, testScore, testW, testH]);
 
   if (!open) return null;
 
@@ -386,14 +416,35 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
     dragRef.current = null;
   };
 
-  const renderCornerBrackets = (x: number, y: number, w: number, h: number, color: string, sw: number) => {
-    const arm = Math.max(24, Math.min(120, Math.round(Math.min(w, h) / 4)));
+  const renderInwardRectBorder = (x: number, y: number, w: number, h: number, color: string, t: number) => {
+    const tt = Math.max(1, Math.min(t, Math.floor(Math.min(w, h) / 2)));
     return (
-      <g stroke={color} strokeWidth={sw} fill="none" strokeLinecap="square">
-        <path d={`M ${x} ${y + arm} L ${x} ${y} L ${x + arm} ${y}`} />
-        <path d={`M ${x + w - arm} ${y} L ${x + w} ${y} L ${x + w} ${y + arm}`} />
-        <path d={`M ${x} ${y + h - arm} L ${x} ${y + h} L ${x + arm} ${y + h}`} />
-        <path d={`M ${x + w - arm} ${y + h} L ${x + w} ${y + h} L ${x + w} ${y + h - arm}`} />
+      <g fill={color} shapeRendering="crispEdges">
+        <rect x={x} y={y} width={w} height={tt} />
+        <rect x={x} y={y + h - tt} width={w} height={tt} />
+        <rect x={x} y={y} width={tt} height={h} />
+        <rect x={x + w - tt} y={y} width={tt} height={h} />
+      </g>
+    );
+  };
+
+  const renderCornerBrackets = (x: number, y: number, w: number, h: number, color: string, t: number) => {
+    const arm = getOsdBracketArm(w, h);
+    const tt = Math.max(1, Math.min(t, arm));
+    return (
+      <g fill={color} shapeRendering="crispEdges">
+        {/* Top-left */}
+        <rect x={x} y={y} width={arm} height={tt} />
+        <rect x={x} y={y} width={tt} height={arm} />
+        {/* Top-right */}
+        <rect x={x + w - arm} y={y} width={arm} height={tt} />
+        <rect x={x + w - tt} y={y} width={tt} height={arm} />
+        {/* Bottom-left */}
+        <rect x={x} y={y + h - tt} width={arm} height={tt} />
+        <rect x={x} y={y + h - arm} width={tt} height={arm} />
+        {/* Bottom-right */}
+        <rect x={x + w - arm} y={y + h - tt} width={arm} height={tt} />
+        <rect x={x + w - tt} y={y + h - arm} width={tt} height={arm} />
       </g>
     );
   };
@@ -527,7 +578,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
               >
                 <svg
                   ref={svgRef}
-                  viewBox="0 0 1920 1080"
+                  viewBox={`0 0 ${previewRes.w} ${previewRes.h}`}
                   className={`w-full h-full select-none ${tool === 'move' ? 'cursor-default' : 'cursor-crosshair'}`}
                   onClick={handleSvgClick}
                   onMouseMove={handleSvgMouseMove}
@@ -535,50 +586,45 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                   onMouseLeave={handleSvgMouseUp}
                 >
                   {showGrid && (
-                    <g stroke="rgba(100,116,139,0.28)" strokeWidth="2">
-                      {[320, 640, 960, 1280, 1600].map((gx) => (
-                        <line key={`gx-${gx}`} x1={gx} y1={0} x2={gx} y2={1080} />
-                      ))}
-                      {[180, 360, 540, 720, 900].map((gy) => (
-                        <line key={`gy-${gy}`} x1={0} y1={gy} x2={1920} y2={gy} />
-                      ))}
+                    <g stroke="rgba(100,116,139,0.28)" strokeWidth="1">
+                      {[1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6].map((frac) => {
+                        const gx = Math.round(previewRes.w * frac);
+                        return <line key={`gx-${gx}`} x1={gx} y1={0} x2={gx} y2={previewRes.h} />;
+                      })}
+                      {[1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6].map((frac) => {
+                        const gy = Math.round(previewRes.h * frac);
+                        return <line key={`gy-${gy}`} x1={0} y1={gy} x2={previewRes.w} y2={gy} />;
+                      })}
                     </g>
                   )}
 
                   {layers.map((layer) => {
                     if (!layer.visible) return null;
                     const isSel = layer.id === selectedLayer?.id;
+                    const scaleX = previewRes.w / 1920;
+                    const scaleY = previewRes.h / 1080;
                     if (layer.type === 'boxes') {
                       const { x, y, w, h, boxColor, textColor, textBgColor, score } = previewBoxColors;
-                      const sw = Math.max(2, (layer.thickness || 5) * 2);
-                      const fontPx = Math.max(22, (layer.fontSize || 3) * 16);
+                      const thick = clampOsdThickness(layer.thickness, 5);
+                      const fontScale = clampOsdFontScale(layer.fontSize, 3);
                       return (
                         <g key={layer.id} onClick={() => setSelectedId(layer.id)}>
                           {layer.boxStyle === 'filled' && (
-                            <rect
-                              x={x}
-                              y={y}
-                              width={w}
-                              height={h}
-                              fill={boxColor}
-                              fillOpacity={0.22}
-                              stroke={boxColor}
-                              strokeWidth={sw}
-                            />
+                            <>
+                              <rect
+                                x={x}
+                                y={y}
+                                width={w}
+                                height={h}
+                                fill={boxColor}
+                                fillOpacity={0.22}
+                              />
+                              {renderInwardRectBorder(x, y, w, h, boxColor, thick)}
+                            </>
                           )}
-                          {layer.boxStyle === 'rect' && (
-                            <rect
-                              x={x}
-                              y={y}
-                              width={w}
-                              height={h}
-                              fill="none"
-                              stroke={boxColor}
-                              strokeWidth={sw}
-                            />
-                          )}
+                          {layer.boxStyle === 'rect' && renderInwardRectBorder(x, y, w, h, boxColor, thick)}
                           {(layer.boxStyle === 'brackets' || !layer.boxStyle) &&
-                            renderCornerBrackets(x, y, w, h, boxColor, sw)}
+                            renderCornerBrackets(x, y, w, h, boxColor, thick)}
                           {layer.showLabel !== false && (() => {
                             const labelText = formatOsdLabel(layer.labelExpr, {
                               label: testLabel || 'face',
@@ -590,39 +636,38 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                               w,
                               h,
                             });
-                            const padX = Math.max(0, layer.labelPadX ?? layer.fontSize ?? 6);
-                            const padY = Math.max(0, layer.labelPadY ?? layer.fontSize ?? 6);
-                            const offsetX = layer.labelOffsetX ?? 0;
-                            const offsetY = layer.labelOffsetY ?? 0;
-                            const fitBgW = Math.max(40, labelText.length * fontPx * 0.62) + padX * 2;
+                            const padX = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadX ?? fontScale))));
+                            const padY = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadY ?? fontScale))));
+                            const offsetX = Math.max(-500, Math.min(500, Math.round(Number(layer.labelOffsetX ?? 0))));
+                            const offsetY = Math.max(-500, Math.min(500, Math.round(Number(layer.labelOffsetY ?? 0))));
+                            const textSize = getOsdBitmapTextSize(labelText, fontScale);
+                            const fitBgW = textSize.w + padX * 2;
                             const bgW = layer.labelWidthMode === 'match_box' ? Math.max(fitBgW, w) : fitBgW;
-                            const bgH = fontPx + padY * 2;
-                            const bgX = x + offsetX;
-                            const bgY = Math.max(0, y - bgH - 4 + offsetY);
+                            const bgH = textSize.h + padY * 2;
+                            const bgX = Math.max(0, x + offsetX);
+                            let bgY = y - bgH - 4 + offsetY;
+                            if (bgY < 4) bgY = y + 6;
                             const showBg = layer.showLabelBg !== false;
                             const bgColor = textBgColor || '#000000';
                             return (
                               <g>
-                                {showBg && (
+                                {showBg && bgW > 0 && bgH > 0 && (
                                   <rect
                                     x={bgX}
                                     y={bgY}
                                     width={bgW}
                                     height={bgH}
                                     fill={bgColor}
-                                    rx="6"
+                                    shapeRendering="crispEdges"
                                   />
                                 )}
-                                <text
+                                <BitmapText5x7
+                                  text={labelText}
                                   x={bgX + padX}
-                                  y={bgY + padY + fontPx * 0.82}
+                                  y={bgY + padY}
+                                  scale={fontScale}
                                   fill={textColor}
-                                  fontSize={fontPx}
-                                  fontWeight="700"
-                                  fontFamily="ui-monospace, SFMono-Regular, monospace"
-                                >
-                                  {labelText}
-                                </text>
+                                />
                               </g>
                             );
                           })()}
@@ -638,33 +683,33 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                         { px: x + w * 0.36, py: y + h * 0.72 },
                         { px: x + w * 0.64, py: y + h * 0.72 },
                       ];
+                      const rad = Math.max(2, Math.min(20, Math.round(Number(layer.thickness ?? 4))));
                       return (
                         <g key={layer.id} onClick={() => setSelectedId(layer.id)}>
                           {pts.map((p, idx) => (
-                            <circle
-                              key={idx}
-                              cx={p.px}
-                              cy={p.py}
-                              r={Math.max(6, (layer.thickness || 5) * 2)}
-                              fill={layer.color}
-                            />
+                            <circle key={idx} cx={p.px} cy={p.py} r={rad} fill={layer.color} />
                           ))}
                         </g>
                       );
                     }
                     if (layer.type === 'fps') {
-                      const fontPx = Math.max(20, (layer.fontSize || 2) * 16);
-                      const padX = Math.max(0, layer.labelPadX ?? 6);
-                      const padY = Math.max(0, layer.labelPadY ?? 4);
+                      const fontScale = clampOsdFontScale(layer.fontSize, 2);
+                      const padX = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadX ?? 2))));
+                      const padY = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadY ?? 2))));
                       const hudText = 'FPS:26 DET:2 INF:49ms';
-                      const bgW = Math.max(80, hudText.length * fontPx * 0.62) + padX * 2;
-                      const bgH = fontPx + padY * 2;
-                      const pos = resolveHudCoords(layer, 1920, 1080, bgW, bgH, 16);
+                      const textSize = getOsdBitmapTextSize(hudText, fontScale);
+                      const bgW = textSize.w + padX * 2;
+                      const bgH = textSize.h + padY * 2;
+                      const logicalPos = resolveHudCoords(layer, 1920, 1080, bgW, bgH, 16);
+                      const pos =
+                        layer.hudPosition === 'CUSTOM'
+                          ? { x: Math.round(logicalPos.x * scaleX), y: Math.round(logicalPos.y * scaleY) }
+                          : resolveHudCoords(layer, previewRes.w, previewRes.h, bgW, bgH, 16);
                       return (
                         <g
                           key={layer.id}
                           className="cursor-move"
-                          onMouseDown={(e) => handleLayerPointerDown(e, layer, pos)}
+                          onMouseDown={(e) => handleLayerPointerDown(e, layer, logicalPos)}
                           onClick={(e) => {
                             e.stopPropagation();
                             setSelectedId(layer.id);
@@ -678,31 +723,29 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                             fill={layer.showLabelBg === false ? 'none' : layer.labelBgColor || '#000000'}
                             stroke={isSel ? '#FACC15' : 'none'}
                             strokeDasharray="6 4"
-                            strokeWidth="3"
-                            rx="4"
+                            strokeWidth="2"
+                            shapeRendering="crispEdges"
                           />
-                          <text
+                          <BitmapText5x7
+                            text={hudText}
                             x={pos.x + padX}
-                            y={pos.y + padY + fontPx * 0.82}
+                            y={pos.y + padY}
+                            scale={fontScale}
                             fill={layer.color}
-                            fontSize={fontPx}
-                            fontWeight="700"
-                            fontFamily="ui-monospace, SFMono-Regular, monospace"
-                          >
-                            {hudText}
-                          </text>
+                          />
                         </g>
                       );
                     }
                     if (layer.type === 'text') {
-                      const fontPx = Math.max(20, (layer.fontSize || 2) * 16);
-                      const padX = Math.max(0, layer.labelPadX ?? 8);
-                      const padY = Math.max(0, layer.labelPadY ?? 6);
-                      const tx = layer.x ?? 40;
-                      const ty = layer.y ?? 80;
+                      const fontScale = clampOsdFontScale(layer.fontSize, 2);
+                      const padX = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadX ?? fontScale))));
+                      const padY = Math.max(0, Math.min(100, Math.round(Number(layer.labelPadY ?? fontScale))));
+                      const tx = Math.round((layer.x ?? 40) * scaleX);
+                      const ty = Math.round((layer.y ?? 80) * scaleY);
                       const txt = layer.text || 'DUOS';
-                      const bgW = Math.max(40, txt.length * fontPx * 0.62) + padX * 2;
-                      const bgH = fontPx + padY * 2;
+                      const textSize = getOsdBitmapTextSize(txt, fontScale);
+                      const bgW = textSize.w + padX * 2;
+                      const bgH = textSize.h + padY * 2;
                       return (
                         <g
                           key={layer.id}
@@ -721,55 +764,57 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                             fill={layer.showLabelBg === false ? 'none' : layer.labelBgColor || '#000000'}
                             stroke={isSel ? '#FACC15' : 'none'}
                             strokeDasharray="6 4"
-                            strokeWidth="3"
-                            rx="4"
+                            strokeWidth="2"
+                            shapeRendering="crispEdges"
                           />
-                          <text
+                          <BitmapText5x7
+                            text={txt}
                             x={tx + padX}
-                            y={ty + padY + fontPx * 0.82}
+                            y={ty + padY}
+                            scale={fontScale}
                             fill={layer.color}
-                            fontSize={fontPx}
-                            fontWeight="700"
-                            fontFamily="ui-monospace, SFMono-Regular, monospace"
-                          >
-                            {txt}
-                          </text>
+                          />
                         </g>
                       );
                     }
                     if (layer.type === 'rect') {
+                      const rx = Math.round((layer.x ?? 120) * scaleX);
+                      const ry = Math.round((layer.y ?? 120) * scaleY);
+                      const rw = Math.round((layer.w ?? 320) * scaleX);
+                      const rh = Math.round((layer.h ?? 200) * scaleY);
+                      const rt = clampOsdThickness(layer.thickness, 3);
                       return (
-                        <rect
+                        <g
                           key={layer.id}
-                          x={layer.x ?? 120}
-                          y={layer.y ?? 120}
-                          width={layer.w ?? 320}
-                          height={layer.h ?? 200}
-                          fill={layer.boxStyle === 'filled' ? layer.color : 'none'}
-                          fillOpacity={layer.boxStyle === 'filled' ? 0.2 : 0}
-                          stroke={layer.color}
-                          strokeWidth={Math.max(2, (layer.thickness || 4) * 2)}
-                          strokeDasharray={isSel ? '10 6' : undefined}
                           className="cursor-move"
                           onMouseDown={(e) => handleLayerPointerDown(e, layer)}
                           onClick={(e) => {
                             e.stopPropagation();
                             setSelectedId(layer.id);
                           }}
-                        />
+                        >
+                          {layer.boxStyle === 'filled' && (
+                            <rect x={rx} y={ry} width={rw} height={rh} fill={layer.color} fillOpacity={0.2} />
+                          )}
+                          {layer.boxStyle === 'brackets'
+                            ? renderCornerBrackets(rx, ry, rw, rh, layer.color, rt)
+                            : renderInwardRectBorder(rx, ry, rw, rh, layer.color, rt)}
+                        </g>
                       );
                     }
                     if (layer.type === 'circle') {
+                      const ct = clampOsdThickness(layer.thickness, 3);
+                      const r = Math.max(4, Math.round(((layer.w ?? 160) / 2) * scaleX));
                       return (
                         <circle
                           key={layer.id}
-                          cx={layer.x ?? 400}
-                          cy={layer.y ?? 300}
-                          r={Math.max(20, (layer.w ?? 160) / 2)}
+                          cx={Math.round((layer.x ?? 400) * scaleX)}
+                          cy={Math.round((layer.y ?? 300) * scaleY)}
+                          r={Math.max(2, r - ct / 2)}
                           fill="none"
                           stroke={layer.color}
-                          strokeWidth={Math.max(2, (layer.thickness || 4) * 2)}
-                          strokeDasharray={isSel ? '10 6' : undefined}
+                          strokeWidth={ct}
+                          strokeDasharray={isSel ? '8 5' : undefined}
                           className="cursor-move"
                           onMouseDown={(e) => handleLayerPointerDown(e, layer)}
                           onClick={(e) => {
@@ -782,12 +827,12 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                     return (
                       <line
                         key={layer.id}
-                        x1={layer.x ?? 100}
-                        y1={layer.y ?? 100}
-                        x2={layer.x2 ?? 480}
-                        y2={layer.y2 ?? 200}
+                        x1={Math.round((layer.x ?? 100) * scaleX)}
+                        y1={Math.round((layer.y ?? 100) * scaleY)}
+                        x2={Math.round((layer.x2 ?? 480) * scaleX)}
+                        y2={Math.round((layer.y2 ?? 200) * scaleY)}
                         stroke={layer.color}
-                        strokeWidth={Math.max(3, (layer.thickness || 4) * 2)}
+                        strokeWidth={clampOsdThickness(layer.thickness, 3)}
                         className="cursor-move"
                         onMouseDown={(e) => handleLayerPointerDown(e, layer)}
                         onClick={(e) => {

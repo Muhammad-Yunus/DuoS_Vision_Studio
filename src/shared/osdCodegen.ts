@@ -203,7 +203,6 @@ static void osd_fill_rect_fast(
     if (y1 < 0) y1 = 0;
     if (x2 >= w) x2 = w - 1;
     if (y2 >= h) y2 = h - 1;
-    x1 &= ~1; y1 &= ~1;
     if (x2 < x1 || y2 < y1) return;
     uint8_t uv0 = is_nv12 ? c.u : c.v;
     uint8_t uv1 = is_nv12 ? c.v : c.u;
@@ -215,9 +214,13 @@ static void osd_fill_rect_fast(
     }
     if (uv_buf && uv_stride > 0) {
         int uv_h = h / 2;
-        for (int cy = y1 / 2; cy <= y2 / 2 && cy < uv_h; cy++) {
+        int ux1 = x1 & ~1;
+        int uy1 = y1 / 2;
+        int uy2 = y2 / 2;
+        if (uy2 >= uv_h) uy2 = uv_h - 1;
+        for (int cy = uy1; cy <= uy2; cy++) {
             uint8_t *row = uv_buf + (size_t)cy * uv_stride;
-            for (int x = x1; x <= x2; x += 2) {
+            for (int x = ux1; x <= x2; x += 2) {
                 row[x] = uv0;
                 if (x + 1 < w) row[x + 1] = uv1;
             }
@@ -304,30 +307,32 @@ static void osd_draw_box_style(
     }
 
     if (style == 1) {
-        /* HUD Corner Brackets */
+        /* HUD Corner Brackets (exact inward t-px strokes) */
         int bw = x2 - x1;
         int bh = y2 - y1;
         int arm = (bw < bh ? bw : bh) / 4;
         if (arm < 16) arm = 16;
-        if (arm > 64) arm = 64;
+        if (arm > 120) arm = 120;
+        int te = t - 1;
         /* Top-left */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + arm, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + t, y1 + arm, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + arm - 1, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + te, y1 + arm - 1, c);
         /* Top-right */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm, y1, x2, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y1, x2, y1 + arm, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm + 1, y1, x2, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y1, x2, y1 + arm - 1, c);
         /* Bottom-left */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - t, x1 + arm, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - arm, x1 + t, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - te, x1 + arm - 1, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - arm + 1, x1 + te, y2, c);
         /* Bottom-right */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm, y2 - t, x2, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y2 - arm, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm + 1, y2 - te, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y2 - arm + 1, x2, y2, c);
     } else {
-        /* Solid Rectangle Border */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x2, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - t, x2, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + t, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y1, x2, y2, c);
+        /* Solid Rectangle Border (exact inward t-px strokes) */
+        int te = t - 1;
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x2, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - te, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + te, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y1, x2, y2, c);
     }
 }
 
@@ -433,7 +438,9 @@ static void osd_draw_text_yuv(
         int bg_w = text_w + pad_x * 2;
         if (min_w > bg_w) bg_w = min_w;
         int bg_h = 7 * scale + pad_y * 2;
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x, y, x + bg_w, y + bg_h, bg);
+        if (bg_w > 0 && bg_h > 0) {
+            osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x, y, x + bg_w - 1, y + bg_h - 1, bg);
+        }
     }
     int cx = x + pad_x;
     int cy = y + pad_y;

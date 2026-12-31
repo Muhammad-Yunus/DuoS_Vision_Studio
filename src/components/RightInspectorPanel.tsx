@@ -15,6 +15,13 @@ import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
 import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
 import { DEFAULT_OSD_LAYERS, formatOsdLabel, resolveHudCoords } from '../shared/osdDefaults.ts';
+import {
+  buildOsdBitmapRuns,
+  clampOsdFontScale,
+  clampOsdThickness,
+  getOsdBitmapTextSize,
+  getOsdBracketArm,
+} from '../shared/osdFont.ts';
 import { Paintbrush } from 'lucide-react';
 
 const DEFAULT_PANEL_WIDTH = 320;
@@ -350,13 +357,31 @@ function CameraPreviewTab() {
       const showLbl = boxLayer?.showLabel !== false && osdNode?.data.config.drawLabels !== false;
       const showLblBg = boxLayer?.showLabelBg !== false;
       const lblBgColor = boxLayer?.labelBgColor || '#000000';
-      const fontPx = Math.max(9, Math.min(24, Math.round((boxLayer?.fontSize || 3) * 2.2 + 4)));
-      const padX = Math.max(0, (boxLayer?.labelPadX ?? 4) * scaleX);
-      const padY = Math.max(0, (boxLayer?.labelPadY ?? 2) * scaleY);
-      const offLblX = (boxLayer?.labelOffsetX ?? 0) * scaleX;
-      const offLblY = (boxLayer?.labelOffsetY ?? 0) * scaleY;
+      const fontScale = clampOsdFontScale(boxLayer?.fontSize, 3);
+      const thick = clampOsdThickness(boxLayer?.thickness, 5);
+      const padX = Math.max(0, Math.min(100, Math.round(Number(boxLayer?.labelPadX ?? fontScale))));
+      const padY = Math.max(0, Math.min(100, Math.round(Number(boxLayer?.labelPadY ?? fontScale))));
+      const offLblX = Math.max(-500, Math.min(500, Math.round(Number(boxLayer?.labelOffsetX ?? 0))));
+      const offLblY = Math.max(-500, Math.min(500, Math.round(Number(boxLayer?.labelOffsetY ?? 0))));
       const matchBoxW = boxLayer?.labelWidthMode === 'match_box';
-      const lineW = Math.max(1.5, Math.min(10, (boxLayer?.thickness || 4) / 2));
+
+      const drawInwardBorder = (bx: number, by: number, bw: number, bh: number, bt: number) => {
+        const tx = Math.max(1, bt * scaleX);
+        const ty = Math.max(1, bt * scaleY);
+        ctx.fillStyle = color;
+        ctx.fillRect(bx, by, bw, ty);
+        ctx.fillRect(bx, by + bh - ty, bw, ty);
+        ctx.fillRect(bx, by, tx, bh);
+        ctx.fillRect(bx + bw - tx, by, tx, bh);
+      };
+
+      const drawBitmapText = (txt: string, ox: number, oy: number, s: number, fill: string) => {
+        ctx.fillStyle = fill;
+        const runs = buildOsdBitmapRuns(txt, 0, 0, s);
+        for (const r of runs) {
+          ctx.fillRect(ox + r.x * scaleX, oy + r.y * scaleY, Math.max(1, r.w * scaleX), Math.max(1, r.h * scaleY));
+        }
+      };
 
       if (showBbox) {
         for (const box of pkt.boxes) {
@@ -364,22 +389,27 @@ function CameraPreviewTab() {
           const y = offY + box.y * scaleY;
           const w = box.w * scaleX;
           const h = box.h * scaleY;
-          ctx.strokeStyle = color;
-          ctx.lineWidth = lineW;
           if (boxStyle === 'filled') {
             ctx.fillStyle = `${color}28`;
             ctx.fillRect(x, y, w, h);
-            ctx.strokeRect(x, y, w, h);
+            drawInwardBorder(x, y, w, h, thick);
           } else if (boxStyle === 'rect') {
-            ctx.strokeRect(x, y, w, h);
+            drawInwardBorder(x, y, w, h, thick);
           } else {
-            const arm = Math.max(8, Math.min(28, Math.min(w, h) * 0.25));
-            ctx.beginPath();
-            ctx.moveTo(x, y + arm); ctx.lineTo(x, y); ctx.lineTo(x + arm, y);
-            ctx.moveTo(x + w - arm, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + arm);
-            ctx.moveTo(x, y + h - arm); ctx.lineTo(x, y + h); ctx.lineTo(x + arm, y + h);
-            ctx.moveTo(x + w - arm, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - arm);
-            ctx.stroke();
+            const armSrc = getOsdBracketArm(box.w, box.h);
+            const armX = armSrc * scaleX;
+            const armY = armSrc * scaleY;
+            const tx = Math.max(1, Math.min(thick, armSrc) * scaleX);
+            const ty = Math.max(1, Math.min(thick, armSrc) * scaleY);
+            ctx.fillStyle = color;
+            ctx.fillRect(x, y, armX, ty);
+            ctx.fillRect(x, y, tx, armY);
+            ctx.fillRect(x + w - armX, y, armX, ty);
+            ctx.fillRect(x + w - tx, y, tx, armY);
+            ctx.fillRect(x, y + h - ty, armX, ty);
+            ctx.fillRect(x, y + h - armY, tx, armY);
+            ctx.fillRect(x + w - armX, y + h - ty, armX, ty);
+            ctx.fillRect(x + w - tx, y + h - armY, tx, armY);
           }
           if (showLbl) {
             const text = formatOsdLabel(boxLayer?.labelExpr, {
@@ -392,18 +422,20 @@ function CameraPreviewTab() {
               w: box.w,
               h: box.h,
             });
-            ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, monospace`;
-            const tw = ctx.measureText(text).width;
-            const bgH = fontPx + padY * 2;
-            const bgW = matchBoxW ? Math.max(tw + padX * 2, w) : tw + padX * 2;
-            const lx = Math.max(0, x + offLblX);
-            const ly = Math.max(0, y - bgH - 4 + offLblY);
-            if (showLblBg) {
+            const tSize = getOsdBitmapTextSize(text, fontScale);
+            const fitBgW = tSize.w + padX * 2;
+            const bgWSrc = matchBoxW ? Math.max(fitBgW, box.w) : fitBgW;
+            const bgHSrc = tSize.h + padY * 2;
+            const lxSrc = Math.max(0, box.x + offLblX);
+            let lySrc = box.y - bgHSrc - 4 + offLblY;
+            if (lySrc < 4) lySrc = box.y + 6;
+            const lx = offX + lxSrc * scaleX;
+            const ly = offY + lySrc * scaleY;
+            if (showLblBg && bgWSrc > 0 && bgHSrc > 0) {
               ctx.fillStyle = lblBgColor;
-              ctx.fillRect(lx, ly, bgW, bgH);
+              ctx.fillRect(lx, ly, bgWSrc * scaleX, bgHSrc * scaleY);
             }
-            ctx.fillStyle = color;
-            ctx.fillText(text, lx + padX, ly + padY + fontPx * 0.82);
+            drawBitmapText(text, lx + padX * scaleX, ly + padY * scaleY, fontScale, color);
           }
         }
       }
@@ -411,26 +443,22 @@ function CameraPreviewTab() {
       const shouldDrawFps = fpsLayer ? fpsLayer.visible !== false : showFpsHud;
       if (shouldDrawFps) {
         const hud = `FPS:${pkt.fps || liveFps || 0} DET:${pkt.boxes.length}`;
-        const hudFontPx = Math.max(9, Math.min(24, Math.round((fpsLayer?.fontSize || 2) * 2.2 + 4)));
-        const hudPadX = Math.max(0, (fpsLayer?.labelPadX ?? 5) * scaleX);
-        const hudPadY = Math.max(0, (fpsLayer?.labelPadY ?? 2) * scaleY);
-        ctx.font = `600 ${hudFontPx}px ui-monospace, SFMono-Regular, monospace`;
-        const hw = ctx.measureText(hud).width + hudPadX * 2;
-        const hh = hudFontPx + hudPadY * 2;
-        const hudPos = fpsLayer
-          ? fpsLayer.hudPosition === 'CUSTOM'
-            ? {
-                x: Math.max(0, (fpsLayer.x ?? 16) * scaleX),
-                y: Math.max(0, (fpsLayer.y ?? 16) * scaleY),
-              }
-            : resolveHudCoords(fpsLayer, drawW, drawH, hw, hh, 6)
-          : { x: 6, y: 6 };
+        const hudScale = clampOsdFontScale(fpsLayer?.fontSize, 2);
+        const hudPadX = Math.max(0, Math.min(100, Math.round(Number(fpsLayer?.labelPadX ?? 2))));
+        const hudPadY = Math.max(0, Math.min(100, Math.round(Number(fpsLayer?.labelPadY ?? 2))));
+        const hSize = getOsdBitmapTextSize(hud, hudScale);
+        const hwSrc = hSize.w + hudPadX * 2;
+        const hhSrc = hSize.h + hudPadY * 2;
+        const hudPosSrc = fpsLayer
+          ? resolveHudCoords(fpsLayer, srcW, srcH, hwSrc, hhSrc, 16)
+          : { x: 16, y: 16 };
+        const hx = offX + hudPosSrc.x * scaleX;
+        const hy = offY + hudPosSrc.y * scaleY;
         if (!fpsLayer || fpsLayer.showLabelBg !== false) {
           ctx.fillStyle = fpsLayer?.labelBgColor || 'rgba(15,23,42,0.75)';
-          ctx.fillRect(offX + hudPos.x, offY + hudPos.y, hw, hh);
+          ctx.fillRect(hx, hy, hwSrc * scaleX, hhSrc * scaleY);
         }
-        ctx.fillStyle = fpsLayer?.color || '#34D399';
-        ctx.fillText(hud, offX + hudPos.x + hudPadX, offY + hudPos.y + hudPadY + hudFontPx * 0.82);
+        drawBitmapText(hud, hx + hudPadX * scaleX, hy + hudPadY * scaleY, hudScale, fpsLayer?.color || '#34D399');
       }
     },
     [effectiveOsdMode, liveFps, osdNode, showBbox, showFpsHud]
