@@ -72,6 +72,29 @@ export function generateDirectYuvOsdC(
   const kpColorYuv = hexToYuv601(kpLayer?.color || '#38BDF8');
   const kpRadius = Math.max(2, Math.min(20, Math.round(Number(kpLayer?.thickness ?? 4))));
 
+  const fpsLayer = layers.find((l) => l.type === 'fps');
+  const fpsLayerExists = Boolean(fpsLayer);
+  const fpsVisible = fpsLayer ? (fpsLayer.visible !== false ? 1 : 0) : 1;
+  const fpsColorYuv = hexToYuv601(fpsLayer?.color || '#34D399');
+  const fpsShowBg = fpsLayer ? (fpsLayer.showLabelBg === false ? 0 : 1) : 1;
+  const fpsBgYuv = hexToYuv601(fpsLayer?.labelBgColor || '#000000');
+  const fpsScale = Math.max(1, Math.min(10, Math.round(Number(fpsLayer?.fontSize ?? 2))));
+  const fpsPadX = Math.max(0, Math.min(100, Math.round(Number(fpsLayer?.labelPadX ?? 2))));
+  const fpsPadY = Math.max(0, Math.min(100, Math.round(Number(fpsLayer?.labelPadY ?? 2))));
+  const fpsPos = fpsLayer?.hudPosition || 'TOP_LEFT';
+  const fpsX = Math.max(0, Math.round(Number(fpsLayer?.x ?? 16)));
+  const fpsY = Math.max(0, Math.round(Number(fpsLayer?.y ?? 16)));
+  const fpsCoordCode =
+    fpsPos === 'TOP_RIGHT'
+      ? `int hx = w - hw - 16; int hy = 16;`
+      : fpsPos === 'BOTTOM_LEFT'
+        ? `int hx = 16; int hy = h - hh - 16;`
+        : fpsPos === 'BOTTOM_RIGHT'
+          ? `int hx = w - hw - 16; int hy = h - hh - 16;`
+          : fpsPos === 'CUSTOM'
+            ? `int hx = (${fpsX} * w) / 1920; int hy = (${fpsY} * h) / 1080;`
+            : `int hx = 16; int hy = 16;`;
+
   const ruleSnippets = (boxLayer?.rules ?? []).map((r) => {
     const ryuv = hexToYuv601(r.color || '#00FF88');
     const cond = buildRuleConditionC(r);
@@ -527,12 +550,18 @@ ${
 
 ${staticDrawCalls.join('\n')}
 
-    if (show_hud) {
+    if (show_hud && ${fpsVisible}) {
         char hbuf[64];
         snprintf(hbuf, sizeof(hbuf), "FPS:%d DET:%d INF:%dms", (int)g_measured_fps, count, (int)g_last_infer_ms);
-        yuv_color_t hc = { 235, 128, 128 };
-        yuv_color_t hbg = { 16, 128, 128 };
-        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, 16, 16, hbuf, 2, hc, 1, hbg, 2, 2, 0);
+        yuv_color_t hc = { ${fpsLayerExists ? `${fpsColorYuv.y}, ${fpsColorYuv.u}, ${fpsColorYuv.v}` : '235, 128, 128'} };
+        yuv_color_t hbg = { ${fpsBgYuv.y}, ${fpsBgYuv.u}, ${fpsBgYuv.v} };
+        int hlen = (int)strlen(hbuf);
+        int hw = hlen * 6 * ${fpsScale} - ${fpsScale} + ${fpsPadX * 2};
+        int hh = 7 * ${fpsScale} + ${fpsPadY * 2};
+        ${fpsCoordCode}
+        if (hx < 0) hx = 0;
+        if (hy < 0) hy = 0;
+        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, hx, hy, hbuf, ${fpsScale}, hc, ${fpsShowBg}, hbg, ${fpsPadX}, ${fpsPadY}, 0);
     }
 
     if (!g_osd_nv21_ok_logged) {

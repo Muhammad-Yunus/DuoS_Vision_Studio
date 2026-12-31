@@ -216,7 +216,47 @@ export const DEFAULT_OSD_LAYERS: OsdLayer[] = [
       },
     ],
   },
+  {
+    id: 'layer-fps-default',
+    name: 'FPS / Latency HUD',
+    type: 'fps',
+    visible: true,
+    color: '#34D399',
+    thickness: 1,
+    fontSize: 2,
+    showLabelBg: true,
+    labelBgColor: '#000000',
+    labelPadX: 6,
+    labelPadY: 4,
+    hudPosition: 'TOP_LEFT',
+    x: 16,
+    y: 16,
+  },
 ];
+
+/** Resolves top-left coordinates for an FPS HUD layer given frame and box dimensions. */
+export function resolveHudCoords(
+  layer: OsdLayer,
+  frameW: number,
+  frameH: number,
+  boxW: number,
+  boxH: number,
+  margin = 16
+): { x: number; y: number } {
+  const pos = layer.hudPosition || 'TOP_LEFT';
+  if (pos === 'TOP_RIGHT') return { x: Math.max(0, frameW - boxW - margin), y: margin };
+  if (pos === 'BOTTOM_LEFT') return { x: margin, y: Math.max(0, frameH - boxH - margin) };
+  if (pos === 'BOTTOM_RIGHT') {
+    return { x: Math.max(0, frameW - boxW - margin), y: Math.max(0, frameH - boxH - margin) };
+  }
+  if (pos === 'CUSTOM') {
+    return {
+      x: Math.max(0, Math.round(layer.x ?? margin)),
+      y: Math.max(0, Math.round(layer.y ?? margin)),
+    };
+  }
+  return { x: margin, y: margin };
+}
 
 export const OSD_COLOR_SWATCHES = [
   '#00FF88',

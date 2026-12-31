@@ -407,8 +407,9 @@ export interface ConsoleEntry {
   text: string;
 }
 
-export type OsdLayerType = 'boxes' | 'keypoints' | 'text' | 'rect' | 'circle' | 'line';
+export type OsdLayerType = 'boxes' | 'keypoints' | 'text' | 'rect' | 'circle' | 'line' | 'fps';
 export type OsdBoxStyle = 'rect' | 'brackets' | 'filled';
+export type OsdHudPosition = 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT' | 'CUSTOM';
 export type OsdRuleField = 'label' | 'score' | 'w' | 'h' | 'x' | 'y';
 export type OsdRuleOp = '=' | '!=' | '>' | '<' | '>=' | '<=' | 'contains';
 export type OsdRuleTarget = 'both' | 'box' | 'text' | 'text_bg' | 'box_text_bg';
@@ -431,6 +432,7 @@ export interface OsdLayer {
   thickness: number; // 1..20
   fontSize: number; // 1..10 integer scale
   boxStyle?: OsdBoxStyle;
+  hudPosition?: OsdHudPosition;
   showLabel?: boolean;
   labelExpr?: string; // e.g. "{label} {score_pct}%"
   showLabelBg?: boolean;

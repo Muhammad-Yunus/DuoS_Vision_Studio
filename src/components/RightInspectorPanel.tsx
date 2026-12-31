@@ -14,7 +14,7 @@ import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
 import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
-import { DEFAULT_OSD_LAYERS, formatOsdLabel } from '../shared/osdDefaults.ts';
+import { DEFAULT_OSD_LAYERS, formatOsdLabel, resolveHudCoords } from '../shared/osdDefaults.ts';
 import { Paintbrush } from 'lucide-react';
 
 const DEFAULT_PANEL_WIDTH = 320;
@@ -407,14 +407,30 @@ function CameraPreviewTab() {
           }
         }
       }
-      if (showFpsHud) {
+      const fpsLayer = layers.find((l) => l.type === 'fps');
+      const shouldDrawFps = fpsLayer ? fpsLayer.visible !== false : showFpsHud;
+      if (shouldDrawFps) {
         const hud = `FPS:${pkt.fps || liveFps || 0} DET:${pkt.boxes.length}`;
-        ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
-        const hw = ctx.measureText(hud).width;
-        ctx.fillStyle = 'rgba(15,23,42,0.75)';
-        ctx.fillRect(offX + 6, offY + 6, hw + 10, 16);
-        ctx.fillStyle = '#34D399';
-        ctx.fillText(hud, offX + 11, offY + 18);
+        const hudFontPx = Math.max(9, Math.min(24, Math.round((fpsLayer?.fontSize || 2) * 2.2 + 4)));
+        const hudPadX = Math.max(0, (fpsLayer?.labelPadX ?? 5) * scaleX);
+        const hudPadY = Math.max(0, (fpsLayer?.labelPadY ?? 2) * scaleY);
+        ctx.font = `600 ${hudFontPx}px ui-monospace, SFMono-Regular, monospace`;
+        const hw = ctx.measureText(hud).width + hudPadX * 2;
+        const hh = hudFontPx + hudPadY * 2;
+        const hudPos = fpsLayer
+          ? fpsLayer.hudPosition === 'CUSTOM'
+            ? {
+                x: Math.max(0, (fpsLayer.x ?? 16) * scaleX),
+                y: Math.max(0, (fpsLayer.y ?? 16) * scaleY),
+              }
+            : resolveHudCoords(fpsLayer, drawW, drawH, hw, hh, 6)
+          : { x: 6, y: 6 };
+        if (!fpsLayer || fpsLayer.showLabelBg !== false) {
+          ctx.fillStyle = fpsLayer?.labelBgColor || 'rgba(15,23,42,0.75)';
+          ctx.fillRect(offX + hudPos.x, offY + hudPos.y, hw, hh);
+        }
+        ctx.fillStyle = fpsLayer?.color || '#34D399';
+        ctx.fillText(hud, offX + hudPos.x + hudPadX, offY + hudPos.y + hudPadY + hudFontPx * 0.82);
       }
     },
     [effectiveOsdMode, liveFps, osdNode, showBbox, showFpsHud]
@@ -1574,111 +1590,92 @@ function NodePropertiesTab() {
         </>
       )}
 
-      {node.data.typeId === 'osd_overlay' && (
-        <>
-          <SectionTitle label="OSD / Region Overlay" />
-          <button
-            type="button"
-            onClick={() => setOsdDesignerOpen(true)}
-            className="w-full h-8 px-3 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
-          >
-            <Paintbrush className="w-3.5 h-3.5 text-amber-600" />
-            <span>Open Overlay Designer</span>
-          </button>
-          <Field label="On-Board Render Mode">
-            <select
-              value={cfg.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv'}
-              onChange={(e) => {
-                const mode = e.target.value === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv';
-                updateNodeConfig(node.id, { osdMode: mode });
-                void sendLiveConfig({ osd_mode: mode });
-              }}
-              className={SELECT_CLS}
+      {node.data.typeId === 'osd_overlay' && (() => {
+        const activeLayers = (cfg.osdLayers as OsdLayer[] | undefined) ?? DEFAULT_OSD_LAYERS;
+        const modeLabel =
+          cfg.osdMode === 'mqtt_only' ? 'MQTT Only (Web Canvas)' : 'Direct YUV NV21 (On-Board)';
+        const hasBoxes = activeLayers.some((l) => l.type === 'boxes' && l.visible !== false);
+        const hasLabels = activeLayers.some(
+          (l) => l.type === 'boxes' && l.visible !== false && l.showLabel !== false
+        );
+        const fpsL = activeLayers.find((l) => l.type === 'fps');
+        const hasFps = fpsL ? fpsL.visible !== false : cfg.showFpsHud !== false && cfg.drawFps !== false;
+        return (
+          <>
+            <SectionTitle label="OSD / Region Overlay" />
+            <button
+              type="button"
+              onClick={() => setOsdDesignerOpen(true)}
+              className="w-full h-8 px-3 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
             >
-              <option value="direct_yuv">Direct YUV NV21 (On-Board)</option>
-              <option value="mqtt_only">Clean Stream + MQTT Web Canvas</option>
-            </select>
-          </Field>
-          <Field label="Overlay Pixel Format">
-            <select
-              value={String(cfg.pixelFormat ?? 'ARGB_1555')}
-              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="ARGB_1555">ARGB1555 (Low ION)</option>
-              <option value="ARGB_8888">ARGB8888 (Smooth Alpha)</option>
-            </select>
-          </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="HUD Position">
-              <select
-                value={String(cfg.osdPosition ?? 'TOP_LEFT')}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, {
-                    osdPosition: e.target.value as 'TOP_LEFT' | 'TOP_RIGHT' | 'BOTTOM_LEFT' | 'BOTTOM_RIGHT',
-                  })
-                }
-                className={SELECT_CLS}
-              >
-                <option value="TOP_LEFT">Top Left</option>
-                <option value="TOP_RIGHT">Top Right</option>
-                <option value="BOTTOM_LEFT">Bottom Left</option>
-                <option value="BOTTOM_RIGHT">Bottom Right</option>
-              </select>
-            </Field>
-            <Field label="Font Size">
-              <select
-                value={Number(cfg.osdFontSize ?? 20)}
-                onChange={(e) => updateNodeConfig(node.id, { osdFontSize: Number(e.target.value) })}
-                className={SELECT_CLS}
-              >
-                <option value={14}>14 px</option>
-                <option value={16}>16 px</option>
-                <option value={20}>20 px</option>
-                <option value={24}>24 px</option>
-                <option value={32}>32 px</option>
-              </select>
-            </Field>
-          </div>
-          <div className="space-y-1.5 pt-1">
-            <CheckToggle
-              label="Draw Bounding Boxes"
-              checked={cfg.showBbox !== false && cfg.drawBoxes !== false}
-              onChange={(v) => {
-                updateNodeConfig(node.id, { showBbox: v, drawBoxes: v });
-                void sendLiveConfig({ show_bbox: v });
+              <Paintbrush className="w-3.5 h-3.5 text-amber-600" />
+              <span>Open Overlay Designer</span>
+            </button>
+            <div className="rounded-md border border-slate-200 bg-slate-50/80 p-2.5 space-y-1.5 text-[11px] text-slate-600">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Render Mode</span>
+                <span className="font-semibold text-slate-800 truncate">{modeLabel}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Active Layers</span>
+                <span className="font-mono font-semibold text-slate-800">
+                  {activeLayers.filter((l) => l.visible !== false).length} / {activeLayers.length}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1 pt-1">
+                {hasBoxes && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-medium">
+                    Boxes
+                  </span>
+                )}
+                {hasLabels && (
+                  <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200 text-[10px] font-medium">
+                    Labels
+                  </span>
+                )}
+                {hasFps && (
+                  <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 text-[10px] font-medium">
+                    FPS HUD
+                  </span>
+                )}
+              </div>
+              <p className="text-[10px] text-slate-400 pt-0.5">
+                Semua pengaturan render mode, box, label, rule, dan FPS HUD dikelola di Overlay Designer.
+              </p>
+            </div>
+            <OsdDesignerModal
+              open={osdDesignerOpen}
+              initialLayers={cfg.osdLayers as OsdLayer[] | undefined}
+              initialMode={cfg.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv'}
+              onClose={() => setOsdDesignerOpen(false)}
+              onSave={(layers, mode) => {
+                const nextBoxes = layers.some((l) => l.type === 'boxes' && l.visible !== false);
+                const nextLabels = layers.some(
+                  (l) => l.type === 'boxes' && l.visible !== false && l.showLabel !== false
+                );
+                const nextFpsLayer = layers.find((l) => l.type === 'fps');
+                const nextFps = nextFpsLayer ? nextFpsLayer.visible !== false : false;
+                updateNodeConfig(node.id, {
+                  osdLayers: layers,
+                  osdMode: mode,
+                  showBbox: nextBoxes,
+                  drawBoxes: nextBoxes,
+                  drawLabels: nextLabels,
+                  showFpsHud: nextFps,
+                  drawFps: nextFps,
+                });
+                void sendLiveConfig({
+                  osd_mode: mode,
+                  show_bbox: nextBoxes,
+                  show_labels: nextLabels,
+                  show_hud: nextFps,
+                });
+                setOsdDesignerOpen(false);
               }}
             />
-            <CheckToggle
-              label="Draw Class Labels & Score"
-              checked={cfg.drawLabels !== false}
-              onChange={(v) => {
-                updateNodeConfig(node.id, { drawLabels: v });
-                void sendLiveConfig({ show_labels: v });
-              }}
-            />
-            <CheckToggle
-              label="Draw FPS / Latency HUD"
-              checked={cfg.showFpsHud !== false && cfg.drawFps !== false}
-              onChange={(v) => {
-                updateNodeConfig(node.id, { showFpsHud: v, drawFps: v });
-                void sendLiveConfig({ show_hud: v });
-              }}
-            />
-          </div>
-          <OsdDesignerModal
-            open={osdDesignerOpen}
-            initialLayers={cfg.osdLayers as OsdLayer[] | undefined}
-            initialMode={cfg.osdMode === 'mqtt_only' ? 'mqtt_only' : 'direct_yuv'}
-            onClose={() => setOsdDesignerOpen(false)}
-            onSave={(layers, mode) => {
-              updateNodeConfig(node.id, { osdLayers: layers, osdMode: mode });
-              void sendLiveConfig({ osd_mode: mode });
-              setOsdDesignerOpen(false);
-            }}
-          />
-        </>
-      )}
+          </>
+        );
+      })()}
 
       {node.data.typeId === 'venc_enc' && (
         <>

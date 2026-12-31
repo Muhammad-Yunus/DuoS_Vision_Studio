@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   Circle,
@@ -21,6 +22,7 @@ import {
 } from 'lucide-react';
 import {
   OsdBoxStyle,
+  OsdHudPosition,
   OsdLayer,
   OsdLayerType,
   OsdRule,
@@ -34,6 +36,7 @@ import {
   OSD_COLOR_SWATCHES,
   OSD_EXPR_TOKENS,
   formatOsdLabel,
+  resolveHudCoords,
 } from '../shared/osdDefaults.ts';
 
 interface OsdDesignerModalProps {
@@ -185,6 +188,15 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
   };
 
   const addLayer = (type: OsdLayerType, cx = 420, cy = 260) => {
+    if (type === 'fps') {
+      const existing = layers.find((l) => l.type === 'fps');
+      if (existing) {
+        updateLayer(existing.id, { visible: true });
+        setSelectedId(existing.id);
+        setTool('move');
+        return;
+      }
+    }
     const newId = uid('layer');
     const base: OsdLayer = {
       id: newId,
@@ -193,19 +205,29 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
           ? 'Detection Boxes'
           : type === 'keypoints'
             ? 'Face Keypoints'
-            : type === 'text'
-              ? 'Label Text'
-              : type === 'rect'
-                ? 'Zone Rect'
-                : type === 'circle'
-                  ? 'Marker Circle'
-                  : 'Guide Line',
+            : type === 'fps'
+              ? 'FPS / Latency HUD'
+              : type === 'text'
+                ? 'Label Text'
+                : type === 'rect'
+                  ? 'Zone Rect'
+                  : type === 'circle'
+                    ? 'Marker Circle'
+                    : 'Guide Line',
       type,
       visible: true,
-      color: type === 'keypoints' ? '#38BDF8' : type === 'boxes' ? '#00FF88' : '#FACC15',
-      thickness: type === 'keypoints' ? 6 : 5,
+      color:
+        type === 'keypoints'
+          ? '#38BDF8'
+          : type === 'boxes'
+            ? '#00FF88'
+            : type === 'fps'
+              ? '#34D399'
+              : '#FACC15',
+      thickness: type === 'keypoints' ? 6 : type === 'fps' ? 1 : 5,
       fontSize: type === 'text' ? 3 : 2,
       boxStyle: type === 'boxes' ? 'brackets' : 'rect',
+      hudPosition: type === 'fps' ? 'TOP_LEFT' : undefined,
       showLabel: true,
       labelExpr: DEFAULT_OSD_LABEL_EXPR,
       showLabelBg: true,
@@ -214,10 +236,10 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
       labelOffsetY: 0,
       labelWidthMode: 'fit',
       labelPadX: 6,
-      labelPadY: 6,
+      labelPadY: type === 'fps' ? 4 : 6,
       text: type === 'text' ? 'DUOS CAM 01' : undefined,
-      x: cx,
-      y: cy,
+      x: type === 'fps' ? 16 : cx,
+      y: type === 'fps' ? 16 : cy,
       w: type === 'circle' ? 180 : 320,
       h: type === 'circle' ? 180 : 200,
       x2: cx + 320,
@@ -321,7 +343,11 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
     addLayer(tool, Math.max(0, Math.min(1800, x)), Math.max(0, Math.min(1000, y)));
   };
 
-  const handleLayerPointerDown = (evt: React.MouseEvent, layer: OsdLayer) => {
+  const handleLayerPointerDown = (
+    evt: React.MouseEvent,
+    layer: OsdLayer,
+    resolvedPos?: { x: number; y: number }
+  ) => {
     if (tool !== 'move' || layer.type === 'boxes' || layer.type === 'keypoints') return;
     evt.stopPropagation();
     setSelectedId(layer.id);
@@ -331,8 +357,8 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
       layerId: layer.id,
       startX: ((evt.clientX - rect.left) / Math.max(1, rect.width)) * 1920,
       startY: ((evt.clientY - rect.top) / Math.max(1, rect.height)) * 1080,
-      origX: layer.x ?? 100,
-      origY: layer.y ?? 100,
+      origX: resolvedPos?.x ?? layer.x ?? 100,
+      origY: resolvedPos?.y ?? layer.y ?? 100,
       origX2: layer.x2,
       origY2: layer.y2,
     };
@@ -346,9 +372,11 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
     const curY = ((evt.clientY - rect.top) / Math.max(1, rect.height)) * 1080;
     const dx = Math.round(curX - d.startX);
     const dy = Math.round(curY - d.startY);
+    const draggedLayer = layers.find((l) => l.id === d.layerId);
     updateLayer(d.layerId, {
       x: Math.max(0, Math.min(1900, d.origX + dx)),
       y: Math.max(0, Math.min(1060, d.origY + dy)),
+      ...(draggedLayer?.type === 'fps' ? { hudPosition: 'CUSTOM' as OsdHudPosition } : {}),
       ...(d.origX2 !== undefined ? { x2: Math.max(0, Math.min(1920, d.origX2 + dx)) } : {}),
       ...(d.origY2 !== undefined ? { y2: Math.max(0, Math.min(1080, d.origY2 + dy)) } : {}),
     });
@@ -466,6 +494,17 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
               >
                 <Crosshair className="w-3.5 h-3.5" />
                 + Keypoints
+              </button>
+              <button
+                onClick={() => addLayer('fps')}
+                className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  layers.some((l) => l.type === 'fps' && l.visible !== false)
+                    ? 'bg-violet-100 text-violet-800 border-violet-300'
+                    : 'bg-violet-50 text-violet-700 border-violet-200 hover:bg-violet-100'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                + FPS
               </button>
               <button
                 onClick={() => setShowGrid((v) => !v)}
@@ -610,6 +649,48 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                               fill={layer.color}
                             />
                           ))}
+                        </g>
+                      );
+                    }
+                    if (layer.type === 'fps') {
+                      const fontPx = Math.max(20, (layer.fontSize || 2) * 16);
+                      const padX = Math.max(0, layer.labelPadX ?? 6);
+                      const padY = Math.max(0, layer.labelPadY ?? 4);
+                      const hudText = 'FPS:26 DET:2 INF:49ms';
+                      const bgW = Math.max(80, hudText.length * fontPx * 0.62) + padX * 2;
+                      const bgH = fontPx + padY * 2;
+                      const pos = resolveHudCoords(layer, 1920, 1080, bgW, bgH, 16);
+                      return (
+                        <g
+                          key={layer.id}
+                          className="cursor-move"
+                          onMouseDown={(e) => handleLayerPointerDown(e, layer, pos)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedId(layer.id);
+                          }}
+                        >
+                          <rect
+                            x={pos.x}
+                            y={pos.y}
+                            width={bgW}
+                            height={bgH}
+                            fill={layer.showLabelBg === false ? 'none' : layer.labelBgColor || '#000000'}
+                            stroke={isSel ? '#FACC15' : 'none'}
+                            strokeDasharray="6 4"
+                            strokeWidth="3"
+                            rx="4"
+                          />
+                          <text
+                            x={pos.x + padX}
+                            y={pos.y + padY + fontPx * 0.82}
+                            fill={layer.color}
+                            fontSize={fontPx}
+                            fontWeight="700"
+                            fontFamily="ui-monospace, SFMono-Regular, monospace"
+                          >
+                            {hudText}
+                          </text>
                         </g>
                       );
                     }
@@ -987,8 +1068,72 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                   </label>
                 )}
 
+                {selectedLayer.type === 'fps' && (
+                  <div className="flex flex-col gap-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        HUD Position
+                      </label>
+                      <select
+                        value={selectedLayer.hudPosition || 'TOP_LEFT'}
+                        onChange={(e) =>
+                          updateLayer(selectedLayer.id, {
+                            hudPosition: e.target.value as OsdHudPosition,
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      >
+                        <option value="TOP_LEFT">Top Left</option>
+                        <option value="TOP_RIGHT">Top Right</option>
+                        <option value="BOTTOM_LEFT">Bottom Left</option>
+                        <option value="BOTTOM_RIGHT">Bottom Right</option>
+                        <option value="CUSTOM">Custom (Drag / X, Y)</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          X (px)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1900}
+                          value={selectedLayer.x ?? 16}
+                          onChange={(e) =>
+                            updateLayer(selectedLayer.id, {
+                              hudPosition: 'CUSTOM',
+                              x: Math.max(0, Math.min(1900, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Y (px)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={1060}
+                          value={selectedLayer.y ?? 16}
+                          onChange={(e) =>
+                            updateLayer(selectedLayer.id, {
+                              hudPosition: 'CUSTOM',
+                              y: Math.max(0, Math.min(1060, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {((selectedLayer.type === 'boxes' && selectedLayer.showLabel !== false) ||
-                  selectedLayer.type === 'text') && (
+                  selectedLayer.type === 'text' ||
+                  selectedLayer.type === 'fps') && (
                   <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-col gap-2">
                     {selectedLayer.type === 'boxes' && (() => {
                       const currentExpr = selectedLayer.labelExpr ?? DEFAULT_OSD_LABEL_EXPR;
@@ -1224,7 +1369,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2">
+                <div className={`grid gap-2 ${selectedLayer.type === 'fps' ? 'grid-cols-1' : 'grid-cols-2'}`}>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Font Scale
@@ -1243,23 +1388,25 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                       ))}
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Thickness
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={selectedLayer.thickness}
-                      onChange={(e) =>
-                        updateLayer(selectedLayer.id, {
-                          thickness: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
-                        })
-                      }
-                      className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-lg"
-                    />
-                  </div>
+                  {selectedLayer.type !== 'fps' && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Thickness
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={selectedLayer.thickness}
+                        onChange={(e) =>
+                          updateLayer(selectedLayer.id, {
+                            thickness: Math.max(1, Math.min(20, Number(e.target.value) || 1)),
+                          })
+                        }
+                        className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Dynamic IF-Rules (for boxes layer) */}
