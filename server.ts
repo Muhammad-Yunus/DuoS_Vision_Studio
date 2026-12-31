@@ -25,7 +25,9 @@ import {
   analyzeOnnxFileOnDisk,
   deploySingleModelToBoard,
   detectTpuMlirEnv,
+  extractModelLabels,
   readMlirWorkState,
+  readSavedModelLabels,
   runModelCalibration,
   runModelDeploy,
   runModelTransform,
@@ -45,6 +47,7 @@ import {
   getCachedToolchains,
   installBoardRunnerAndMqtt,
   installSshKeyToBoard,
+  listRemoteBoardModels,
   probeRtspEndpoint,
   runProjectBuild,
   runRealDeploy,
@@ -317,6 +320,30 @@ async function startServer() {
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/models/labels', (req, res) => {
+    try {
+      const name = String(req.query.name || '');
+      const result = readSavedModelLabels(req.params.slug, name);
+      res.json({ ok: true, labels: result.labels, file: result.file || null });
+    } catch (err) {
+      res.status(400).json({ ok: false, labels: [], error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/models/extract-labels', async (req, res) => {
+    try {
+      const { fileName } = (req.body || {}) as { fileName?: string };
+      const result = await extractModelLabels(
+        req.params.slug,
+        String(fileName || ''),
+        (entry: ConsoleEntry) => broadcast('console', entry)
+      );
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, labels: [], error: (err as Error).message });
     }
   });
 
@@ -722,6 +749,23 @@ async function startServer() {
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/models', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+      };
+      const result = await listRemoteBoardModels(String(boardIp || ''), {
+        sshUser,
+        sshPort,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, models: [], error: (err as Error).message });
     }
   });
 

@@ -2,6 +2,7 @@ import { StudioEdge, StudioNode } from './types.ts';
 import { calculateIonBudget } from './drc.ts';
 import { PIN_BY_ID } from './pinout.ts';
 import { generateDirectYuvOsdC, generateMqttClientC } from './osdCodegen.ts';
+import { normalizeClassLabels, normalizeEnabledClassIds } from './classLabels.ts';
 
 function topoSort(nodes: StudioNode[], edges: StudioEdge[]): StudioNode[] {
   const inDegree = new Map<string, number>();
@@ -107,6 +108,70 @@ export function generateProjectFiles(
         : 'CVI_TDL_SUPPORTED_MODEL_YOLOV8_DETECTION';
   const numClasses = Math.max(1, parseInt(String(tpuNode?.data.config.numClasses ?? '1'), 10) || 1);
   const isYoloDetection = !isScrfd;
+  const classLabels = isYoloDetection ? normalizeClassLabels(tpuNode?.data.config.classLabels) : [];
+  const enabledClassIds = isYoloDetection
+    ? normalizeEnabledClassIds(tpuNode?.data.config.enabledClassIds, classLabels.length)
+    : null;
+  const hasClassFilter = Boolean(enabledClassIds !== null && classLabels.length > 0);
+  const classLabelsBlock = isYoloDetection
+    ? `
+${
+  classLabels.length > 0
+    ? `static const char *const g_class_labels[] = {
+${classLabels.map((lbl) => `    "${escapeCString(lbl)}"`).join(',\n')}
+};
+static const int g_class_label_count = ${classLabels.length};`
+    : `static const int g_class_label_count = 0;`
+}
+static void resolve_class_label(int cls_id, const char *sdk_name, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (sdk_name && sdk_name[0]) {
+        snprintf(out, out_sz, "%s", sdk_name);
+        return;
+    }
+${
+  classLabels.length > 0
+    ? `    if (cls_id >= 0 && cls_id < g_class_label_count && g_class_labels[cls_id][0]) {
+        snprintf(out, out_sz, "%s", g_class_labels[cls_id]);
+        return;
+    }`
+    : `    (void)g_class_label_count;`
+}
+    snprintf(out, out_sz, "cls%d", cls_id);
+}
+static void json_escape_str(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\\0'; return; }
+    for (size_t i = 0; src[i] && j + 2 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\\\') {
+            if (j + 3 >= dst_sz) break;
+            dst[j++] = '\\\\';
+            dst[j++] = c;
+        } else if ((unsigned char)c >= 0x20) {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = '\\0';
+}
+${
+  hasClassFilter
+    ? `static int is_class_enabled(int cls_id) {
+${
+  enabledClassIds!.length === 0
+    ? '    (void)cls_id;\n    return 0;'
+    : `    static const int k_enabled[] = { ${enabledClassIds!.join(', ')} };
+    for (size_t i = 0; i < sizeof(k_enabled) / sizeof(k_enabled[0]); i++) {
+        if (k_enabled[i] == cls_id) return 1;
+    }
+    return 0;`
+}
+}`
+    : ''
+}
+`
+    : '';
   // Studio-generated fused-preprocess cvimodels (from the MLIR pipeline) bake the
   // 1/255 normalize into the TPU graph and must skip VPSS preprocess, while the
   // prebuilt SDK models (SCRFD face, YOLOv8 detector) are non-fused and REQUIRE
@@ -2037,6 +2102,7 @@ ${
     printf("[OK] SG2000 media pipeline cleanly terminated.\\n");
 }
 
+${classLabelsBlock}
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     int exit_code = EXIT_FAILURE;
@@ -2327,26 +2393,27 @@ ${
             if (ai_ret == CVI_SUCCESS) {
                 int draw_n = (int)obj_meta.size;
                 if (draw_n > 16) draw_n = 16;
-                g_last_det_count = (int)obj_meta.size;
+                int kept_n = 0;
 ${
   osdNode
     ? `                osd_rect_t rects[OSD_MAX_RECTS];
                 memset(rects, 0, sizeof(rects));
-                for (int i = 0; i < draw_n && i < OSD_MAX_RECTS; i++) {
-                    rects[i].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
-                    rects[i].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
-                    rects[i].score = obj_meta.info[i].bbox.score;
-                    rects[i].class_id = obj_meta.info[i].classes;
-                    if (obj_meta.info[i].name[0]) {
-                        snprintf(rects[i].label, sizeof(rects[i].label), "%s", obj_meta.info[i].name);
-                    } else {
-                        snprintf(rects[i].label, sizeof(rects[i].label), "cls%d", obj_meta.info[i].classes);
-                    }
+                for (int i = 0; i < draw_n && kept_n < OSD_MAX_RECTS; i++) {
+${hasClassFilter ? '                    if (!is_class_enabled(obj_meta.info[i].classes)) continue;\n' : ''}                    rects[kept_n].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                    rects[kept_n].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                    rects[kept_n].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                    rects[kept_n].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                    rects[kept_n].score = obj_meta.info[i].bbox.score;
+                    rects[kept_n].class_id = obj_meta.info[i].classes;
+                    resolve_class_label(obj_meta.info[i].classes, obj_meta.info[i].name, rects[kept_n].label, sizeof(rects[kept_n].label));
+                    kept_n++;
                 }
-                osd_draw_boxes(rects, draw_n);`
-    : ''
+                g_last_det_count = kept_n;
+                osd_draw_boxes(rects, kept_n);`
+    : `                for (int i = 0; i < draw_n; i++) {
+${hasClassFilter ? '                    if (!is_class_enabled(obj_meta.info[i].classes)) continue;\n' : ''}                    kept_n++;
+                }
+                g_last_det_count = kept_n;`
 }
                 if (g_mqtt_connected) {
                     int64_t since_pub = (int64_t)(t_ai1.tv_sec - last_det_pub.tv_sec) * 1000LL +
@@ -2354,17 +2421,22 @@ ${
                     if (since_pub >= 66) {
                         last_det_pub = t_ai1;
                         char djson[1536];
+                        int pub_n = 0;
                         int pos = snprintf(djson, sizeof(djson), "{\\"w\\":%d,\\"h\\":%d,\\"infer_ms\\":%.1f,\\"boxes\\":[",
                                            VPSS_CHN1_W, VPSS_CHN1_H, infer_ms);
                         for (int i = 0; i < draw_n && pos < (int)sizeof(djson) - 128; i++) {
-                            int x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+${hasClassFilter ? '                            if (!is_class_enabled(obj_meta.info[i].classes)) continue;\n' : ''}                            int x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
                             int y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
                             int x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
                             int y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
-                            const char *lbl = obj_meta.info[i].name[0] ? obj_meta.info[i].name : "obj";
+                            char raw_lbl[64];
+                            char esc_lbl[128];
+                            resolve_class_label(obj_meta.info[i].classes, obj_meta.info[i].name, raw_lbl, sizeof(raw_lbl));
+                            json_escape_str(raw_lbl, esc_lbl, sizeof(esc_lbl));
                             pos += snprintf(djson + pos, sizeof(djson) - (size_t)pos,
                                             "%s{\\"x1\\":%d,\\"y1\\":%d,\\"x2\\":%d,\\"y2\\":%d,\\"score\\":%.3f,\\"cls\\":%d,\\"label\\":\\"%s\\"}",
-                                            i > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, lbl);
+                                            pub_n > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, esc_lbl);
+                            pub_n++;
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");

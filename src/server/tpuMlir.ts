@@ -11,6 +11,11 @@ import {
   TpuMlirEnvStatus,
 } from '../shared/types.ts';
 import {
+  getLabelBaseName,
+  parseClassLabelsInput,
+  serializeClassLabels,
+} from '../shared/classLabels.ts';
+import {
   readProjectBundle,
   resolveProjectDir,
   resolveSafeProjectFile,
@@ -1042,6 +1047,17 @@ export async function runPtToOnnx(
       },
     });
     push('OK', `Konversi selesai: ${outName} (${(stat.size / 1024 / 1024).toFixed(1)} MB · IR v${analysis.irVersion}, Opset v${analysis.opsetVersion}).`);
+    // Best-effort auto-extract class labels from converted ONNX or source PT
+    try {
+      const lblRes = await extractModelLabels(slug, outName, emitLog);
+      logs.push(...lblRes.logs);
+      if (!lblRes.ok) {
+        const ptLblRes = await extractModelLabels(slug, safeName, emitLog);
+        logs.push(...ptLblRes.logs);
+      }
+    } catch {
+      // non-fatal
+    }
     return { ok: true, outputFile: outName, analysis, logs };
   } catch (err) {
     const error = (err as Error).message;
@@ -1617,3 +1633,231 @@ export async function deploySingleModelToBoard(
   push('OK', `Deploy berhasil & terverifikasi: ${remotePath} (${(remoteSizeBytes / (1024 * 1024)).toFixed(2)} MB) di ${target.ip}.`);
   return { ok: true, remotePath, remoteSizeBytes, state, logs };
 }
+
+// =============================================================================
+// Class Label Extraction (.onnx metadata_props & .pt Ultralytics names)
+// =============================================================================
+
+export function extractOnnxMetadataNames(filePath: string): string[] {
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const buf = fs.readFileSync(filePath);
+    let pos = 0;
+    const end = buf.length;
+    while (pos < end) {
+      const tag = readVarint(buf, pos, end);
+      if (!tag) break;
+      const field = tag.value >>> 3;
+      const wire = tag.value & 7;
+      pos = tag.next;
+      if (field === 14 && wire === 2) {
+        // ModelProto.metadata_props (StringStringEntryProto: 1=key, 2=value)
+        const len = readVarint(buf, pos, end);
+        if (!len || len.next + len.value > end) break;
+        const mEnd = len.next + len.value;
+        let mPos = len.next;
+        let key = '';
+        let val = '';
+        while (mPos < mEnd) {
+          const mt = readVarint(buf, mPos, mEnd);
+          if (!mt) break;
+          const mf = mt.value >>> 3;
+          const mw = mt.value & 7;
+          mPos = mt.next;
+          if ((mf === 1 || mf === 2) && mw === 2) {
+            const sl = readVarint(buf, mPos, mEnd);
+            if (!sl || sl.next + sl.value > mEnd) break;
+            const s = buf.subarray(sl.next, sl.next + sl.value).toString('utf8');
+            if (mf === 1) key = s;
+            else val = s;
+            mPos = sl.next + sl.value;
+          } else {
+            const nx = skipField(buf, mw, mPos, mEnd);
+            if (nx === null) break;
+            mPos = nx;
+          }
+        }
+        if ((key === 'names' || key === 'labels' || key === 'class_names') && val) {
+          const parsed = parseClassLabelsInput(val);
+          if (parsed.length > 0) return parsed;
+        }
+        pos = mEnd;
+      } else {
+        const nx = skipField(buf, wire, pos, end);
+        if (nx === null) break;
+        pos = nx;
+      }
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+export function readSavedModelLabels(
+  slug: string,
+  fileName: string
+): { labels: string[]; file?: string } {
+  const modelsDir = resolveSafeProjectFile(slug, 'models');
+  if (!fs.existsSync(modelsDir)) return { labels: [] };
+  const safe = path.basename(String(fileName || '').trim());
+  const base = getLabelBaseName(safe);
+  const candidates = [
+    `${base}.names`,
+    `${safe}.names`,
+    `${base}.txt`,
+    `${base}_labels.txt`,
+    `${base}.json`,
+  ];
+  for (const cand of candidates) {
+    const abs = path.join(modelsDir, cand);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      const parsed = parseClassLabelsInput(fs.readFileSync(abs, 'utf8'));
+      if (parsed.length > 0) return { labels: parsed, file: cand };
+    }
+  }
+  return { labels: [] };
+}
+
+const EXTRACT_PT_LABELS_SCRIPT = `
+set -euo pipefail
+ENV_DIR="$1"; SRC_PT="$2"
+if [ -z "$ENV_DIR" ]; then ENV_DIR="$HOME/tpu_env"; fi
+"$ENV_DIR/bin/python" - "$SRC_PT" <<'PY'
+import json, sys
+src = sys.argv[1]
+names = None
+try:
+    from ultralytics import YOLO
+    y = YOLO(src)
+    names = getattr(y, "names", None)
+except Exception:
+    pass
+if names is None:
+    try:
+        import torch
+        ckpt = torch.load(src, map_location="cpu", weights_only=False)
+        if isinstance(ckpt, dict):
+            m = ckpt.get("model") or ckpt.get("ema")
+            if m is not None and hasattr(m, "names"):
+                names = m.names
+            elif "names" in ckpt:
+                names = ckpt["names"]
+    except Exception:
+        pass
+if isinstance(names, dict):
+    items = sorted(((int(k), str(v)) for k, v in names.items()), key=lambda x: x[0])
+    out = [v for _, v in items]
+elif isinstance(names, (list, tuple)):
+    out = [str(v) for v in names]
+else:
+    out = []
+print("__DUOS_LABELS__" + json.dumps(out))
+PY
+`;
+
+export async function extractModelLabels(
+  slug: string,
+  fileName: string,
+  emitLog: (entry: ConsoleEntry) => void
+): Promise<{
+  ok: boolean;
+  labels: string[];
+  savedFile?: string;
+  source?: string;
+  logs: ConsoleEntry[];
+  error?: string;
+}> {
+  const logs: ConsoleEntry[] = [];
+  const push = (level: ConsoleEntry['level'], text: string) => {
+    const entry = makeLog(level, text);
+    logs.push(entry);
+    emitLog(entry);
+  };
+
+  const safeName = path.basename(String(fileName || '').trim());
+  if (!safeName || !SAFE_MODEL_FILE_RE.test(safeName)) {
+    const error = `Nama file model tidak valid: "${fileName}"`;
+    push('ERROR', error);
+    return { ok: false, labels: [], logs, error };
+  }
+  const lower = safeName.toLowerCase();
+  const modelPath = resolveSafeProjectFile(slug, `models/${safeName}`);
+  if (!fs.existsSync(modelPath)) {
+    const error = `File model tidak ditemukan: models/${safeName}`;
+    push('ERROR', error);
+    return { ok: false, labels: [], logs, error };
+  }
+
+  let labels: string[] = [];
+  let source = '';
+
+  if (lower.endsWith('.onnx')) {
+    push('INFO', `Mengekstrak metadata class labels dari ${safeName}...`);
+    labels = extractOnnxMetadataNames(modelPath);
+    source = 'onnx-metadata';
+  } else if (lower.endsWith('.pt')) {
+    const ctx = resolveExecContext();
+    if (ctx.backend === 'native-win32') {
+      const error = 'WSL 2 tidak tersedia untuk ekstrak label dari .pt.';
+      push('ERROR', error);
+      return { ok: false, labels: [], logs, error };
+    }
+    const status = await detectTpuMlirEnv();
+    if (!status.hasVenv || !status.hasTorch) {
+      const error = 'torch belum tersedia di venv TPU. Jalankan "Setup Environment" atau ekstrak dari file .onnx.';
+      push('ERROR', error);
+      return { ok: false, labels: [], logs, error };
+    }
+    push('INFO', `Mengekstrak class names dari ${safeName} via Python/torch...`);
+    const configuredDir = ctx.tpuEnvDir ? sanitizePosixPath(ctx.tpuEnvDir) : '';
+    const wrapped = wrapLinuxScript(ctx, EXTRACT_PT_LABELS_SCRIPT, [
+      configuredDir,
+      toTargetPath(ctx, modelPath),
+    ]);
+    try {
+      const code = await runSpawned(wrapped.bin, wrapped.args, resolveProjectDir(slug), push, 90_000);
+      if (code !== 0) {
+        const error = `Gagal membaca metadata .pt (exit ${code}).`;
+        push('ERROR', error);
+        return { ok: false, labels: [], logs, error };
+      }
+      const line = logs
+        .map((l) => l.text)
+        .reverse()
+        .find((t) => t.startsWith('__DUOS_LABELS__'));
+      if (line) {
+        const parsed = JSON.parse(line.slice('__DUOS_LABELS__'.length));
+        labels = parseClassLabelsInput(JSON.stringify(parsed));
+      }
+      source = 'pt-metadata';
+    } catch (err) {
+      const error = (err as Error).message;
+      push('ERROR', error);
+      return { ok: false, labels: [], logs, error };
+    }
+  } else {
+    // For .cvimodel: check if a matching .names file already exists
+    const existing = readSavedModelLabels(slug, safeName);
+    if (existing.labels.length > 0) {
+      push('OK', `Ditemukan ${existing.labels.length} label tersimpan di ${existing.file}.`);
+      return { ok: true, labels: existing.labels, savedFile: existing.file, source: 'saved-names', logs };
+    }
+    const error = 'File .cvimodel tidak menyimpan nama kelas. Pilih file .onnx/.pt sumber untuk ekstrak label, atau isi manual di node TPU.';
+    push('WARN', error);
+    return { ok: false, labels: [], logs, error };
+  }
+
+  if (labels.length === 0) {
+    const error = `Tidak ada metadata class names di dalam ${safeName}.`;
+    push('WARN', error);
+    return { ok: false, labels: [], logs, error };
+  }
+
+  const outFile = `${getLabelBaseName(safeName)}.names`;
+  const outPath = resolveSafeProjectFile(slug, `models/${outFile}`);
+  fs.writeFileSync(outPath, serializeClassLabels(labels) + '\n', 'utf8');
+  push('OK', `Berhasil ekstrak ${labels.length} class labels dari ${safeName} → models/${outFile}`);
+  return { ok: true, labels, savedFile: outFile, source, logs };
+}
+

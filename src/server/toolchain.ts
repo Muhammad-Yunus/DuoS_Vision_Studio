@@ -2054,3 +2054,70 @@ export async function fetchBoardLogs(
   }
 }
 
+export interface RemoteBoardModel {
+  name: string;
+  sizeBytes: number;
+  path: string;
+}
+
+export async function listRemoteBoardModels(
+  rawBoardIp: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  models: RemoteBoardModel[];
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, models: [], error: target.error };
+  }
+
+  const remoteCmd =
+    'if [ -d /mnt/data/models ]; then ' +
+    'for f in /mnt/data/models/*.cvimodel; do ' +
+    '[ -f "$f" ] || continue; ' +
+    's=$(wc -c < "$f" 2>/dev/null || echo 0); ' +
+    'printf "%s\\t%s\\n" "$(basename "$f")" "$s"; ' +
+    'done; fi';
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'ServerAliveInterval=3',
+        '-o', 'ServerAliveCountMax=2',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 10_000, maxBuffer: 512 * 1024 }
+    );
+
+    const models: RemoteBoardModel[] = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const [rawName, rawSize] = trimmed.split('\t');
+      const name = (rawName || '').trim();
+      if (!name || !name.toLowerCase().endsWith('.cvimodel')) continue;
+      if (name.includes('/') || name.includes('..')) continue;
+      const sizeBytes = Math.max(0, Number(rawSize) || 0);
+      models.push({ name, sizeBytes, path: `/mnt/data/models/${name}` });
+    }
+    models.sort((a, b) => a.name.localeCompare(b.name));
+    return { ok: true, models };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return {
+      ok: false,
+      models: [],
+      error: (e.stderr || e.message || 'Failed to list remote /mnt/data/models').trim(),
+    };
+  }
+}

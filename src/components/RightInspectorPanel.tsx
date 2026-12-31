@@ -13,6 +13,7 @@ import {
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
+import { ClassLabelsEditor } from './ClassLabelsEditor.tsx';
 import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
 import { DEFAULT_OSD_LAYERS, formatOsdLabel, resolveHudCoords } from '../shared/osdDefaults.ts';
 import {
@@ -1254,6 +1255,10 @@ function NodePropertiesTab() {
   const drcIssues = useStudioStore((s) => s.drcIssues);
   const pinAllocations = useStudioStore((s) => s.pinAllocations);
   const models = useStudioStore((s) => s.models);
+  const boardStatus = useStudioStore((s) => s.boardStatus);
+  const remoteModels = useStudioStore((s) => s.remoteModels);
+  const remoteModelsStatus = useStudioStore((s) => s.remoteModelsStatus);
+  const fetchRemoteModels = useStudioStore((s) => s.fetchRemoteModels);
   const updateNodeConfig = useStudioStore((s) => s.updateNodeConfig);
   const renameNodeInstance = useStudioStore((s) => s.renameNodeInstance);
   const deleteNode = useStudioStore((s) => s.deleteNode);
@@ -1262,6 +1267,16 @@ function NodePropertiesTab() {
   const setOsdDesignerOpen = useStudioStore((s) => s.setOsdDesignerOpen);
 
   const node = nodes.find((n) => n.id === selectedNodeId);
+  const isTpuNode =
+    node?.data.typeId === 'tpu_model' ||
+    node?.data.typeId === 'yolov8_detector' ||
+    node?.data.typeId === 'scrfd_detector';
+
+  useEffect(() => {
+    if (!isTpuNode || !boardStatus.sshOk) return;
+    void fetchRemoteModels();
+  }, [isTpuNode, boardStatus.sshOk, fetchRemoteModels]);
+
   if (!node) {
     return (
       <div className="p-6 text-center space-y-2">
@@ -1862,24 +1877,90 @@ function NodePropertiesTab() {
                   ? '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel'
                   : '/mnt/data/models/yolov8n_int8.cvimodel';
               const currentModelPath = String(cfg.modelPath ?? fallbackPath);
-              const existsInList = models.some((m) => `/mnt/data/models/${m.name}` === currentModelPath);
+              const isCviExt = currentModelPath.toLowerCase().endsWith('.cvimodel');
+              const localCviModels = models.filter((m) =>
+                m.name.toLowerCase().endsWith('.cvimodel')
+              );
+              const localMap = new Map(localCviModels.map((m) => [m.name, m]));
+              const remoteMap = new Map(remoteModels.map((m) => [m.name, m]));
+              const mergedNames = Array.from(
+                new Set([...localMap.keys(), ...remoteMap.keys()])
+              ).sort((a, b) => a.localeCompare(b));
+              const currentName = currentModelPath.split('/').pop() || currentModelPath;
+              const currentOnLocal = localMap.has(currentName);
+              const currentOnRemote = remoteMap.has(currentName);
+              const remoteEntry = remoteMap.get(currentName);
+              const existsInList = mergedNames.some(
+                (name) => `/mnt/data/models/${name}` === currentModelPath
+              );
               return (
-                <select
-                  value={currentModelPath}
-                  onChange={(e) => updateNodeConfig(node.id, { modelPath: e.target.value })}
-                  className={SELECT_CLS}
-                >
-                  {!existsInList && (
-                    <option value={currentModelPath}>
-                      {currentModelPath.split('/').pop() || currentModelPath} (not uploaded yet)
-                    </option>
-                  )}
-                  {models.map((m) => (
-                    <option key={m.name} value={`/mnt/data/models/${m.name}`}>
-                      {m.name} ({m.quantization})
-                    </option>
-                  ))}
-                </select>
+                <div className="space-y-1">
+                  <select
+                    value={currentModelPath}
+                    onChange={(e) => updateNodeConfig(node.id, { modelPath: e.target.value })}
+                    className={SELECT_CLS}
+                  >
+                    {!existsInList && (
+                      <option value={currentModelPath}>
+                        {currentName}{' '}
+                        {!isCviExt
+                          ? '(invalid: must be .cvimodel)'
+                          : remoteModelsStatus === 'ok'
+                            ? '(not found on board)'
+                            : '(not uploaded yet)'}
+                      </option>
+                    )}
+                    {mergedNames.map((name) => {
+                      const lm = localMap.get(name);
+                      const rm = remoteMap.get(name);
+                      const tags: string[] = [];
+                      if (lm?.quantization) tags.push(lm.quantization);
+                      if (rm) tags.push('on board');
+                      else if (lm) tags.push('local only');
+                      return (
+                        <option key={name} value={`/mnt/data/models/${name}`}>
+                          {name}
+                          {tags.length > 0 ? ` (${tags.join(' · ')})` : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <div className="flex items-center justify-between gap-2 text-[10px] leading-tight">
+                    {!isCviExt ? (
+                      <span className="text-rose-600 font-medium">
+                        Only .cvimodel files are supported on SG2000 TPU
+                      </span>
+                    ) : currentOnRemote && remoteEntry ? (
+                      <span className="text-emerald-700 font-medium truncate">
+                        Verified on board ({(remoteEntry.sizeBytes / (1024 * 1024)).toFixed(2)} MB)
+                      </span>
+                    ) : remoteModelsStatus === 'loading' ? (
+                      <span className="text-slate-500">Checking /mnt/data/models on board...</span>
+                    ) : currentOnLocal ? (
+                      <span className="text-amber-700">
+                        Local project only — will upload on Flash
+                      </span>
+                    ) : boardStatus.sshOk && remoteModelsStatus === 'ok' ? (
+                      <span className="text-amber-700">
+                        Not found on board or local project
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">
+                        Connect SSH to verify remote /mnt/data/models
+                      </span>
+                    )}
+                    {boardStatus.sshOk && (
+                      <button
+                        type="button"
+                        disabled={remoteModelsStatus === 'loading'}
+                        onClick={() => void fetchRemoteModels()}
+                        className="shrink-0 text-slate-600 hover:text-slate-900 underline disabled:opacity-50"
+                      >
+                        {remoteModelsStatus === 'loading' ? '...' : 'Check board'}
+                      </button>
+                    )}
+                  </div>
+                </div>
               );
             })()}
           </Field>
@@ -1960,20 +2041,12 @@ function NodePropertiesTab() {
               <code className="font-mono">768x432</code> to match the model tensor.
             </div>
           ) : (
-            <Field label="Classes Filter">
-              <select
-                value={String(cfg.classes ?? 'person,car,bottle')}
-                onChange={(e) => updateNodeConfig(node.id, { classes: e.target.value })}
-                className={SELECT_CLS}
-              >
-                <option value="person,car,bottle">person, car, bottle</option>
-                <option value="person">person only</option>
-                <option value="car,truck,bus,motorcycle">vehicles (COCO)</option>
-                <option value="face">face detection</option>
-                <option value="defect,scratch,dent">industrial defects</option>
-                <option value="all">all (80 COCO classes)</option>
-              </select>
-            </Field>
+            <ClassLabelsEditor
+              classLabels={cfg.classLabels}
+              enabledClassIds={cfg.enabledClassIds}
+              numClasses={Math.max(1, parseInt(String(cfg.numClasses ?? 1), 10) || 1)}
+              onChange={(patch) => updateNodeConfig(node.id, patch)}
+            />
           )}
         </>
       )}

@@ -24,6 +24,7 @@ import {
   TpuMlirEnvStatus,
 } from '../shared/types.ts';
 import { useStudioStore } from '../store/useStudioStore.ts';
+import { COCO_80_LABELS } from '../shared/classLabels.ts';
 
 type PresetId = 'yolov11n' | 'yolov8n' | 'scrfd' | 'custom';
 type QuantMode = 'INT8' | 'F16' | 'BF16';
@@ -810,7 +811,55 @@ export function TrainMLPanel() {
     }
   };
 
-  const bindToTpuNode = (name: string) => {
+  const [extractingLabelModel, setExtractingLabelModel] = useState<string | null>(null);
+
+  const extractLabelsForModel = async (fileName: string) => {
+    setExtractingLabelModel(fileName);
+    try {
+      const resp = await fetch(`/api/projects/${project.slug}/models/extract-labels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        labels?: string[];
+        savedFile?: string;
+        source?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !Array.isArray(data.labels) || data.labels.length === 0) {
+        const msg = data.error || `Tidak ada label di dalam ${fileName}.`;
+        setBanner({ type: 'warn', text: msg });
+        pushToastLog('WARN', msg);
+        return;
+      }
+      const tpu = nodes.find(
+        (n) => n.data.typeId === 'tpu_model' || n.data.typeId === 'yolov8_detector'
+      );
+      if (tpu) {
+        updateNodeConfig(tpu.id, {
+          classLabels: data.labels,
+          enabledClassIds: undefined,
+          classes: 'all',
+          numClasses: data.labels.length,
+        });
+      }
+      const msg = tpu
+        ? `Extracted ${data.labels.length} labels from ${fileName} → models/${data.savedFile} & applied to ${tpu.data.instanceName}.`
+        : `Extracted ${data.labels.length} labels from ${fileName} → models/${data.savedFile}.`;
+      setBanner({ type: 'ok', text: msg });
+      pushToastLog('OK', msg);
+    } catch (err) {
+      const msg = `Gagal ekstrak label: ${(err as Error).message}`;
+      setBanner({ type: 'error', text: msg });
+      pushToastLog('ERROR', msg);
+    } finally {
+      setExtractingLabelModel(null);
+    }
+  };
+
+  const bindToTpuNode = async (name: string) => {
     const tpu = nodes.find(
       (n) =>
         n.data.typeId === 'tpu_model' ||
@@ -831,21 +880,51 @@ export function TrainMLPanel() {
         : /yolo[v_-]?8/.test(lower)
           ? 'yolov8'
           : undefined;
-    const inferredClasses =
-      /80[_-]?class/.test(lower) || /coco/.test(lower) ? 80 : undefined;
+    const isCoco80 = /80[_-]?class/.test(lower) || /coco/.test(lower);
     const patch: Record<string, unknown> = {
       modelPath: `/mnt/data/models/${name}`,
       inputSize,
       quantization: quantize === 'F16' ? 'BF16' : quantize,
     };
+    let loadedLabelsCount = 0;
     if (tpu.data.typeId !== 'scrfd_detector') {
       if (inferredArch) patch.modelArch = inferredArch;
-      if (inferredClasses) patch.numClasses = inferredClasses;
+      try {
+        const resp = await fetch(
+          `/api/projects/${project.slug}/models/labels?name=${encodeURIComponent(name)}`
+        );
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          labels?: string[];
+        };
+        if (resp.ok && data.ok && Array.isArray(data.labels) && data.labels.length > 0) {
+          patch.classLabels = data.labels;
+          patch.enabledClassIds = undefined;
+          patch.classes = 'all';
+          patch.numClasses = data.labels.length;
+          loadedLabelsCount = data.labels.length;
+        } else if (isCoco80) {
+          patch.classLabels = COCO_80_LABELS;
+          patch.enabledClassIds = undefined;
+          patch.classes = 'all';
+          patch.numClasses = 80;
+          loadedLabelsCount = 80;
+        }
+      } catch {
+        if (isCoco80) {
+          patch.classLabels = COCO_80_LABELS;
+          patch.enabledClassIds = undefined;
+          patch.classes = 'all';
+          patch.numClasses = 80;
+          loadedLabelsCount = 80;
+        }
+      }
     }
     updateNodeConfig(tpu.id, patch);
     const metaParts: string[] = [];
     if (patch.modelArch) metaParts.push(`arch=${patch.modelArch}`);
     if (patch.numClasses) metaParts.push(`cls=${patch.numClasses}`);
+    if (loadedLabelsCount > 0) metaParts.push(`${loadedLabelsCount} labels`);
     const suffix = metaParts.length > 0 ? ` (${metaParts.join(', ')})` : '';
     const msg = `Bound /mnt/data/models/${name} → ${tpu.data.instanceName}${suffix}.`;
     setBanner({ type: 'ok', text: msg });
@@ -1156,11 +1235,22 @@ export function TrainMLPanel() {
                             {activeOnnx === m.name ? 'Active' : 'Use'}
                           </button>
                         )}
+                        {!isCvi && (
+                          <button
+                            type="button"
+                            disabled={extractingLabelModel !== null}
+                            onClick={() => void extractLabelsForModel(m.name)}
+                            title="Ekstrak ulang class labels dari metadata model (.onnx / .pt)"
+                            className="px-2 py-1 text-[10.5px] font-medium rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {extractingLabelModel === m.name ? 'Extracting...' : 'Extract Labels'}
+                          </button>
+                        )}
                         {isCvi && (
                           <>
                             <button
                               type="button"
-                              onClick={() => bindToTpuNode(m.name)}
+                              onClick={() => void bindToTpuNode(m.name)}
                               className="px-2 py-1 text-[10.5px] font-medium rounded border border-emerald-300 bg-[#F0FDF4] text-[#0C5E31] hover:bg-[#DCFCE7] whitespace-nowrap"
                             >
                               Bind TPU

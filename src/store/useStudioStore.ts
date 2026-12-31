@@ -118,6 +118,9 @@ interface StudioState {
   liveDetections: LiveDetectionsPacket | null;
   runnerBusy: 'install' | 'start' | 'stop' | 'restart' | 'status' | 'reboot' | null;
   osdDesignerOpen: boolean;
+  remoteModels: Array<{ name: string; sizeBytes: number; path: string }>;
+  remoteModelsStatus: 'idle' | 'loading' | 'ok' | 'error';
+  remoteModelsError: string | null;
 
   // Actions
   setEditorMode: (mode: EditorMode) => void;
@@ -205,6 +208,7 @@ interface StudioState {
     };
     error?: string;
   }>;
+  fetchRemoteModels: () => Promise<void>;
   updateBoardSettings: (patch: Partial<Pick<ProjectMetadata, 'boardIp' | 'sshUser' | 'sshPort' | 'baudRate'>>) => void;
   uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; models?: ProjectBundle['models']; ptConvert?: { ok: boolean; outputFile?: string; error?: string }; error?: string }>;
   setModels: (models: ProjectBundle['models']) => void;
@@ -392,6 +396,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   liveDetections: null,
   runnerBusy: null,
   osdDesignerOpen: false,
+  remoteModels: [],
+  remoteModelsStatus: 'idle',
+  remoteModelsError: null,
 
   setEditorMode: (mode) =>
     set((s) => ({
@@ -1332,6 +1339,44 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     } catch (err) {
       return { ok: false, source, output: '', error: (err as Error).message };
+    }
+  },
+
+  fetchRemoteModels: async () => {
+    const s = get();
+    set({ remoteModelsStatus: 'loading', remoteModelsError: null });
+    try {
+      const resp = await fetch('/api/board/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: s.project.boardIp,
+          sshUser: s.project.sshUser,
+          sshPort: s.project.sshPort,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        models?: Array<{ name: string; sizeBytes: number; path: string }>;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        set({
+          remoteModelsStatus: 'error',
+          remoteModelsError: data.error || `HTTP ${resp.status}`,
+        });
+        return;
+      }
+      set({
+        remoteModels: Array.isArray(data.models) ? data.models : [],
+        remoteModelsStatus: 'ok',
+        remoteModelsError: null,
+      });
+    } catch (err) {
+      set({
+        remoteModelsStatus: 'error',
+        remoteModelsError: (err as Error).message,
+      });
     }
   },
 
