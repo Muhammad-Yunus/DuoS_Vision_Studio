@@ -428,10 +428,12 @@ export interface OsdLayer {
   type: OsdLayerType;
   visible: boolean;
   color: string;
-  thickness: number;
-  fontSize: number; // 1..4 integer scale
+  thickness: number; // 1..20
+  fontSize: number; // 1..10 integer scale
   boxStyle?: OsdBoxStyle;
   showLabel?: boolean;
+  showLabelBg?: boolean;
+  labelBgColor?: string;
   text?: string;
   x?: number; // normalized 0..1000 or canvas pixel coordinates in 1920x1080 space
   y?: number;

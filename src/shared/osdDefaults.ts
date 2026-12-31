@@ -11,6 +11,8 @@ export const DEFAULT_OSD_LAYERS: OsdLayer[] = [
     fontSize: 3,
     boxStyle: 'brackets',
     showLabel: true,
+    showLabelBg: true,
+    labelBgColor: '#000000',
     rules: [
       {
         id: 'rule-high-conf',

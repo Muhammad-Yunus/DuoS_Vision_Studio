@@ -348,7 +348,10 @@ function CameraPreviewTab() {
       const color = boxLayer?.color || '#00FF88';
       const boxStyle = boxLayer?.boxStyle || 'brackets';
       const showLbl = boxLayer?.showLabel !== false && osdNode?.data.config.drawLabels !== false;
-      const lineW = Math.max(1.5, Math.min(4, ((boxLayer?.thickness || 4) / 2)));
+      const showLblBg = boxLayer?.showLabelBg !== false;
+      const lblBgColor = boxLayer?.labelBgColor || '#000000';
+      const fontPx = Math.max(9, Math.min(24, Math.round((boxLayer?.fontSize || 3) * 2.2 + 4)));
+      const lineW = Math.max(1.5, Math.min(10, (boxLayer?.thickness || 4) / 2));
 
       if (showBbox) {
         for (const box of pkt.boxes) {
@@ -375,13 +378,15 @@ function CameraPreviewTab() {
           }
           if (showLbl) {
             const text = `${box.label || 'face'} ${Math.round(box.score * 100)}%`;
-            ctx.font = '600 11px ui-monospace, SFMono-Regular, monospace';
+            ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, monospace`;
             const tw = ctx.measureText(text).width;
-            const ty = Math.max(14, y - 4);
-            ctx.fillStyle = 'rgba(15,23,42,0.78)';
-            ctx.fillRect(x, ty - 11, tw + 8, 14);
+            const ty = Math.max(fontPx + 3, y - 4);
+            if (showLblBg) {
+              ctx.fillStyle = lblBgColor;
+              ctx.fillRect(x, ty - fontPx, tw + 8, fontPx + 4);
+            }
             ctx.fillStyle = color;
-            ctx.fillText(text, x + 4, ty);
+            ctx.fillText(text, x + (showLblBg ? 4 : 0), ty);
           }
         }
       }
