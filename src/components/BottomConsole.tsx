@@ -39,7 +39,7 @@ export function BottomConsole() {
   const [isResizing, setIsResizing] = useState(false);
 
   // Board Logs tab state
-  const [boardLogSource, setBoardLogSource] = useState<'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps'>('runtime');
+  const [boardLogSource, setBoardLogSource] = useState<'runtime' | 'app' | 'dmesg' | 'syslog' | 'mqtt' | 'ps'>('runtime');
   const [boardLogLines, setBoardLogLines] = useState<number>(120);
   const [boardLogFilter, setBoardLogFilter] = useState('');
   const [boardLogText, setBoardLogText] = useState('');
@@ -96,7 +96,7 @@ export function BottomConsole() {
   );
 
   const refreshBoardLogs = useCallback(
-    async (srcOverride?: 'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps') => {
+    async (srcOverride?: 'runtime' | 'app' | 'dmesg' | 'syslog' | 'mqtt' | 'ps') => {
       const targetSrc = srcOverride ?? boardLogSource;
       setBoardLogBusy(true);
       setBoardLogError(null);
@@ -572,6 +572,7 @@ export function BottomConsole() {
                     { id: 'runtime', label: 'Runtime' },
                     { id: 'app', label: 'App Log' },
                     { id: 'dmesg', label: 'dmesg' },
+                    { id: 'syslog', label: 'TDL / Syslog' },
                     { id: 'mqtt', label: 'MQTT Log' },
                     { id: 'ps', label: 'Processes' },
                   ] as const

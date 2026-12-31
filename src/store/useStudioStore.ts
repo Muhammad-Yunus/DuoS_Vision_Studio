@@ -185,7 +185,7 @@ interface StudioState {
   ) => Promise<{ ok: boolean; status?: { app_running?: boolean; app_pid?: number }; error?: string }>;
   rebootBoard: () => Promise<{ ok: boolean; error?: string }>;
   fetchBoardLogs: (
-    source: 'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps',
+    source: 'runtime' | 'app' | 'dmesg' | 'syslog' | 'mqtt' | 'ps',
     lines?: number
   ) => Promise<{
     ok: boolean;

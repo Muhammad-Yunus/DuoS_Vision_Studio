@@ -702,7 +702,7 @@ async function startServer() {
         source?: BoardLogSource;
         lines?: number;
       };
-      const allowed = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'mqtt', 'ps']);
+      const allowed = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'syslog', 'mqtt', 'ps']);
       if (source !== undefined && !allowed.has(source)) {
         res.status(400).json({ ok: false, error: 'Invalid log source.' });
         return;

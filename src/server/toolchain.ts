@@ -1858,7 +1858,7 @@ export async function controlBoardApp(
   }
 }
 
-export type BoardLogSource = 'runtime' | 'app' | 'dmesg' | 'mqtt' | 'ps';
+export type BoardLogSource = 'runtime' | 'app' | 'dmesg' | 'syslog' | 'mqtt' | 'ps';
 
 export interface BoardRuntimeSummary {
   appRunning: boolean;
@@ -1934,7 +1934,7 @@ export async function fetchBoardLogs(
 }> {
   const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
   const sshPort = Number(options.sshPort || 22);
-  const allowedSources = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'mqtt', 'ps']);
+  const allowedSources = new Set<BoardLogSource>(['runtime', 'app', 'dmesg', 'syslog', 'mqtt', 'ps']);
   const source: BoardLogSource = allowedSources.has(options.source as BoardLogSource)
     ? (options.source as BoardLogSource)
     : 'runtime';
@@ -1949,6 +1949,22 @@ export async function fetchBoardLogs(
   let remoteCmd: string;
   if (source === 'dmesg') {
     remoteCmd = `dmesg 2>&1 | tail -n ${lines}`;
+  } else if (source === 'syslog') {
+    remoteCmd = [
+      'if [ -f /var/log/messages ]; then',
+      `echo "=== TDLSDK (/var/log/messages, last ${Math.min(lines, 120)}) ===";`,
+      `grep TDLSDK /var/log/messages 2>/dev/null | tail -n ${Math.min(lines, 120)} || echo "(no TDLSDK entries yet)";`,
+      `echo "=== /var/log/messages (last ${lines}) ===";`,
+      `tail -n ${lines} /var/log/messages 2>&1;`,
+      'elif command -v logread >/dev/null 2>&1; then',
+      `echo "=== TDLSDK (logread, last ${Math.min(lines, 120)}) ===";`,
+      `logread 2>/dev/null | grep TDLSDK | tail -n ${Math.min(lines, 120)} || echo "(no TDLSDK entries yet)";`,
+      `echo "=== logread (last ${lines}) ===";`,
+      `logread 2>&1 | tail -n ${lines};`,
+      'else',
+      'echo "(no /var/log/messages or logread found on board)";',
+      'fi',
+    ].join(' ');
   } else if (source === 'app') {
     remoteCmd = `if [ -f /tmp/duos_app.log ]; then tail -n ${lines} /tmp/duos_app.log 2>&1; else echo "(log file /tmp/duos_app.log not found)"; fi`;
   } else if (source === 'mqtt') {
