@@ -28,7 +28,13 @@ import {
   OsdRuleOp,
   OsdRuleTarget,
 } from '../shared/types.ts';
-import { DEFAULT_OSD_LAYERS, OSD_COLOR_SWATCHES } from '../shared/osdDefaults.ts';
+import {
+  DEFAULT_OSD_LAYERS,
+  DEFAULT_OSD_LABEL_EXPR,
+  OSD_COLOR_SWATCHES,
+  OSD_EXPR_TOKENS,
+  formatOsdLabel,
+} from '../shared/osdDefaults.ts';
 
 interface OsdDesignerModalProps {
   open: boolean;
@@ -119,6 +125,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
   const [testH, setTestH] = useState('520');
 
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const exprInputRef = useRef<HTMLInputElement | null>(null);
   const dragRef = useRef<{
     layerId: string;
     startX: number;
@@ -148,6 +155,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
     const boxLayer = layers.find((l) => l.type === 'boxes');
     let boxColor = boxLayer?.color || '#00FF88';
     let textColor = boxLayer?.color || '#00FF88';
+    let textBgColor = boxLayer?.labelBgColor || '#000000';
     let matchedRuleId: string | null = null;
     for (const rule of boxLayer?.rules ?? []) {
       if (
@@ -160,13 +168,14 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
           h: hNum,
         })
       ) {
-        if (rule.target === 'both' || rule.target === 'box') boxColor = rule.color;
+        if (rule.target === 'both' || rule.target === 'box' || rule.target === 'box_text_bg') boxColor = rule.color;
         if (rule.target === 'both' || rule.target === 'text') textColor = rule.color;
+        if (rule.target === 'text_bg' || rule.target === 'box_text_bg') textBgColor = rule.color;
         matchedRuleId = rule.id;
         break;
       }
     }
-    return { boxColor, textColor, matchedRuleId, x: xNum, y: yNum, w: wNum, h: hNum, score: scoreNum };
+    return { boxColor, textColor, textBgColor, matchedRuleId, x: xNum, y: yNum, w: wNum, h: hNum, score: scoreNum };
   }, [layers, testLabel, testScore, testW, testH]);
 
   if (!open) return null;
@@ -198,8 +207,14 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
       fontSize: type === 'text' ? 3 : 2,
       boxStyle: type === 'boxes' ? 'brackets' : 'rect',
       showLabel: true,
+      labelExpr: DEFAULT_OSD_LABEL_EXPR,
       showLabelBg: true,
       labelBgColor: '#000000',
+      labelOffsetX: 0,
+      labelOffsetY: 0,
+      labelWidthMode: 'fit',
+      labelPadX: 6,
+      labelPadY: 6,
       text: type === 'text' ? 'DUOS CAM 01' : undefined,
       x: cx,
       y: cy,
@@ -495,7 +510,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                     if (!layer.visible) return null;
                     const isSel = layer.id === selectedLayer?.id;
                     if (layer.type === 'boxes') {
-                      const { x, y, w, h, boxColor, textColor, score } = previewBoxColors;
+                      const { x, y, w, h, boxColor, textColor, textBgColor, score } = previewBoxColors;
                       const sw = Math.max(2, (layer.thickness || 5) * 2);
                       const fontPx = Math.max(22, (layer.fontSize || 3) * 16);
                       return (
@@ -526,17 +541,32 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                           {(layer.boxStyle === 'brackets' || !layer.boxStyle) &&
                             renderCornerBrackets(x, y, w, h, boxColor, sw)}
                           {layer.showLabel !== false && (() => {
-                            const labelText = `${testLabel || 'face'} ${Math.round(score * 100)}%`;
-                            const bgY = Math.max(8, y - fontPx - 20);
-                            const bgH = fontPx + 14;
-                            const bgW = Math.max(120, labelText.length * fontPx * 0.62 + 24);
+                            const labelText = formatOsdLabel(layer.labelExpr, {
+                              label: testLabel || 'face',
+                              score,
+                              classId: 0,
+                              idx: 0,
+                              x,
+                              y,
+                              w,
+                              h,
+                            });
+                            const padX = Math.max(0, layer.labelPadX ?? layer.fontSize ?? 6);
+                            const padY = Math.max(0, layer.labelPadY ?? layer.fontSize ?? 6);
+                            const offsetX = layer.labelOffsetX ?? 0;
+                            const offsetY = layer.labelOffsetY ?? 0;
+                            const fitBgW = Math.max(40, labelText.length * fontPx * 0.62) + padX * 2;
+                            const bgW = layer.labelWidthMode === 'match_box' ? Math.max(fitBgW, w) : fitBgW;
+                            const bgH = fontPx + padY * 2;
+                            const bgX = x + offsetX;
+                            const bgY = Math.max(0, y - bgH - 4 + offsetY);
                             const showBg = layer.showLabelBg !== false;
-                            const bgColor = layer.labelBgColor || '#000000';
+                            const bgColor = textBgColor || '#000000';
                             return (
                               <g>
                                 {showBg && (
                                   <rect
-                                    x={x}
+                                    x={bgX}
                                     y={bgY}
                                     width={bgW}
                                     height={bgH}
@@ -545,8 +575,8 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                                   />
                                 )}
                                 <text
-                                  x={x + (showBg ? 12 : 0)}
-                                  y={bgY + fontPx - 2}
+                                  x={bgX + padX}
+                                  y={bgY + padY + fontPx * 0.82}
                                   fill={textColor}
                                   fontSize={fontPx}
                                   fontWeight="700"
@@ -585,6 +615,13 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                     }
                     if (layer.type === 'text') {
                       const fontPx = Math.max(20, (layer.fontSize || 2) * 16);
+                      const padX = Math.max(0, layer.labelPadX ?? 8);
+                      const padY = Math.max(0, layer.labelPadY ?? 6);
+                      const tx = layer.x ?? 40;
+                      const ty = layer.y ?? 80;
+                      const txt = layer.text || 'DUOS';
+                      const bgW = Math.max(40, txt.length * fontPx * 0.62) + padX * 2;
+                      const bgH = fontPx + padY * 2;
                       return (
                         <g
                           key={layer.id}
@@ -596,10 +633,10 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                           }}
                         >
                           <rect
-                            x={(layer.x ?? 40) - 8}
-                            y={(layer.y ?? 80) - fontPx}
-                            width={Math.max(120, (layer.text || 'TEXT').length * fontPx * 0.62 + 16)}
-                            height={fontPx + 14}
+                            x={tx}
+                            y={ty}
+                            width={bgW}
+                            height={bgH}
                             fill={layer.showLabelBg === false ? 'none' : layer.labelBgColor || '#000000'}
                             stroke={isSel ? '#FACC15' : 'none'}
                             strokeDasharray="6 4"
@@ -607,14 +644,14 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                             rx="4"
                           />
                           <text
-                            x={layer.x ?? 40}
-                            y={layer.y ?? 80}
+                            x={tx + padX}
+                            y={ty + padY + fontPx * 0.82}
                             fill={layer.color}
                             fontSize={fontPx}
                             fontWeight="700"
                             fontFamily="ui-monospace, SFMono-Regular, monospace"
                           >
-                            {layer.text || 'DUOS'}
+                            {txt}
                           </text>
                         </g>
                       );
@@ -953,6 +990,86 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                 {((selectedLayer.type === 'boxes' && selectedLayer.showLabel !== false) ||
                   selectedLayer.type === 'text') && (
                   <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-col gap-2">
+                    {selectedLayer.type === 'boxes' && (() => {
+                      const currentExpr = selectedLayer.labelExpr ?? DEFAULT_OSD_LABEL_EXPR;
+                      const insertToken = (tok: string) => {
+                        const el = exprInputRef.current;
+                        if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+                          const start = el.selectionStart;
+                          const end = el.selectionEnd;
+                          const next = currentExpr.slice(0, start) + tok + currentExpr.slice(end);
+                          updateLayer(selectedLayer.id, { labelExpr: next });
+                          requestAnimationFrame(() => {
+                            el.focus();
+                            const caret = start + tok.length;
+                            el.setSelectionRange(caret, caret);
+                          });
+                        } else {
+                          updateLayer(selectedLayer.id, { labelExpr: currentExpr + tok });
+                        }
+                      };
+                      const sampleText = formatOsdLabel(currentExpr, {
+                        label: testLabel || 'face',
+                        score: previewBoxColors.score,
+                        classId: 0,
+                        idx: 0,
+                        x: previewBoxColors.x,
+                        y: previewBoxColors.y,
+                        w: previewBoxColors.w,
+                        h: previewBoxColors.h,
+                      });
+                      return (
+                        <div className="flex flex-col gap-1.5 pb-2 border-b border-slate-200/80">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[11px] font-semibold text-slate-700">
+                              Label Format Expression
+                            </label>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateLayer(selectedLayer.id, { labelExpr: DEFAULT_OSD_LABEL_EXPR })
+                              }
+                              className="text-[10px] font-medium text-slate-500 hover:text-slate-900 underline"
+                            >
+                              Reset
+                            </button>
+                          </div>
+                          <input
+                            ref={exprInputRef}
+                            value={currentExpr}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, { labelExpr: e.target.value })
+                            }
+                            placeholder="{label} {score_pct}%"
+                            className="w-full px-2 py-1.5 text-xs font-mono border border-slate-200 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                            <span>Preview:</span>
+                            <span className="font-mono font-semibold px-1.5 py-0.5 rounded bg-slate-900 text-emerald-300 truncate">
+                              {sampleText || '(empty)'}
+                            </span>
+                          </div>
+                          <div className="pt-0.5">
+                            <div className="text-[9px] font-bold uppercase tracking-wide text-slate-400 mb-1">
+                              BBOX_DATA Quick Insert
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {OSD_EXPR_TOKENS.map((t) => (
+                                <button
+                                  key={t.token}
+                                  type="button"
+                                  onClick={() => insertToken(t.token)}
+                                  title={t.desc}
+                                  className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-white border border-slate-200 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300 hover:text-emerald-800 transition-colors"
+                                >
+                                  {t.token}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                       <input
                         type="checkbox"
@@ -1006,6 +1123,103 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                       <p className="text-[10px] text-slate-500">
                         Transparent — teks digambar langsung tanpa latar belakang.
                       </p>
+                    )}
+
+                    {/* Padding X / Y */}
+                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200/80">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Padding X (px)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={selectedLayer.labelPadX ?? (selectedLayer.type === 'text' ? 8 : selectedLayer.fontSize ?? 6)}
+                          onChange={(e) =>
+                            updateLayer(selectedLayer.id, {
+                              labelPadX: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                          Padding Y (px)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={selectedLayer.labelPadY ?? (selectedLayer.type === 'text' ? 6 : selectedLayer.fontSize ?? 6)}
+                          onChange={(e) =>
+                            updateLayer(selectedLayer.id, {
+                              labelPadY: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                            })
+                          }
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Offset X / Y & Min Width (for detection box labels) */}
+                    {selectedLayer.type === 'boxes' && (
+                      <>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Offset X (px)
+                            </label>
+                            <input
+                              type="number"
+                              min={-500}
+                              max={500}
+                              value={selectedLayer.labelOffsetX ?? 0}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  labelOffsetX: Math.max(-500, Math.min(500, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Offset Y (px)
+                            </label>
+                            <input
+                              type="number"
+                              min={-500}
+                              max={500}
+                              value={selectedLayer.labelOffsetY ?? 0}
+                              onChange={(e) =>
+                                updateLayer(selectedLayer.id, {
+                                  labelOffsetY: Math.max(-500, Math.min(500, Number(e.target.value) || 0)),
+                                })
+                              }
+                              className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                            Label Min Width
+                          </label>
+                          <select
+                            value={selectedLayer.labelWidthMode || 'fit'}
+                            onChange={(e) =>
+                              updateLayer(selectedLayer.id, {
+                                labelWidthMode: e.target.value as 'fit' | 'match_box',
+                              })
+                            }
+                            className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md bg-white"
+                          >
+                            <option value="fit">Fit Text Width</option>
+                            <option value="match_box">Min = Detection Box Width</option>
+                          </select>
+                        </div>
+                      </>
                     )}
                   </div>
                 )}
@@ -1156,7 +1370,7 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                               </select>
                             </div>
 
-                            <div className="grid grid-cols-[1fr_92px] gap-1.5">
+                            <div className="grid grid-cols-[1fr_118px] gap-1.5">
                               <input
                                 value={rule.value}
                                 onChange={(e) =>
@@ -1177,6 +1391,8 @@ export const OsdDesignerModal: React.FC<OsdDesignerModalProps> = ({
                                 <option value="both">Box &amp; Text</option>
                                 <option value="box">Box Only</option>
                                 <option value="text">Text Only</option>
+                                <option value="text_bg">Text Bg</option>
+                                <option value="box_text_bg">Box &amp; Text Bg</option>
                               </select>
                             </div>
 

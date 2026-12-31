@@ -14,7 +14,7 @@ import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
 import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
-import { DEFAULT_OSD_LAYERS } from '../shared/osdDefaults.ts';
+import { DEFAULT_OSD_LAYERS, formatOsdLabel } from '../shared/osdDefaults.ts';
 import { Paintbrush } from 'lucide-react';
 
 const DEFAULT_PANEL_WIDTH = 320;
@@ -351,6 +351,11 @@ function CameraPreviewTab() {
       const showLblBg = boxLayer?.showLabelBg !== false;
       const lblBgColor = boxLayer?.labelBgColor || '#000000';
       const fontPx = Math.max(9, Math.min(24, Math.round((boxLayer?.fontSize || 3) * 2.2 + 4)));
+      const padX = Math.max(0, (boxLayer?.labelPadX ?? 4) * scaleX);
+      const padY = Math.max(0, (boxLayer?.labelPadY ?? 2) * scaleY);
+      const offLblX = (boxLayer?.labelOffsetX ?? 0) * scaleX;
+      const offLblY = (boxLayer?.labelOffsetY ?? 0) * scaleY;
+      const matchBoxW = boxLayer?.labelWidthMode === 'match_box';
       const lineW = Math.max(1.5, Math.min(10, (boxLayer?.thickness || 4) / 2));
 
       if (showBbox) {
@@ -377,16 +382,28 @@ function CameraPreviewTab() {
             ctx.stroke();
           }
           if (showLbl) {
-            const text = `${box.label || 'face'} ${Math.round(box.score * 100)}%`;
+            const text = formatOsdLabel(boxLayer?.labelExpr, {
+              label: box.label || 'face',
+              score: box.score,
+              classId: box.id ?? 0,
+              idx: pkt.boxes.indexOf(box),
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h,
+            });
             ctx.font = `600 ${fontPx}px ui-monospace, SFMono-Regular, monospace`;
             const tw = ctx.measureText(text).width;
-            const ty = Math.max(fontPx + 3, y - 4);
+            const bgH = fontPx + padY * 2;
+            const bgW = matchBoxW ? Math.max(tw + padX * 2, w) : tw + padX * 2;
+            const lx = Math.max(0, x + offLblX);
+            const ly = Math.max(0, y - bgH - 4 + offLblY);
             if (showLblBg) {
               ctx.fillStyle = lblBgColor;
-              ctx.fillRect(x, ty - fontPx, tw + 8, fontPx + 4);
+              ctx.fillRect(lx, ly, bgW, bgH);
             }
             ctx.fillStyle = color;
-            ctx.fillText(text, x + (showLblBg ? 4 : 0), ty);
+            ctx.fillText(text, lx + padX, ly + padY + fontPx * 0.82);
           }
         }
       }

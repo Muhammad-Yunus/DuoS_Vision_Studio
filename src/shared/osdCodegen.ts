@@ -1,5 +1,5 @@
 import { OsdLayer, OsdRule } from './types.ts';
-import { getEffectiveOsdLayers, hexToYuv601 } from './osdDefaults.ts';
+import { compileOsdLabelExprToC, getEffectiveOsdLayers, hexToYuv601 } from './osdDefaults.ts';
 
 function cEsc(val: string): string {
   return String(val || '')
@@ -60,8 +60,14 @@ export function generateDirectYuvOsdC(
   const boxStyleRaw = boxLayer?.boxStyle || defaultBoxStyle;
   const boxStyleCode = boxStyleRaw === 'filled' ? 2 : boxStyleRaw === 'rect' ? 0 : 1;
   const boxShowLabel = boxLayer?.showLabel === false ? 0 : 1;
+  const boxLabelSnprintf = compileOsdLabelExprToC(boxLayer?.labelExpr);
   const boxShowLabelBg = boxLayer?.showLabelBg === false ? 0 : 1;
   const boxLabelBgYuv = hexToYuv601(boxLayer?.labelBgColor || '#000000');
+  const boxLabelOffsetX = Math.max(-500, Math.min(500, Math.round(Number(boxLayer?.labelOffsetX ?? 0))));
+  const boxLabelOffsetY = Math.max(-500, Math.min(500, Math.round(Number(boxLayer?.labelOffsetY ?? 0))));
+  const boxLabelPadX = Math.max(0, Math.min(100, Math.round(Number(boxLayer?.labelPadX ?? boxFontScale))));
+  const boxLabelPadY = Math.max(0, Math.min(100, Math.round(Number(boxLayer?.labelPadY ?? boxFontScale))));
+  const boxLabelMatchWidth = boxLayer?.labelWidthMode === 'match_box' ? 1 : 0;
 
   const kpColorYuv = hexToYuv601(kpLayer?.color || '#38BDF8');
   const kpRadius = Math.max(2, Math.min(20, Math.round(Number(kpLayer?.thickness ?? 4))));
@@ -69,12 +75,14 @@ export function generateDirectYuvOsdC(
   const ruleSnippets = (boxLayer?.rules ?? []).map((r) => {
     const ryuv = hexToYuv601(r.color || '#00FF88');
     const cond = buildRuleConditionC(r);
-    const applyBox = r.target === 'both' || r.target === 'box';
+    const applyBox = r.target === 'both' || r.target === 'box' || r.target === 'box_text_bg';
     const applyText = r.target === 'both' || r.target === 'text';
+    const applyBg = r.target === 'text_bg' || r.target === 'box_text_bg';
     return `    if (!matched && ${cond}) {
         matched = 1;
 ${applyBox ? `        box_c.y = ${ryuv.y}; box_c.u = ${ryuv.u}; box_c.v = ${ryuv.v};` : ''}
 ${applyText ? `        txt_c.y = ${ryuv.y}; txt_c.u = ${ryuv.u}; txt_c.v = ${ryuv.v};` : ''}
+${applyBg ? `        bg_c.y = ${ryuv.y}; bg_c.u = ${ryuv.u}; bg_c.v = ${ryuv.v};` : ''}
     }`;
   });
 
@@ -92,7 +100,9 @@ ${applyText ? `        txt_c.y = ${ryuv.y}; txt_c.u = ${ryuv.u}; txt_c.v = ${ryu
       const text = cEsc(l.text || l.name || 'DUOS');
       const showBg = l.showLabelBg === false ? 0 : 1;
       const bgYuv = hexToYuv601(l.labelBgColor || '#000000');
-      return `    { yuv_color_t c = {${yuv.y}, ${yuv.u}, ${yuv.v}}; yuv_color_t bg = {${bgYuv.y}, ${bgYuv.u}, ${bgYuv.v}}; osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, (${x1} * w) / 1920, (${y1} * h) / 1080, "${text}", ${fs}, c, ${showBg}, bg); }`;
+      const padX = Math.max(0, Math.min(100, Math.round(Number(l.labelPadX ?? fs))));
+      const padY = Math.max(0, Math.min(100, Math.round(Number(l.labelPadY ?? fs))));
+      return `    { yuv_color_t c = {${yuv.y}, ${yuv.u}, ${yuv.v}}; yuv_color_t bg = {${bgYuv.y}, ${bgYuv.u}, ${bgYuv.v}}; osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, (${x1} * w) / 1920, (${y1} * h) / 1080, "${text}", ${fs}, c, ${showBg}, bg, ${padX}, ${padY}, 0); }`;
     }
     if (l.type === 'rect') {
       return `    { yuv_color_t c = {${yuv.y}, ${yuv.u}, ${yuv.v}}; osd_draw_box_style(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, (${x1} * w) / 1920, (${y1} * h) / 1080, (${x1 + lw} * w) / 1920, (${y1 + lh} * h) / 1080, ${thick}, ${l.boxStyle === 'filled' ? 2 : l.boxStyle === 'brackets' ? 1 : 0}, c); }`;
@@ -308,6 +318,16 @@ static void osd_glyph_5x7(char ch, uint8_t out[7]) {
     static const uint8_t g_dash[7]  = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
     static const uint8_t g_slash[7] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
     static const uint8_t g_under[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
+    static const uint8_t g_lpar[7]  = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
+    static const uint8_t g_rpar[7]  = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
+    static const uint8_t g_lbrk[7]  = {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E};
+    static const uint8_t g_rbrk[7]  = {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E};
+    static const uint8_t g_comma[7] = {0x00,0x00,0x00,0x00,0x04,0x04,0x08};
+    static const uint8_t g_hash[7]  = {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A};
+    static const uint8_t g_eq[7]    = {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
+    static const uint8_t g_plus[7]  = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
+    static const uint8_t g_pipe[7]  = {0x04,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t g_star[7]  = {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00};
     static const uint8_t g_digits[10][7] = {
         {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* 0 */
         {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* 1 */
@@ -357,6 +377,16 @@ static void osd_glyph_5x7(char ch, uint8_t out[7]) {
     else if (ch == '-') src = g_dash;
     else if (ch == '/') src = g_slash;
     else if (ch == '_') src = g_under;
+    else if (ch == '(') src = g_lpar;
+    else if (ch == ')') src = g_rpar;
+    else if (ch == '[') src = g_lbrk;
+    else if (ch == ']') src = g_rbrk;
+    else if (ch == ',') src = g_comma;
+    else if (ch == '#') src = g_hash;
+    else if (ch == '=') src = g_eq;
+    else if (ch == '+') src = g_plus;
+    else if (ch == '|') src = g_pipe;
+    else if (ch == '*') src = g_star;
     memcpy(out, src, 7);
 }
 
@@ -364,21 +394,26 @@ static void osd_draw_text_yuv(
     uint8_t *y_buf, uint32_t y_stride,
     uint8_t *uv_buf, uint32_t uv_stride,
     int w, int h, int is_nv12, int x, int y, const char *str, int scale, yuv_color_t c,
-    int draw_bg, yuv_color_t bg
+    int draw_bg, yuv_color_t bg, int pad_x, int pad_y, int min_w
 ) {
     if (!str || !str[0]) return;
     if (scale < 1) scale = 1;
     if (scale > 10) scale = 10;
+    if (pad_x < 0) pad_x = 0;
+    if (pad_y < 0) pad_y = 0;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     int len = (int)strlen(str);
     if (draw_bg) {
-        int bg_w = len * 6 * scale + scale * 2;
-        int bg_h = 7 * scale + scale * 2;
+        int text_w = len * 6 * scale - scale;
+        if (text_w < 0) text_w = 0;
+        int bg_w = text_w + pad_x * 2;
+        if (min_w > bg_w) bg_w = min_w;
+        int bg_h = 7 * scale + pad_y * 2;
         osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x, y, x + bg_w, y + bg_h, bg);
     }
-    int cx = x + scale;
-    int cy = y + scale;
+    int cx = x + pad_x;
+    int cy = y + pad_y;
     for (int i = 0; i < len; i++) {
         uint8_t rows[7];
         osd_glyph_5x7(str[i], rows);
@@ -397,14 +432,16 @@ static void osd_draw_text_yuv(
     }
 }
 
-static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_color_t *out_txt) {
+static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_color_t *out_txt, yuv_color_t *out_bg) {
     yuv_color_t box_c = { ${boxColorYuv.y}, ${boxColorYuv.u}, ${boxColorYuv.v} };
     yuv_color_t txt_c = { ${boxColorYuv.y}, ${boxColorYuv.u}, ${boxColorYuv.v} };
+    yuv_color_t bg_c = { ${boxLabelBgYuv.y}, ${boxLabelBgYuv.u}, ${boxLabelBgYuv.v} };
     int matched = 0;
     (void)det; (void)matched;
 ${ruleSnippets.join('\n')}
     *out_box = box_c;
     *out_txt = txt_c;
+    *out_bg = bg_c;
 }
 
 static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
@@ -457,21 +494,22 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
 
     if (show_bbox) {
         for (int i = 0; i < count; i++) {
-            yuv_color_t box_c, txt_c;
-            osd_eval_rules(&local_rects[i], &box_c, &txt_c);
+            yuv_color_t box_c, txt_c, lbl_bg;
+            osd_eval_rules(&local_rects[i], &box_c, &txt_c, &lbl_bg);
             osd_draw_box_style(
                 y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12,
                 local_rects[i].x1, local_rects[i].y1, local_rects[i].x2, local_rects[i].y2,
                 ${boxThick}, ${boxStyleCode}, box_c
             );
             if (show_labels && ${boxShowLabel}) {
-                char lbuf[48];
-                snprintf(lbuf, sizeof(lbuf), "%s %d%%", local_rects[i].label[0] ? local_rects[i].label : "obj",
-                         (int)(local_rects[i].score * 100.0f));
-                int ty = local_rects[i].y1 - (9 * ${boxFontScale} + 4);
+                char lbuf[96];
+                ${boxLabelSnprintf}
+                int tx = local_rects[i].x1 + ${boxLabelOffsetX};
+                int lbl_h = 7 * ${boxFontScale} + ${boxLabelPadY * 2};
+                int ty = local_rects[i].y1 - lbl_h - 4 + ${boxLabelOffsetY};
                 if (ty < 4) ty = local_rects[i].y1 + 6;
-                yuv_color_t lbl_bg = { ${boxLabelBgYuv.y}, ${boxLabelBgYuv.u}, ${boxLabelBgYuv.v} };
-                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, local_rects[i].x1, ty, lbuf, ${boxFontScale}, txt_c, ${boxShowLabelBg}, lbl_bg);
+                int min_w = ${boxLabelMatchWidth} ? (local_rects[i].x2 - local_rects[i].x1) : 0;
+                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, ${boxFontScale}, txt_c, ${boxShowLabelBg}, lbl_bg, ${boxLabelPadX}, ${boxLabelPadY}, min_w);
             }
 ${
   kpLayer
@@ -494,7 +532,7 @@ ${staticDrawCalls.join('\n')}
         snprintf(hbuf, sizeof(hbuf), "FPS:%d DET:%d INF:%dms", (int)g_measured_fps, count, (int)g_last_infer_ms);
         yuv_color_t hc = { 235, 128, 128 };
         yuv_color_t hbg = { 16, 128, 128 };
-        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, 16, 16, hbuf, 2, hc, 1, hbg);
+        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, 16, 16, hbuf, 2, hc, 1, hbg, 2, 2, 0);
     }
 
     if (!g_osd_nv21_ok_logged) {

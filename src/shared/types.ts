@@ -411,7 +411,7 @@ export type OsdLayerType = 'boxes' | 'keypoints' | 'text' | 'rect' | 'circle' | 
 export type OsdBoxStyle = 'rect' | 'brackets' | 'filled';
 export type OsdRuleField = 'label' | 'score' | 'w' | 'h' | 'x' | 'y';
 export type OsdRuleOp = '=' | '!=' | '>' | '<' | '>=' | '<=' | 'contains';
-export type OsdRuleTarget = 'both' | 'box' | 'text';
+export type OsdRuleTarget = 'both' | 'box' | 'text' | 'text_bg' | 'box_text_bg';
 
 export interface OsdRule {
   id: string;
@@ -432,8 +432,14 @@ export interface OsdLayer {
   fontSize: number; // 1..10 integer scale
   boxStyle?: OsdBoxStyle;
   showLabel?: boolean;
+  labelExpr?: string; // e.g. "{label} {score_pct}%"
   showLabelBg?: boolean;
   labelBgColor?: string;
+  labelOffsetX?: number; // px offset relative to detected box x1 (-500..500)
+  labelOffsetY?: number; // px offset relative to default label y (-500..500)
+  labelWidthMode?: 'fit' | 'match_box'; // fit text width or min = detected box width
+  labelPadX?: number; // horizontal label padding in px (0..100)
+  labelPadY?: number; // vertical label padding in px (0..100)
   text?: string;
   x?: number; // normalized 0..1000 or canvas pixel coordinates in 1920x1080 space
   y?: number;
