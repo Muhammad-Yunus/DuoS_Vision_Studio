@@ -23,3 +23,6 @@ data/duos_studio.db-wal
 projects/*/calib_images/
 projects/*/mlir_work/
 projects/*/models/
+
+# Local-only Studio project (not shared)
+projects/face-detection/
