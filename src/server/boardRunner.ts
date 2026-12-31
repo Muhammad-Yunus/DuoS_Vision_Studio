@@ -178,7 +178,9 @@ static int process_packet(mqtt_client_t *c, uint8_t type_flags, const uint8_t *b
                     if (strcmp(c->subs[s], filter) == 0) { exists = 1; break; }
                 }
                 if (!exists && c->sub_count < MAX_SUBS) {
-                    strncpy(c->subs[c->sub_count++], filter, TOPIC_MAX - 1);
+                    memcpy(c->subs[c->sub_count], filter, tlen);
+                    c->subs[c->sub_count][tlen] = '\\0';
+                    c->sub_count++;
                 }
             }
             pos += tlen + 1; /* skip requested QoS */

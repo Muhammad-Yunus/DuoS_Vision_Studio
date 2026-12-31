@@ -1686,26 +1686,45 @@ export async function installBoardRunnerAndMqtt(
     ];
 
     push('INFO', `Uploading runner & MQTT broker to ${sshUser}@${target.ip}...`);
+    const mkCmd =
+      'mkdir -p /mnt/data/duos_runner /etc/init.d && ' +
+      'killall -TERM duos_mqttd.elf 2>/dev/null || true; ' +
+      'i=0; while [ "$i" -lt 15 ]; do ' +
+        'P=$(pidof duos_mqttd.elf 2>/dev/null || true); [ -z "$P" ] && break; ' +
+        'if sleep 0.1 2>/dev/null; then i=$((i+1)); else sleep 1; i=$((i+10)); fi; ' +
+      'done; ' +
+      'killall -KILL duos_mqttd.elf 2>/dev/null || true';
     const mkCode = await runSpawned(
       'ssh',
-      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, 'mkdir -p /mnt/data/duos_runner /etc/init.d'],
+      [...sshOpts, '-p', String(target.port), `${sshUser}@${target.ip}`, mkCmd],
       tmpDir,
       push,
       15_000
     );
     if (mkCode !== 0) {
-      return { ok: false, error: `SSH mkdir failed (exit ${mkCode}).`, logs };
+      return { ok: false, error: `SSH mkdir/stop mqttd failed (exit ${mkCode}).`, logs };
+    }
+
+    const scpMqtt = await runSpawned(
+      'scp',
+      [...sshOpts, '-P', String(target.port), outElf, `${sshUser}@${target.ip}:/mnt/data/duos_runner/duos_mqttd.elf.new`],
+      tmpDir,
+      push,
+      30_000
+    );
+    if (scpMqtt !== 0) {
+      return { ok: false, error: `SCP duos_mqttd.elf upload failed (exit ${scpMqtt}).`, logs };
     }
 
     const scpRunner = await runSpawned(
       'scp',
-      [...sshOpts, '-P', String(target.port), outElf, runnerSh, `${sshUser}@${target.ip}:/mnt/data/duos_runner/`],
+      [...sshOpts, '-P', String(target.port), runnerSh, `${sshUser}@${target.ip}:/mnt/data/duos_runner/runner.sh.new`],
       tmpDir,
       push,
       30_000
     );
     if (scpRunner !== 0) {
-      return { ok: false, error: `SCP runner upload failed (exit ${scpRunner}).`, logs };
+      return { ok: false, error: `SCP runner.sh upload failed (exit ${scpRunner}).`, logs };
     }
 
     const scpInit = await runSpawned(
@@ -1720,9 +1739,10 @@ export async function installBoardRunnerAndMqtt(
     }
 
     const startCmd =
+      'mv -f /mnt/data/duos_runner/duos_mqttd.elf.new /mnt/data/duos_runner/duos_mqttd.elf && ' +
+      'mv -f /mnt/data/duos_runner/runner.sh.new /mnt/data/duos_runner/runner.sh && ' +
       'chmod +x /mnt/data/duos_runner/duos_mqttd.elf /mnt/data/duos_runner/runner.sh && ' +
       '(chmod +x /etc/init.d/S99duos_runner 2>/dev/null || true) && ' +
-      '/mnt/data/duos_runner/runner.sh mqtt-stop >/dev/null 2>&1 || true; ' +
       '/mnt/data/duos_runner/runner.sh mqtt-start && /mnt/data/duos_runner/runner.sh status';
     const actCode = await runSpawned(
       'ssh',
