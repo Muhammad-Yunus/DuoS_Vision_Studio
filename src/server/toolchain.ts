@@ -2121,3 +2121,154 @@ export async function listRemoteBoardModels(
     };
   }
 }
+
+export interface RemoteDirEntry {
+  name: string;
+  path: string;
+  type: 'dir' | 'file';
+  sizeBytes: number;
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export async function listRemoteBoardDir(
+  rawBoardIp: string,
+  rawDir: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  currentPath: string;
+  parentPath: string | null;
+  entries: RemoteDirEntry[];
+  fallbackNote?: string;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, currentPath: '/', parentPath: null, entries: [], error: target.error };
+  }
+
+  let requested = String(rawDir || '/mnt/data/models').trim();
+  if (!requested || requested.includes('\0') || /[\r\n]/.test(requested)) {
+    return {
+      ok: false,
+      currentPath: '/mnt/data/models',
+      parentPath: '/mnt/data',
+      entries: [],
+      error: 'Invalid remote directory path.',
+    };
+  }
+  if (!requested.startsWith('/')) {
+    requested = `/mnt/data/models`;
+  }
+  requested = path.posix.normalize(requested);
+  if (requested.length > 1 && requested.endsWith('/')) {
+    requested = requested.slice(0, -1);
+  }
+
+  const quotedReq = shellSingleQuote(requested);
+  const remoteCmd = [
+    `REQ=${quotedReq}`,
+    'CUR="$REQ"',
+    'FALLBACK=""',
+    'if [ ! -d "$CUR" ]; then',
+    '  TRY="$CUR"',
+    '  while [ "$TRY" != "/" ] && [ ! -d "$TRY" ]; do TRY=$(dirname "$TRY"); done',
+    '  [ -d "$TRY" ] || TRY="/"',
+    '  FALLBACK="Directory $REQ does not exist on board; showing $TRY"',
+    '  CUR="$TRY"',
+    'fi',
+    'printf "__DUOS_CUR__\\t%s\\n" "$CUR"',
+    '[ -n "$FALLBACK" ] && printf "__DUOS_NOTE__\\t%s\\n" "$FALLBACK"',
+    'for entry in "$CUR"/* "$CUR"/.[!.]*; do',
+    '  [ -e "$entry" ] || continue',
+    '  base=$(basename "$entry")',
+    '  if [ -d "$entry" ]; then',
+    '    printf "D\\t%s\\t0\\n" "$base"',
+    '  elif [ -f "$entry" ]; then',
+    '    case "$base" in',
+    '      *.cvimodel|*.CVIMODEL)',
+    '        sz=$(wc -c < "$entry" 2>/dev/null || echo 0)',
+    '        printf "F\\t%s\\t%s\\n" "$base" "$sz"',
+    '        ;;',
+    '    esac',
+    '  fi',
+    'done',
+  ].join('; ');
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'ServerAliveInterval=3',
+        '-o', 'ServerAliveCountMax=2',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 10_000, maxBuffer: 1024 * 1024 }
+    );
+
+    let currentPath = requested;
+    let fallbackNote: string | undefined;
+    const dirs: RemoteDirEntry[] = [];
+    const files: RemoteDirEntry[] = [];
+
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line.startsWith('__DUOS_CUR__\t')) {
+        currentPath = path.posix.normalize(line.slice('__DUOS_CUR__\t'.length).trim() || '/');
+        continue;
+      }
+      if (line.startsWith('__DUOS_NOTE__\t')) {
+        fallbackNote = line.slice('__DUOS_NOTE__\t'.length).trim();
+        continue;
+      }
+      const parts = line.split('\t');
+      if (parts.length < 3) continue;
+      const [kind, rawName, rawSize] = parts;
+      const name = rawName.trim();
+      if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+      const fullPath = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+      if (kind === 'D') {
+        dirs.push({ name, path: fullPath, type: 'dir', sizeBytes: 0 });
+      } else if (kind === 'F' && name.toLowerCase().endsWith('.cvimodel')) {
+        files.push({
+          name,
+          path: fullPath,
+          type: 'file',
+          sizeBytes: Math.max(0, Number(rawSize) || 0),
+        });
+      }
+    }
+
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    files.sort((a, b) => a.name.localeCompare(b.name));
+    const parentPath = currentPath === '/' ? null : path.posix.dirname(currentPath);
+
+    return {
+      ok: true,
+      currentPath,
+      parentPath,
+      entries: [...dirs, ...files],
+      fallbackNote,
+    };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return {
+      ok: false,
+      currentPath: requested,
+      parentPath: requested === '/' ? null : path.posix.dirname(requested),
+      entries: [],
+      error: (e.stderr || e.message || 'Failed to browse remote board directory').trim(),
+    };
+  }
+}
+

@@ -47,6 +47,7 @@ import {
   getCachedToolchains,
   installBoardRunnerAndMqtt,
   installSshKeyToBoard,
+  listRemoteBoardDir,
   listRemoteBoardModels,
   probeRtspEndpoint,
   runProjectBuild,
@@ -766,6 +767,24 @@ async function startServer() {
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ ok: false, models: [], error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/browse', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, dir } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        dir?: string;
+      };
+      const result = await listRemoteBoardDir(String(boardIp || ''), String(dir || '/mnt/data/models'), {
+        sshUser,
+        sshPort,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, currentPath: '/', parentPath: null, entries: [], error: (err as Error).message });
     }
   });
 

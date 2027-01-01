@@ -335,7 +335,7 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       { id: 'tensor_out', label: 'Out', direction: 'output', busType: 'TPU_TENSOR', transferHint: 'DMA_PULL' },
     ],
     defaultConfig: {
-      modelPath: '/mnt/data/models/yolov8n_int8.cvimodel',
+      modelPath: '',
       quantization: 'INT8',
       inputSize: '640x640',
       // TDL post-process template. Must match the model architecture, else
@@ -367,7 +367,7 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       { id: 'boxes_out', label: 'Boxes Out', direction: 'output', busType: 'BBOX_DATA' },
     ],
     defaultConfig: {
-      modelPath: '/mnt/data/models/yolov8s_cv181x.cvimodel',
+      modelPath: '',
       quantization: 'INT8',
       inputSize: '640x640',
       confidence: 0.65,
@@ -396,7 +396,7 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       { id: 'target_out', label: 'Target Data', direction: 'output', busType: 'IPC_MSG', transferHint: 'IPC_QUEUE' },
     ],
     defaultConfig: {
-      modelPath: '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel',
+      modelPath: '',
       quantization: 'INT8',
       inputSize: '768x432',
       confidence: 0.5,

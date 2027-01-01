@@ -16,7 +16,14 @@ import {
   ViewMode,
 } from '../shared/types.ts';
 import { DEFAULT_PRESET, STUDIO_PRESETS } from '../shared/presets.ts';
-import { calculateIonBudget, computePinAllocations, resolveTransferMode, runDrc } from '../shared/drc.ts';
+import {
+  calculateIonBudget,
+  checkEdgeConnection,
+  computePinAllocations,
+  DrcContext,
+  resolveTransferMode,
+  runDrc,
+} from '../shared/drc.ts';
 import { createNodeFromTemplate, estimateNodeIonMb } from '../shared/nodeCatalog.ts';
 import { generateProjectFiles } from '../shared/codegen.ts';
 
@@ -209,6 +216,7 @@ interface StudioState {
     error?: string;
   }>;
   fetchRemoteModels: () => Promise<void>;
+  registerRemoteModel: (entry: { name: string; sizeBytes: number; path: string }) => void;
   updateBoardSettings: (patch: Partial<Pick<ProjectMetadata, 'boardIp' | 'sshUser' | 'sshPort' | 'baudRate'>>) => void;
   uploadModelBinary: (file: File, inputSize: string, quantization: string) => Promise<{ ok: boolean; models?: ProjectBundle['models']; ptConvert?: { ok: boolean; outputFile?: string; error?: string }; error?: string }>;
   setModels: (models: ProjectBundle['models']) => void;
@@ -217,7 +225,11 @@ interface StudioState {
 
 const initialNodes = DEFAULT_PRESET.nodes.map((n) => ({ ...n, data: { ...n.data } }));
 const initialEdges = DEFAULT_PRESET.edges.map((e) => ({ ...e, data: { ...e.data } }));
-const initialDrc = runDrc(initialNodes, initialEdges);
+const initialDrc = runDrc(initialNodes, initialEdges, {
+  models: [],
+  remoteModels: [],
+  remoteModelsStatus: 'idle',
+});
 const decoratedInitialEdges = initialEdges.map((e) => {
   const st = initialDrc.edgeStatusMap[e.id];
   return {
@@ -256,7 +268,8 @@ function recomputeGraphState(
   nodes: StudioNode[],
   edges: StudioEdge[],
   projectName: string,
-  manualContext?: { prevFiles: Record<string, string>; manualFiles: Record<string, boolean> }
+  manualContext?: { prevFiles: Record<string, string>; manualFiles: Record<string, boolean> },
+  drcContext?: DrcContext
 ) {
   const nextNodes = nodes.map((n) => ({
     ...n,
@@ -265,7 +278,7 @@ function recomputeGraphState(
       ionMb: estimateNodeIonMb(n).mb,
     },
   }));
-  const drc = runDrc(nextNodes, edges);
+  const drc = runDrc(nextNodes, edges, drcContext);
   const nextEdges = edges.map((e) => {
     const st = drc.edgeStatusMap[e.id];
     return {
@@ -459,10 +472,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (skipRegen) {
         return { nodes, edges };
       }
-      const res = recomputeGraphState(nodes, edges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        nodes,
+        edges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -485,10 +501,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             }
           : n
       );
-      const res = recomputeGraphState(nextNodes, s.edges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        nextNodes,
+        s.edges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -505,10 +524,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       const nextNodes = s.nodes.map((n) =>
         n.id === nodeId ? { ...n, data: { ...n.data, instanceName: trimmed } } : n
       );
-      const res = recomputeGraphState(nextNodes, s.edges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        nextNodes,
+        s.edges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -554,10 +576,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     };
     const node = createNodeFromTemplate(typeId, instanceName, pos);
     const nextNodes = [...s.nodes, node];
-    const res = recomputeGraphState(nextNodes, s.edges, s.project.name, {
-      prevFiles: s.files,
-      manualFiles: s.manualFiles,
-    });
+    const res = recomputeGraphState(
+      nextNodes,
+      s.edges,
+      s.project.name,
+      { prevFiles: s.files, manualFiles: s.manualFiles },
+      { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+    );
     set({
       ...res,
       historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -578,10 +603,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     set((s) => {
       const nextNodes = s.nodes.filter((n) => n.id !== nodeId);
       const nextEdges = s.edges.filter((e) => e.source !== nodeId && e.target !== nodeId);
-      const res = recomputeGraphState(nextNodes, nextEdges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        nextNodes,
+        nextEdges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -594,29 +622,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   connectPorts: (source, sourceHandle, target, targetHandle) => {
     const s = get();
-    if (source === target) {
-      return { ok: false, reason: 'Cannot connect a node to itself.' };
+    const check = checkEdgeConnection(s.nodes, s.edges, source, sourceHandle, target, targetHandle);
+    if (!check.ok) {
+      if (check.reason && check.code !== 'DRC_DUPLICATE') {
+        set({
+          consoleLogs: [
+            ...s.consoleLogs.slice(-399),
+            makeConsole('build', 'WARN', `Blocked wire: ${check.reason}`),
+          ],
+        });
+      }
+      return { ok: false, reason: check.reason };
     }
-    const srcNode = s.nodes.find((n) => n.id === source);
-    const dstNode = s.nodes.find((n) => n.id === target);
-    if (!srcNode || !dstNode) {
-      return { ok: false, reason: 'Invalid endpoint node.' };
-    }
-    const srcPort = srcNode.data.outputs.find((p) => p.id === sourceHandle);
-    const dstPort = dstNode.data.inputs.find((p) => p.id === targetHandle);
-    if (!srcPort || !dstPort) {
-      return { ok: false, reason: 'Select an output pin and an input pin.' };
-    }
-    const duplicate = s.edges.some(
-      (e) =>
-        e.source === source &&
-        e.sourceHandle === sourceHandle &&
-        e.target === target &&
-        e.targetHandle === targetHandle
-    );
-    if (duplicate) {
-      return { ok: false, reason: 'Connection already exists.' };
-    }
+    const srcNode = s.nodes.find((n) => n.id === source)!;
+    const dstNode = s.nodes.find((n) => n.id === target)!;
+    const srcPort = srcNode.data.outputs.find((p) => p.id === sourceHandle)!;
+    const dstPort = dstNode.data.inputs.find((p) => p.id === targetHandle)!;
 
     const transferMode = resolveTransferMode(srcNode, sourceHandle, dstNode, srcPort.busType);
     const newEdge: StudioEdge = {
@@ -633,10 +654,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       },
     };
     const nextEdges = [...s.edges, newEdge];
-    const res = recomputeGraphState(s.nodes, nextEdges, s.project.name, {
-      prevFiles: s.files,
-      manualFiles: s.manualFiles,
-    });
+    const res = recomputeGraphState(
+      s.nodes,
+      nextEdges,
+      s.project.name,
+      { prevFiles: s.files, manualFiles: s.manualFiles },
+      { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+    );
     const edgeErr = res.drcIssues.find((i) => i.edgeId === newEdge.id && i.severity === 'error');
     set({
       ...res,
@@ -660,10 +684,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   deleteEdge: (edgeId) =>
     set((s) => {
       const nextEdges = s.edges.filter((e) => e.id !== edgeId);
-      const res = recomputeGraphState(s.nodes, nextEdges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        s.nodes,
+        nextEdges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -677,10 +704,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (s.historyPast.length === 0) return s;
       const prev = s.historyPast[s.historyPast.length - 1];
       const nextPast = s.historyPast.slice(0, -1);
-      const res = recomputeGraphState(prev.nodes, prev.edges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        prev.nodes,
+        prev.edges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: nextPast,
@@ -695,10 +725,13 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (s.historyFuture.length === 0) return s;
       const next = s.historyFuture[0];
       const nextFuture = s.historyFuture.slice(1);
-      const res = recomputeGraphState(next.nodes, next.edges, s.project.name, {
-        prevFiles: s.files,
-        manualFiles: s.manualFiles,
-      });
+      const res = recomputeGraphState(
+        next.nodes,
+        next.edges,
+        s.project.name,
+        { prevFiles: s.files, manualFiles: s.manualFiles },
+        { models: s.models, remoteModels: s.remoteModels, remoteModelsStatus: s.remoteModelsStatus }
+      );
       return {
         ...res,
         historyPast: pushPast(s.historyPast, s.nodes, s.edges),
@@ -729,7 +762,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       data: { ...n.data, config: { ...n.data.config } },
     }));
     const edges = preset.edges.map((e) => ({ ...e, data: { ...e.data } }));
-    const res = recomputeGraphState(nodes, edges, preset.name);
+    const res = recomputeGraphState(nodes, edges, preset.name, undefined, {
+      models: s.models,
+      remoteModels: s.remoteModels,
+      remoteModelsStatus: s.remoteModelsStatus,
+    });
     set({
       ...res,
       manualFiles: {},
@@ -753,7 +790,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   hydrateProject: (bundle) => {
-    const res = recomputeGraphState(bundle.graph.nodes, bundle.graph.edges, bundle.project.name);
+    const cur = get();
+    const res = recomputeGraphState(bundle.graph.nodes, bundle.graph.edges, bundle.project.name, undefined, {
+      models: bundle.models ?? [],
+      remoteModels: cur.remoteModels,
+      remoteModelsStatus: cur.remoteModelsStatus,
+    });
     set((s) => ({
       ...res,
       project: bundle.project,
@@ -1367,10 +1409,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         });
         return;
       }
-      set({
-        remoteModels: Array.isArray(data.models) ? data.models : [],
-        remoteModelsStatus: 'ok',
-        remoteModelsError: null,
+      const nextRemote = Array.isArray(data.models) ? data.models : [];
+      set((prev) => {
+        const mergedMap = new Map(prev.remoteModels.filter((m) => !m.path.startsWith('/mnt/data/models/')).map((m) => [m.path, m]));
+        for (const m of nextRemote) mergedMap.set(m.path, m);
+        const mergedRemote = Array.from(mergedMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+        const drc = runDrc(prev.nodes, prev.edges, {
+          models: prev.models,
+          remoteModels: mergedRemote,
+          remoteModelsStatus: 'ok',
+        });
+        return {
+          remoteModels: mergedRemote,
+          remoteModelsStatus: 'ok',
+          remoteModelsError: null,
+          drcIssues: drc.issues,
+          ionBudget: drc.ion,
+          pinAllocations: drc.pinAllocations,
+        };
       });
     } catch (err) {
       set({
@@ -1380,14 +1436,52 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
+  registerRemoteModel: (entry) =>
+    set((prev) => {
+      const mergedMap = new Map(prev.remoteModels.map((m) => [m.path, m]));
+      mergedMap.set(entry.path, entry);
+      const mergedRemote = Array.from(mergedMap.values()).sort((a, b) => a.path.localeCompare(b.path));
+      const drc = runDrc(prev.nodes, prev.edges, {
+        models: prev.models,
+        remoteModels: mergedRemote,
+        remoteModelsStatus: 'ok',
+      });
+      return {
+        remoteModels: mergedRemote,
+        remoteModelsStatus: 'ok',
+        remoteModelsError: null,
+        drcIssues: drc.issues,
+        ionBudget: drc.ion,
+        pinAllocations: drc.pinAllocations,
+      };
+    }),
+
   updateBoardSettings: (patch) =>
     set((s) => {
       const targetChanged =
         (patch.boardIp !== undefined && patch.boardIp !== s.project.boardIp) ||
         (patch.sshUser !== undefined && patch.sshUser !== s.project.sshUser) ||
         (patch.sshPort !== undefined && patch.sshPort !== s.project.sshPort);
+      const nextRemote = targetChanged ? [] : s.remoteModels;
+      const nextRemoteStatus = targetChanged ? ('idle' as const) : s.remoteModelsStatus;
+      const drc = targetChanged
+        ? runDrc(s.nodes, s.edges, {
+            models: s.models,
+            remoteModels: nextRemote,
+            remoteModelsStatus: nextRemoteStatus,
+          })
+        : null;
       return {
         project: { ...s.project, ...patch },
+        remoteModels: nextRemote,
+        remoteModelsStatus: nextRemoteStatus,
+        ...(drc
+          ? {
+              drcIssues: drc.issues,
+              ionBudget: drc.ion,
+              pinAllocations: drc.pinAllocations,
+            }
+          : {}),
         boardStatus: targetChanged
           ? {
               ...s.boardStatus,
@@ -1431,13 +1525,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (!resp.ok || !data.models) {
         throw new Error(data.error || 'Model upload failed');
       }
-      set((prev) => ({
-        models: data.models!,
-        consoleLogs: [
-          ...prev.consoleLogs.slice(-399),
-          makeConsole('build', 'OK', `Uploaded real model ${file.name} (${file.size} bytes) to ./projects/${prev.project.slug}/models/`),
-        ],
-      }));
+      set((prev) => {
+        const drc = runDrc(prev.nodes, prev.edges, {
+          models: data.models!,
+          remoteModels: prev.remoteModels,
+          remoteModelsStatus: prev.remoteModelsStatus,
+        });
+        return {
+          models: data.models!,
+          drcIssues: drc.issues,
+          ionBudget: drc.ion,
+          pinAllocations: drc.pinAllocations,
+          consoleLogs: [
+            ...prev.consoleLogs.slice(-399),
+            makeConsole('build', 'OK', `Uploaded real model ${file.name} (${file.size} bytes) to ./projects/${prev.project.slug}/models/`),
+          ],
+        };
+      });
       return { ok: true, models: data.models!, ptConvert: data.ptConvert };
     } catch (err) {
       const msg = (err as Error).message;
@@ -1451,7 +1555,20 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }
   },
 
-  setModels: (models) => set({ models }),
+  setModels: (models) =>
+    set((prev) => {
+      const drc = runDrc(prev.nodes, prev.edges, {
+        models,
+        remoteModels: prev.remoteModels,
+        remoteModelsStatus: prev.remoteModelsStatus,
+      });
+      return {
+        models,
+        drcIssues: drc.issues,
+        ionBudget: drc.ion,
+        pinAllocations: drc.pinAllocations,
+      };
+    }),
 
   deleteModel: async (name) => {
     const s = get();
@@ -1467,13 +1584,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       if (!resp.ok || !data.models) {
         throw new Error(data.error || 'Delete failed');
       }
-      set((prev) => ({
-        models: data.models!,
-        consoleLogs: [
-          ...prev.consoleLogs.slice(-399),
-          makeConsole('build', 'INFO', `Deleted model ${name} from ./projects/${prev.project.slug}/models/`),
-        ],
-      }));
+      set((prev) => {
+        const drc = runDrc(prev.nodes, prev.edges, {
+          models: data.models!,
+          remoteModels: prev.remoteModels,
+          remoteModelsStatus: prev.remoteModelsStatus,
+        });
+        return {
+          models: data.models!,
+          drcIssues: drc.issues,
+          ionBudget: drc.ion,
+          pinAllocations: drc.pinAllocations,
+          consoleLogs: [
+            ...prev.consoleLogs.slice(-399),
+            makeConsole('build', 'INFO', `Deleted model ${name} from ./projects/${prev.project.slug}/models/`),
+          ],
+        };
+      });
       return { ok: true };
     } catch (err) {
       return { ok: false, error: (err as Error).message };

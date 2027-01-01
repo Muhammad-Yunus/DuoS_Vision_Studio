@@ -3,6 +3,7 @@ import {
   IonBreakdownItem,
   IonBudget,
   PinAllocation,
+  ProjectBundle,
   SignalBusType,
   StudioEdge,
   StudioNode,
@@ -10,6 +11,12 @@ import {
 } from './types.ts';
 import { estimateNodeIonMb } from './nodeCatalog.ts';
 import { PIN_BY_ID } from './pinout.ts';
+
+export interface DrcContext {
+  models?: ProjectBundle['models'];
+  remoteModels?: Array<{ name: string; sizeBytes: number; path: string }>;
+  remoteModelsStatus?: 'idle' | 'loading' | 'ok' | 'error';
+}
 
 export const SG2000_ION_TOTAL_MB = 256;
 
@@ -119,7 +126,226 @@ const VIDEO_PIPELINE_TYPES = new Set([
   'rtsp_server',
 ]);
 
-export function runDrc(nodes: StudioNode[], edges: StudioEdge[]): {
+const AI_DETECTOR_TYPES = new Set([
+  'tpu_model',
+  'yolov8_detector',
+  'scrfd_detector',
+]);
+
+export function parseResPair(value: unknown): { w: number; h: number; label: string } | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const m = trimmed.match(/^(\d+)\s*[x×X]\s*(\d+)$/);
+  if (m) {
+    const w = Number(m[1]);
+    const h = Number(m[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return { w, h, label: `${w}x${h}` };
+    }
+    return null;
+  }
+  // Support NCHW string e.g. "1,3,416,416"
+  const nchw = trimmed.match(/^\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)$/);
+  if (nchw) {
+    const h = Number(nchw[1]);
+    const w = Number(nchw[2]);
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+      return { w, h, label: `${w}x${h}` };
+    }
+  }
+  return null;
+}
+
+function getInterconnectRoleError(
+  src: StudioNode,
+  sourceHandle: string,
+  dst: StudioNode,
+  targetHandle: string
+): { code: string; message: string } | null {
+  // VPSS channel role checks
+  if (src.data.typeId === 'vpss_proc') {
+    if (sourceHandle === 'chn0_rgb' && dst.data.typeId === 'osd_overlay') {
+      return {
+        code: 'DRC_CHANNEL_MISMATCH',
+        message: `${src.data.instanceName}.chn0_rgb (AI RGB tensor) cannot drive ${dst.data.instanceName} (expects NV21 video from chn1_nv21).`,
+      };
+    }
+    if (sourceHandle === 'chn1_nv21' && AI_DETECTOR_TYPES.has(dst.data.typeId)) {
+      return {
+        code: 'DRC_CHANNEL_MISMATCH',
+        message: `${src.data.instanceName}.chn1_nv21 (NV21 video) cannot drive ${dst.data.instanceName} (expects RGB tensor from chn0_rgb).`,
+      };
+    }
+  }
+
+  // BITSTREAM stage disambiguation: OSD outputs uncompressed NV21/RGN frame, VENC outputs encoded H.264/H.265/MJPEG
+  if (src.data.typeId === 'osd_overlay' && dst.data.typeId === 'rtsp_server') {
+    return {
+      code: 'DRC_STREAM_ORDER',
+      message: `${src.data.instanceName} outputs raw RGN/NV21 video and cannot bypass VENC straight into ${dst.data.instanceName} (RTSP requires encoded H.264/H.265/MJPEG bitstream).`,
+    };
+  }
+  if (src.data.typeId === 'venc_enc' && dst.data.typeId === 'venc_enc') {
+    return {
+      code: 'DRC_STREAM_ORDER',
+      message: `${src.data.instanceName} outputs encoded bitstream and cannot feed another encoder (${dst.data.instanceName}). Wire to RTSP Server instead.`,
+    };
+  }
+  if (src.data.typeId === 'osd_overlay' && dst.data.typeId !== 'venc_enc' && sourceHandle === 'video_out') {
+    return {
+      code: 'DRC_STREAM_ORDER',
+      message: `${src.data.instanceName}.${sourceHandle} must connect to a VENC encoder input.`,
+    };
+  }
+  if (src.data.typeId === 'venc_enc' && dst.data.typeId !== 'rtsp_server' && sourceHandle === 'h264_out') {
+    return {
+      code: 'DRC_STREAM_ORDER',
+      message: `${src.data.instanceName}.${sourceHandle} must connect to an RTSP Server stream input.`,
+    };
+  }
+
+  // BBOX_DATA ordering: avoid chaining object_tracker -> object_tracker
+  if (src.data.typeId === 'object_tracker' && dst.data.typeId === 'object_tracker') {
+    return {
+      code: 'DRC_BBOX_ORDER',
+      message: `Redundant tracker chain: ${src.data.instanceName} should wire its tracked boxes to OSD Overlay, not another tracker.`,
+    };
+  }
+
+  // IPC_MSG strict routing:
+  // - Big Core producers -> mailbox_ipc.ipc_in ONLY
+  // - mailbox_ipc.ipc_out -> freertos_task.cmd_in or mcu8051_loop.cmd_in ONLY
+  if (src.data.typeId === 'mailbox_ipc' && sourceHandle === 'ipc_out') {
+    if (dst.data.typeId !== 'freertos_task' && dst.data.typeId !== 'mcu8051_loop') {
+      return {
+        code: 'DRC_IPC_ROUTING',
+        message: `${src.data.instanceName} (CMDQU mailbox bridge) must target a FreeRTOS task (Little Core) or 8051 MCU loop, not ${dst.data.instanceName}.`,
+      };
+    }
+  }
+  if (src.data.domain === 'big_core' && src.data.outputs.find((p) => p.id === sourceHandle)?.busType === 'IPC_MSG') {
+    if (dst.data.typeId !== 'mailbox_ipc' || targetHandle !== 'ipc_in') {
+      return {
+        code: 'DRC_IPC_ROUTING',
+        message: `${src.data.instanceName} (Big Core IPC event) must route through a Mailbox IPC Bridge (ipc_in) before crossing cores.`,
+      };
+    }
+  }
+
+  // IRQ routing: 8051 receives IRQ from GPIO or FreeRTOS Little Core
+  if (dst.data.typeId === 'mcu8051_loop' && targetHandle === 'irq_in') {
+    if (src.data.typeId !== 'gpio_pin' && src.data.typeId !== 'freertos_task') {
+      return {
+        code: 'DRC_IRQ_ROUTING',
+        message: `${dst.data.instanceName}.irq_in only accepts IRQ triggers from a GPIO pin or FreeRTOS task.`,
+      };
+    }
+  }
+
+  return null;
+}
+
+function createsCycle(
+  edges: StudioEdge[],
+  source: string,
+  target: string
+): boolean {
+  const visited = new Set<string>();
+  const stack = [target];
+  while (stack.length > 0) {
+    const curr = stack.pop()!;
+    if (curr === source) return true;
+    if (visited.has(curr)) continue;
+    visited.add(curr);
+    for (const e of edges) {
+      if (e.source === curr && !visited.has(e.target)) {
+        stack.push(e.target);
+      }
+    }
+  }
+  return false;
+}
+
+export function checkEdgeConnection(
+  nodes: StudioNode[],
+  edges: StudioEdge[],
+  source: string | null | undefined,
+  sourceHandle: string | null | undefined,
+  target: string | null | undefined,
+  targetHandle: string | null | undefined
+): { ok: boolean; code?: string; reason?: string } {
+  if (!source || !target || !sourceHandle || !targetHandle) {
+    return { ok: false, code: 'DRC_PORT_INVALID', reason: 'Select an output pin and an input pin.' };
+  }
+  if (source === target) {
+    return { ok: false, code: 'DRC_SELF_LOOP', reason: 'Cannot connect a node to itself.' };
+  }
+  const srcNode = nodes.find((n) => n.id === source);
+  const dstNode = nodes.find((n) => n.id === target);
+  if (!srcNode || !dstNode) {
+    return { ok: false, code: 'DRC_PORT_INVALID', reason: 'Invalid endpoint node.' };
+  }
+  const srcPort = srcNode.data.outputs.find((p) => p.id === sourceHandle);
+  const dstPort = dstNode.data.inputs.find((p) => p.id === targetHandle);
+  if (!srcPort || !dstPort) {
+    return { ok: false, code: 'DRC_PORT_INVALID', reason: 'Connect an output pin to an input pin.' };
+  }
+  const duplicate = edges.some(
+    (e) =>
+      e.source === source &&
+      e.sourceHandle === sourceHandle &&
+      e.target === target &&
+      e.targetHandle === targetHandle
+  );
+  if (duplicate) {
+    return { ok: false, code: 'DRC_DUPLICATE', reason: 'Connection already exists.' };
+  }
+  if (!areBusTypesCompatible(srcPort.busType, dstPort.busType)) {
+    return {
+      ok: false,
+      code: 'DRC_BUS_MISMATCH',
+      reason: `Incompatible bus type: ${srcNode.data.instanceName}.${srcPort.label} (${srcPort.busType}) cannot drive ${dstNode.data.instanceName}.${dstPort.label} (${dstPort.busType}).`,
+    };
+  }
+  const roleErr = getInterconnectRoleError(srcNode, sourceHandle, dstNode, targetHandle);
+  if (roleErr) {
+    return { ok: false, code: roleErr.code, reason: roleErr.message };
+  }
+  const dstIsRemoteCore =
+    dstNode.data.domain === 'little_core' || dstNode.data.domain === 'mcu_8051';
+  if (VIDEO_PIPELINE_TYPES.has(srcNode.data.typeId) && dstIsRemoteCore) {
+    return {
+      ok: false,
+      code: 'DRC_DOMAIN_ISOLATION',
+      reason: `Domain isolation violation: ${srcNode.data.instanceName} (Big Core Video) cannot connect directly to ${dstNode.data.instanceName} (${dstNode.data.domain}). Route through a Mailbox IPC Bridge.`,
+    };
+  }
+  if (
+    srcNode.data.domain === 'big_core' &&
+    dstIsRemoteCore &&
+    srcNode.data.typeId !== 'mailbox_ipc'
+  ) {
+    return {
+      ok: false,
+      code: 'DRC_MISSING_IPC_BRIDGE',
+      reason: `Cross-core link requires Mailbox IPC Bridge between ${srcNode.data.instanceName} and ${dstNode.data.instanceName}.`,
+    };
+  }
+  if (createsCycle(edges, source, target)) {
+    return {
+      ok: false,
+      code: 'DRC_CYCLE',
+      reason: `Feedback loop blocked: ${srcNode.data.instanceName} → ${dstNode.data.instanceName} creates a cycle.`,
+    };
+  }
+  return { ok: true };
+}
+
+export function runDrc(
+  nodes: StudioNode[],
+  edges: StudioEdge[],
+  context?: DrcContext
+): {
   issues: DrcIssue[];
   ion: IonBudget;
   pinAllocations: Record<string, PinAllocation[]>;
@@ -181,6 +407,19 @@ export function runDrc(nodes: StudioNode[], edges: StudioEdge[]): {
       markEdge(edge.id, 'error', msg);
     }
 
+    const roleErr = getInterconnectRoleError(src, edge.sourceHandle, dst, edge.targetHandle);
+    if (roleErr) {
+      issues.push({
+        id: `drc-role-${edge.id}`,
+        severity: 'error',
+        code: roleErr.code,
+        message: roleErr.message,
+        edgeId: edge.id,
+        nodeId: dst.id,
+      });
+      markEdge(edge.id, 'error', roleErr.message);
+    }
+
     // Domain Isolation: Video pipeline cannot wire directly to FreeRTOS or 8051
     const srcIsVideo = VIDEO_PIPELINE_TYPES.has(src.data.typeId);
     const dstIsRemoteCore =
@@ -216,6 +455,29 @@ export function runDrc(nodes: StudioNode[], edges: StudioEdge[]): {
       markEdge(edge.id, 'error', msg);
     }
 
+    // Tensor / Resolution Consistency: VPSS Chn0 -> TPU/YOLO/SCRFD
+    if (
+      src.data.typeId === 'vpss_proc' &&
+      edge.sourceHandle === 'chn0_rgb' &&
+      AI_DETECTOR_TYPES.has(dst.data.typeId)
+    ) {
+      const vpssRes = parseResPair(src.data.config.chn0Resolution ?? '640x640');
+      const defaultInput = dst.data.typeId === 'scrfd_detector' ? '768x432' : '640x640';
+      const tpuRes = parseResPair(dst.data.config.inputSize ?? defaultInput);
+      if (vpssRes && tpuRes && (vpssRes.w !== tpuRes.w || vpssRes.h !== tpuRes.h)) {
+        const msg = `Tensor mismatch: ${src.data.instanceName}.chn0_rgb outputs ${vpssRes.label}, but ${dst.data.instanceName} expects ${tpuRes.label}. Match both resolutions and ensure the .cvimodel was compiled for ${tpuRes.label}.`;
+        issues.push({
+          id: `drc-tensor-${edge.id}`,
+          severity: 'error',
+          code: 'DRC_TENSOR_MISMATCH',
+          message: msg,
+          edgeId: edge.id,
+          nodeId: dst.id,
+        });
+        markEdge(edge.id, 'error', msg);
+      }
+    }
+
     // Software DMA pull advisory (not fatal error, informative warning or info)
     const mode = resolveTransferMode(src, edge.sourceHandle, dst, srcPort.busType);
     if (mode === 'DMA_PULL' && src.data.typeId === 'vpss_proc') {
@@ -227,6 +489,46 @@ export function runDrc(nodes: StudioNode[], edges: StudioEdge[]): {
         edgeId: edge.id,
         nodeId: dst.id,
       });
+    }
+  }
+
+  // 11. Resolution Consistency: VPSS Chn1 -> (optional OSD) -> VENC
+  for (const vpssEdge of edges) {
+    const vpss = nodeById.get(vpssEdge.source);
+    const nextNode = nodeById.get(vpssEdge.target);
+    if (!vpss || !nextNode) continue;
+    if (vpss.data.typeId !== 'vpss_proc' || vpssEdge.sourceHandle !== 'chn1_nv21') continue;
+
+    const targetVencEdges: Array<{ venc: StudioNode; edgeId: string }> = [];
+    if (nextNode.data.typeId === 'venc_enc') {
+      targetVencEdges.push({ venc: nextNode, edgeId: vpssEdge.id });
+    } else if (nextNode.data.typeId === 'osd_overlay') {
+      for (const oe of edges) {
+        if (oe.source === nextNode.id) {
+          const maybeVenc = nodeById.get(oe.target);
+          if (maybeVenc && maybeVenc.data.typeId === 'venc_enc') {
+            targetVencEdges.push({ venc: maybeVenc, edgeId: oe.id });
+          }
+        }
+      }
+    }
+
+    const vpssChn1 = parseResPair(vpss.data.config.chn1Resolution ?? '1920x1080');
+    if (!vpssChn1) continue;
+    for (const { venc, edgeId } of targetVencEdges) {
+      const vencRes = parseResPair(venc.data.config.resolution ?? '1920x1080');
+      if (vencRes && (vpssChn1.w !== vencRes.w || vpssChn1.h !== vencRes.h)) {
+        const msg = `Resolution mismatch: ${vpss.data.instanceName}.chn1_nv21 outputs ${vpssChn1.label}, but ${venc.data.instanceName} is configured for ${vencRes.label}.`;
+        issues.push({
+          id: `drc-res-${vpssEdge.id}-${venc.id}`,
+          severity: 'warning',
+          code: 'DRC_RES_MISMATCH',
+          message: msg,
+          edgeId,
+          nodeId: venc.id,
+        });
+        markEdge(edgeId, 'warning', msg);
+      }
     }
   }
 
@@ -378,6 +680,116 @@ export function runDrc(nodes: StudioNode[], edges: StudioEdge[]): {
         message: `Hardware conflict: multiple nodes (${names}) claim single-instance ${label}. Generated C code supports one ${label} instance.`,
         nodeId: matches[1].id,
       });
+    }
+  }
+
+  // 12. Cross-Core Mailbox IPC Integrity (cmdId collisions & incomplete endpoints)
+  const ipcNodes = nodes.filter((n) => n.data.typeId === 'mailbox_ipc');
+  const cmdIdMap = new Map<number, StudioNode[]>();
+  for (const ipc of ipcNodes) {
+    const rawCmd = Number(ipc.data.config.cmdId ?? 0x01);
+    const cmdId = Number.isFinite(rawCmd) ? Math.max(0, Math.min(255, rawCmd)) : 0x01;
+    const list = cmdIdMap.get(cmdId) ?? [];
+    list.push(ipc);
+    cmdIdMap.set(cmdId, list);
+
+    const hasProducer = edges.some((e) => e.target === ipc.id && nodeById.has(e.source));
+    const hasConsumer = edges.some((e) => e.source === ipc.id && nodeById.has(e.target));
+    if (!hasProducer && !hasConsumer) {
+      issues.push({
+        id: `drc-ipc-idle-${ipc.id}`,
+        severity: 'warning',
+        code: 'DRC_IPC_UNCONNECTED',
+        message: `Mailbox IPC ${ipc.data.instanceName} has no Big Core producer or Little Core/8051 consumer connected.`,
+        nodeId: ipc.id,
+      });
+    } else if (!hasConsumer) {
+      issues.push({
+        id: `drc-ipc-nocons-${ipc.id}`,
+        severity: 'warning',
+        code: 'DRC_IPC_UNCONNECTED',
+        message: `Mailbox IPC ${ipc.data.instanceName} receives events from Big Core, but no Little Core FreeRTOS task or 8051 loop consumes it.`,
+        nodeId: ipc.id,
+      });
+    }
+  }
+  for (const [cmdId, list] of cmdIdMap.entries()) {
+    if (list.length > 1) {
+      const hex = `0x${cmdId.toString(16).padStart(2, '0').toUpperCase()}`;
+      const names = list.map((m) => m.data.instanceName).join(', ');
+      issues.push({
+        id: `drc-ipc-cmdid-${cmdId}`,
+        severity: 'error',
+        code: 'DRC_IPC_CMDID_CONFLICT',
+        message: `CMDQU Mailbox cmd_id conflict (${hex}): shared by ${names}. Assign a unique command ID per bridge.`,
+        nodeId: list[1].id,
+      });
+    }
+  }
+
+  // 13. TPU Model Required, Extension, Availability & Real Tensor Match Check
+  if (context) {
+    const localCvi = (context.models ?? []).filter((m) =>
+      m.name.toLowerCase().endsWith('.cvimodel')
+    );
+    const localByName = new Map(localCvi.map((m) => [m.name, m]));
+    const remoteByPath = new Map((context.remoteModels ?? []).map((m) => [m.path, m]));
+    const remoteByName = new Map((context.remoteModels ?? []).map((m) => [m.name, m]));
+
+    for (const n of nodes) {
+      if (!AI_DETECTOR_TYPES.has(n.data.typeId)) continue;
+      const modelPath = String(n.data.config.modelPath ?? '').trim();
+      if (!modelPath) {
+        issues.push({
+          id: `drc-model-req-${n.id}`,
+          severity: 'error',
+          code: 'DRC_MODEL_REQUIRED',
+          message: `${n.data.instanceName}: model path is required. Upload a .cvimodel in Models or locate an existing .cvimodel on the remote Milk-V board.`,
+          nodeId: n.id,
+        });
+        continue;
+      }
+      if (!modelPath.toLowerCase().endsWith('.cvimodel')) {
+        issues.push({
+          id: `drc-model-ext-${n.id}`,
+          severity: 'error',
+          code: 'DRC_MODEL_INVALID_EXT',
+          message: `${n.data.instanceName}: "${modelPath}" is not a .cvimodel file. SG2000 TPU only runs compiled .cvimodel binaries.`,
+          nodeId: n.id,
+        });
+        continue;
+      }
+      const fileName = modelPath.split('/').pop() || modelPath;
+      const localEntry = localByName.get(fileName);
+      const remoteEntry =
+        remoteByPath.get(modelPath) ??
+        (modelPath === `/mnt/data/models/${fileName}` ? remoteByName.get(fileName) : undefined);
+
+      if (!localEntry && !remoteEntry) {
+        issues.push({
+          id: `drc-model-missing-${n.id}`,
+          severity: 'error',
+          code: 'DRC_MODEL_NOT_FOUND',
+          message: `${n.data.instanceName}: model "${fileName}" was not found in project Models or verified on the remote Milk-V board. Upload it or click "Locate remote..." over SSH.`,
+          nodeId: n.id,
+        });
+        continue;
+      }
+
+      if (localEntry?.inputSize) {
+        const modelRes = parseResPair(localEntry.inputSize);
+        const defaultInput = n.data.typeId === 'scrfd_detector' ? '768x432' : '640x640';
+        const cfgRes = parseResPair(n.data.config.inputSize ?? defaultInput);
+        if (modelRes && cfgRes && (modelRes.w !== cfgRes.w || modelRes.h !== cfgRes.h)) {
+          issues.push({
+            id: `drc-model-tensor-${n.id}`,
+            severity: 'error',
+            code: 'DRC_MODEL_TENSOR_MISMATCH',
+            message: `${n.data.instanceName}: .cvimodel "${localEntry.name}" expects input ${modelRes.label}, but Input Tensor is set to ${cfgRes.label}. Re-convert the model at ${cfgRes.label} or match Input Tensor to ${modelRes.label}.`,
+            nodeId: n.id,
+          });
+        }
+      }
     }
   }
 

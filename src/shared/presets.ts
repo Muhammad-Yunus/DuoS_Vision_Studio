@@ -330,7 +330,7 @@ const defaultNodes: StudioNode[] = [
   createNodeFromTemplate('ov5647_cam', 'Cam_1', pos(C0, R0)),
   createNodeFromTemplate('vi_input', 'VI_0', pos(C1, R0)),
   createNodeFromTemplate('isp_proc', 'ISP_0', pos(C2, R0)),
-  createNodeFromTemplate('vpss_proc', 'VPSS_0', pos(C3, R0)),
+  createNodeFromTemplate('vpss_proc', 'VPSS_0', pos(C3, R0), { chn0Resolution: '768x432' }),
 
   // Row 1: SCRFD_0 -> OSD_0
   createNodeFromTemplate('scrfd_detector', 'SCRFD_0', pos(C1, R1)),
@@ -351,7 +351,7 @@ const defaultEdges: StudioEdge[] = [
   edge('e-vi-isp', 'VI_0', 'vi_out', 'ISP_0', 'vi_in', 'VI_FRAME', 'HW_BIND', 'HW Bind'),
   edge('e-isp-vpss', 'ISP_0', 'isp_out', 'VPSS_0', 'isp_in', 'ISP_YUV', 'HW_BIND', 'HW Bind'),
 
-  edge('e-vpss-scrfd', 'VPSS_0', 'chn0_rgb', 'SCRFD_0', 'img_in', 'VPSS_CHN', 'DMA_PULL', 'DMA 640²'),
+  edge('e-vpss-scrfd', 'VPSS_0', 'chn0_rgb', 'SCRFD_0', 'img_in', 'VPSS_CHN', 'DMA_PULL', 'DMA 768×432'),
   edge('e-vpss-osd', 'VPSS_0', 'chn1_nv21', 'OSD_0', 'video_in', 'VPSS_CHN', 'HW_BIND', 'NV21 1080p'),
 
   edge('e-scrfd-osd', 'SCRFD_0', 'boxes_out', 'OSD_0', 'overlay_in', 'BBOX_DATA', 'DMA_PULL', 'Faces'),

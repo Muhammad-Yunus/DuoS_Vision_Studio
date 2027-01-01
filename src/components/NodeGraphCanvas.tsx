@@ -24,6 +24,7 @@ import { SchematicNode } from './SchematicNode.tsx';
 import { ManhattanEdge } from './ManhattanEdge.tsx';
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { StudioEdge, StudioNode } from '../shared/types.ts';
+import { checkEdgeConnection } from '../shared/drc.ts';
 
 const nodeTypes = { schematic: SchematicNode };
 const edgeTypes = { manhattan: ManhattanEdge };
@@ -102,6 +103,19 @@ export function NodeGraphCanvas() {
       setNodesAndEdges(nodes, nextEdges, !hasRemove);
     },
     [nodes, edges, setNodesAndEdges]
+  );
+
+  const isValidConnection = useCallback(
+    (conn: Connection | StudioEdge) =>
+      checkEdgeConnection(
+        nodes,
+        edges,
+        conn.source,
+        conn.sourceHandle,
+        conn.target,
+        conn.targetHandle
+      ).ok,
+    [nodes, edges]
   );
 
   const onConnect = useCallback(
@@ -207,6 +221,7 @@ export function NodeGraphCanvas() {
         }}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        isValidConnection={isValidConnection}
         onConnect={onConnect}
         onDragOver={onDragOver}
         onDrop={onDrop}

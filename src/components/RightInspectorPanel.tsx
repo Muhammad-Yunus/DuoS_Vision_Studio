@@ -4,6 +4,7 @@ import {
   CameraRegular,
   DeleteRegular,
   DismissRegular,
+  FolderOpenRegular,
   FullScreenMaximizeRegular,
   LiveRegular,
   OptionsRegular,
@@ -14,6 +15,8 @@ import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
 import { ClassLabelsEditor } from './ClassLabelsEditor.tsx';
+import { RemoteModelBrowserModal } from './RemoteModelBrowserModal.tsx';
+import { parseResPair } from '../shared/drc.ts';
 import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
 import { DEFAULT_OSD_LAYERS, formatOsdLabel, resolveHudCoords } from '../shared/osdDefaults.ts';
 import {
@@ -1254,17 +1257,21 @@ function NodePropertiesTab() {
   const nodes = useStudioStore((s) => s.nodes);
   const drcIssues = useStudioStore((s) => s.drcIssues);
   const pinAllocations = useStudioStore((s) => s.pinAllocations);
+  const project = useStudioStore((s) => s.project);
   const models = useStudioStore((s) => s.models);
   const boardStatus = useStudioStore((s) => s.boardStatus);
   const remoteModels = useStudioStore((s) => s.remoteModels);
   const remoteModelsStatus = useStudioStore((s) => s.remoteModelsStatus);
   const fetchRemoteModels = useStudioStore((s) => s.fetchRemoteModels);
+  const registerRemoteModel = useStudioStore((s) => s.registerRemoteModel);
   const updateNodeConfig = useStudioStore((s) => s.updateNodeConfig);
   const renameNodeInstance = useStudioStore((s) => s.renameNodeInstance);
   const deleteNode = useStudioStore((s) => s.deleteNode);
   const sendLiveConfig = useStudioStore((s) => s.sendLiveConfig);
   const osdDesignerOpen = useStudioStore((s) => s.osdDesignerOpen);
   const setOsdDesignerOpen = useStudioStore((s) => s.setOsdDesignerOpen);
+  const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
+  const [remoteHint, setRemoteHint] = useState<string | null>(null);
 
   const node = nodes.find((n) => n.id === selectedNodeId);
   const isTpuNode =
@@ -1870,96 +1877,165 @@ function NodePropertiesTab() {
                 : 'TPU Inference Model'
             }
           />
-          <Field label="Model Path (.cvimodel)">
+          <Field label="Model Path (.cvimodel) *">
             {(() => {
-              const fallbackPath =
-                node.data.typeId === 'scrfd_detector'
-                  ? '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel'
-                  : '/mnt/data/models/yolov8n_int8.cvimodel';
-              const currentModelPath = String(cfg.modelPath ?? fallbackPath);
-              const isCviExt = currentModelPath.toLowerCase().endsWith('.cvimodel');
+              const rawModelPath = String(cfg.modelPath ?? '').trim();
+              const isEmpty = rawModelPath.length === 0;
+              const isCviExt = !isEmpty && rawModelPath.toLowerCase().endsWith('.cvimodel');
               const localCviModels = models.filter((m) =>
                 m.name.toLowerCase().endsWith('.cvimodel')
               );
-              const localMap = new Map(localCviModels.map((m) => [m.name, m]));
-              const remoteMap = new Map(remoteModels.map((m) => [m.name, m]));
-              const mergedNames = Array.from(
-                new Set([...localMap.keys(), ...remoteMap.keys()])
-              ).sort((a, b) => a.localeCompare(b));
-              const currentName = currentModelPath.split('/').pop() || currentModelPath;
-              const currentOnLocal = localMap.has(currentName);
-              const currentOnRemote = remoteMap.has(currentName);
-              const remoteEntry = remoteMap.get(currentName);
-              const existsInList = mergedNames.some(
-                (name) => `/mnt/data/models/${name}` === currentModelPath
-              );
+              const localByName = new Map(localCviModels.map((m) => [m.name, m]));
+              const remoteByPath = new Map(remoteModels.map((m) => [m.path, m]));
+              const remoteByName = new Map(remoteModels.map((m) => [m.name, m]));
+
+              const currentName = rawModelPath ? rawModelPath.split('/').pop() || rawModelPath : '';
+              const localEntry = !isEmpty ? localByName.get(currentName) : undefined;
+              const remoteEntry = !isEmpty
+                ? remoteByPath.get(rawModelPath) ??
+                  (rawModelPath === `/mnt/data/models/${currentName}`
+                    ? remoteByName.get(currentName)
+                    : undefined)
+                : undefined;
+
+              const isValidChoice = Boolean(isCviExt && (localEntry || remoteEntry));
+              const selectValue = isValidChoice
+                ? localEntry
+                  ? `/mnt/data/models/${localEntry.name}`
+                  : remoteEntry!.path
+                : '';
+              const showRequiredError = !isValidChoice;
+
+              const remoteDirStart = (() => {
+                if (rawModelPath.startsWith('/')) {
+                  const slash = rawModelPath.lastIndexOf('/');
+                  if (slash > 0) return rawModelPath.slice(0, slash);
+                }
+                return '/mnt/data/models';
+              })();
+
               return (
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <select
-                    value={currentModelPath}
-                    onChange={(e) => updateNodeConfig(node.id, { modelPath: e.target.value })}
-                    className={SELECT_CLS}
+                    value={selectValue}
+                    onChange={(e) => {
+                      setRemoteHint(null);
+                      updateNodeConfig(node.id, { modelPath: e.target.value });
+                    }}
+                    className={`${SELECT_CLS} ${
+                      showRequiredError
+                        ? '!border-rose-500 !bg-rose-50/60 !text-rose-800 focus:!border-rose-600'
+                        : ''
+                    }`}
                   >
-                    {!existsInList && (
-                      <option value={currentModelPath}>
-                        {currentName}{' '}
-                        {!isCviExt
-                          ? '(invalid: must be .cvimodel)'
-                          : remoteModelsStatus === 'ok'
-                            ? '(not found on board)'
-                            : '(not uploaded yet)'}
-                      </option>
+                    <option value="">
+                      — Select .cvimodel model (required) —
+                    </option>
+                    {localCviModels.length > 0 && (
+                      <optgroup label="From Project Models (.cvimodel)">
+                        {localCviModels.map((m) => {
+                          const tags: string[] = [];
+                          if (m.quantization) tags.push(m.quantization);
+                          if (m.inputSize) tags.push(m.inputSize);
+                          return (
+                            <option key={`local-${m.name}`} value={`/mnt/data/models/${m.name}`}>
+                              {m.name}
+                              {tags.length > 0 ? ` (${tags.join(' · ')})` : ''}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
                     )}
-                    {mergedNames.map((name) => {
-                      const lm = localMap.get(name);
-                      const rm = remoteMap.get(name);
-                      const tags: string[] = [];
-                      if (lm?.quantization) tags.push(lm.quantization);
-                      if (rm) tags.push('on board');
-                      else if (lm) tags.push('local only');
-                      return (
-                        <option key={name} value={`/mnt/data/models/${name}`}>
-                          {name}
-                          {tags.length > 0 ? ` (${tags.join(' · ')})` : ''}
-                        </option>
-                      );
-                    })}
+                    {remoteModels.length > 0 && (
+                      <optgroup label="From Remote Board (Milk-V)">
+                        {remoteModels.map((rm) => (
+                          <option key={`remote-${rm.path}`} value={rm.path}>
+                            {rm.path} ({(rm.sizeBytes / (1024 * 1024)).toFixed(2)} MB)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
-                  <div className="flex items-center justify-between gap-2 text-[10px] leading-tight">
-                    {!isCviExt ? (
-                      <span className="text-rose-600 font-medium">
-                        Only .cvimodel files are supported on SG2000 TPU
-                      </span>
-                    ) : currentOnRemote && remoteEntry ? (
-                      <span className="text-emerald-700 font-medium truncate">
-                        Verified on board ({(remoteEntry.sizeBytes / (1024 * 1024)).toFixed(2)} MB)
-                      </span>
-                    ) : remoteModelsStatus === 'loading' ? (
-                      <span className="text-slate-500">Checking /mnt/data/models on board...</span>
-                    ) : currentOnLocal ? (
-                      <span className="text-amber-700">
-                        Local project only — will upload on Flash
-                      </span>
-                    ) : boardStatus.sshOk && remoteModelsStatus === 'ok' ? (
-                      <span className="text-amber-700">
-                        Not found on board or local project
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">
-                        Connect SSH to verify remote /mnt/data/models
-                      </span>
-                    )}
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!boardStatus.sshOk) {
+                          setRemoteHint(
+                            'SSH is not connected. Connect to the Milk-V Duo S over SSH to locate a remote .cvimodel.'
+                          );
+                          return;
+                        }
+                        setRemoteHint(null);
+                        setRemoteBrowserOpen(true);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                        boardStatus.sshOk
+                          ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <FolderOpenRegular className="w-3.5 h-3.5" />
+                      <span>Locate remote...</span>
+                    </button>
                     {boardStatus.sshOk && (
                       <button
                         type="button"
                         disabled={remoteModelsStatus === 'loading'}
                         onClick={() => void fetchRemoteModels()}
-                        className="shrink-0 text-slate-600 hover:text-slate-900 underline disabled:opacity-50"
+                        className="rounded border border-slate-200 bg-white px-2 py-1 text-[10.5px] text-slate-600 hover:bg-slate-50 disabled:opacity-50"
                       >
-                        {remoteModelsStatus === 'loading' ? '...' : 'Check board'}
+                        {remoteModelsStatus === 'loading' ? 'Checking...' : 'Refresh board'}
                       </button>
                     )}
                   </div>
+
+                  {remoteHint && (
+                    <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
+                      {remoteHint}
+                    </div>
+                  )}
+
+                  <div className="text-[10px] leading-snug">
+                    {isEmpty ? (
+                      <span className="text-rose-600 font-medium">
+                        Required: upload a .cvimodel in Models or locate an existing .cvimodel on the remote board.
+                      </span>
+                    ) : !isCviExt ? (
+                      <span className="text-rose-600 font-medium">
+                        Invalid file extension: only .cvimodel files are supported on SG2000 TPU.
+                      </span>
+                    ) : remoteEntry ? (
+                      <span className="text-emerald-700 font-medium">
+                        Verified on board: <span className="font-mono">{remoteEntry.path}</span> (
+                        {(remoteEntry.sizeBytes / (1024 * 1024)).toFixed(2)} MB)
+                      </span>
+                    ) : localEntry ? (
+                      <span className="text-amber-700">
+                        Selected from project Models (will upload to /mnt/data/models on Flash)
+                      </span>
+                    ) : (
+                      <span className="text-rose-600 font-medium">
+                        Required: &ldquo;{currentName}&rdquo; was not found in project Models or on the remote board.
+                      </span>
+                    )}
+                  </div>
+
+                  <RemoteModelBrowserModal
+                    open={remoteBrowserOpen}
+                    initialDir={remoteDirStart}
+                    boardIp={project.boardIp || '192.168.42.1'}
+                    sshUser={project.sshUser || 'root'}
+                    sshPort={project.sshPort || 22}
+                    sshOk={boardStatus.sshOk}
+                    onClose={() => setRemoteBrowserOpen(false)}
+                    onSelect={(entry) => {
+                      setRemoteHint(null);
+                      registerRemoteModel(entry);
+                      updateNodeConfig(node.id, { modelPath: entry.path });
+                    }}
+                  />
                 </div>
               );
             })()}
@@ -2010,6 +2086,37 @@ function NodePropertiesTab() {
               </select>
             </Field>
           </div>
+          {(() => {
+            const currentPath = String(cfg.modelPath ?? '').trim();
+            if (!currentPath) return null;
+            const currentName = currentPath.split('/').pop() || '';
+            const localEntry = models.find((m) => m.name === currentName);
+            const modelRes = parseResPair(localEntry?.inputSize);
+            const cfgRes = parseResPair(
+              String(cfg.inputSize ?? (node.data.typeId === 'scrfd_detector' ? '768x432' : '640x640'))
+            );
+            if (!modelRes || !cfgRes || (modelRes.w === cfgRes.w && modelRes.h === cfgRes.h)) {
+              return null;
+            }
+            return (
+              <div className="rounded border border-rose-300 bg-rose-50 px-2.5 py-2 text-[11px] leading-snug text-rose-800 space-y-1.5">
+                <div>
+                  <strong>DRC Tensor Error:</strong>{' '}
+                  <code className="font-mono">{currentName}</code> expects{' '}
+                  <strong className="font-mono">{modelRes.label}</strong>, while Input Tensor is{' '}
+                  <strong className="font-mono">{cfgRes.label}</strong>. Re-convert the model at{' '}
+                  <code className="font-mono">{cfgRes.label}</code> or match Input Tensor.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updateNodeConfig(node.id, { inputSize: modelRes.label })}
+                  className="rounded border border-rose-300 bg-white px-2 py-0.5 text-[10.5px] font-medium text-rose-700 hover:bg-rose-100"
+                >
+                  Match Input Tensor to {modelRes.label}
+                </button>
+              </div>
+            );
+          })()}
           <div className="grid grid-cols-2 gap-2">
             <Field label="Confidence">
               <input
