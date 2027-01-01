@@ -270,6 +270,7 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
     outputs: [
       { id: 'chn0', label: 'chn0', direction: 'output', busType: 'VPSS_CHN', transferHint: 'DMA_PULL' },
       { id: 'chn1', label: 'chn1', direction: 'output', busType: 'VPSS_CHN', transferHint: 'HW_BIND' },
+      { id: 'chn2', label: 'chn2', direction: 'output', busType: 'VPSS_CHN', transferHint: 'DMA_PULL', when: 'chn2Enabled' },
     ],
     defaultConfig: {
       chn0Resolution: '640x640',

@@ -75,7 +75,7 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define VPSS_CHN1_H         1080
 #define VPSS_CHN2_ENABLED   0
 #define VPSS_CHN2_W         640
-#define VPSS_CHN2_H         360
+#define VPSS_CHN2_H         480
 #define MODEL_PATH          "/mnt/data/models/yolov8n_int8.cvimodel"
 #define MODEL_QUANT         "INT8"
 #define MODEL_INPUT_SIZE    "640x640"

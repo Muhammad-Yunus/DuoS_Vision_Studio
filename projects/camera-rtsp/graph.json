@@ -176,6 +176,14 @@
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "HW_BIND"
+          },
+          {
+            "id": "chn2",
+            "label": "chn2",
+            "direction": "output",
+            "busType": "VPSS_CHN",
+            "transferHint": "DMA_PULL",
+            "when": "chn2Enabled"
           }
         ],
         "config": {
@@ -186,7 +194,8 @@
           "chn2Enabled": false,
           "chn2Format": "NV21",
           "mirror": false,
-          "flip": false
+          "flip": false,
+          "chn2Resolution": "640x480"
         },
         "ionMb": 39
       },
@@ -347,7 +356,7 @@
       }
     },
     {
-      "id": "e-VPSS_0-chn1_nv21-VENC_0-venc_in-1798809704760",
+      "id": "e-VPSS_0-chn1-VENC_0-venc_in-1798833190261",
       "source": "VPSS_0",
       "sourceHandle": "chn1",
       "target": "VENC_0",
@@ -362,8 +371,8 @@
     }
   ],
   "viewport": {
-    "x": 20.8,
-    "y": 104.78,
-    "zoom": 0.683
+    "x": -1867.74,
+    "y": 87.24,
+    "zoom": 2
   }
 }
