@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowSyncRegular, DeleteRegular, DismissRegular, FolderOpenRegular } from '@fluentui/react-icons';
 import { useStudioStore } from '../store/useStudioStore.ts';
-import { ALL_PINS, PIN_CATEGORY_META } from '../shared/pinout.ts';
+import { J3_PINS, J4_PINS, PIN_CATEGORY_META } from '../shared/pinout.ts';
+import { PinDefinition } from '../shared/types.ts';
 
 export function StudioModals() {
   const activeModal = useStudioStore((s) => s.activeModal);
@@ -15,7 +16,9 @@ export function StudioModals() {
       onClick={() => setActiveModal(null)}
     >
       <div
-        className="bg-white border border-slate-300 shadow-2xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden"
+        className={`bg-white border border-slate-300 shadow-2xl w-full max-h-[86vh] flex flex-col overflow-hidden ${
+          activeModal === 'pinmux' ? 'max-w-[1280px]' : 'max-w-4xl'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="h-11 px-4 bg-[#ECFDF5] border-b border-emerald-200 flex items-center justify-between shrink-0">
@@ -203,7 +206,18 @@ function BoardModalBody() {
 
 function ProjectsModalBody() {
   const [projects, setProjects] = useState<
-    Array<{ slug: string; name: string; folderPath: string; updatedAt: string }>
+    Array<{
+      slug: string;
+      name: string;
+      folderPath: string;
+      updatedAt: string;
+      buildStatus?: {
+        hasArtifacts: boolean;
+        isOutdated?: boolean;
+        lastBuiltAt?: string;
+        artifacts?: Array<{ name: string; sizeBytes: number }>;
+      };
+    }>
   >([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -338,10 +352,30 @@ function ProjectsModalBody() {
               <div className="flex items-center gap-2 min-w-0">
                 <FolderOpenRegular className="w-4 h-4 text-[#107C41] shrink-0" />
                 <div className="min-w-0">
-                  <div className="font-semibold text-slate-900 truncate">
-                    {p.name}{' '}
+                  <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5 flex-wrap">
+                    <span>{p.name}</span>
                     {p.slug === activeSlug && (
                       <span className="text-[10px] font-mono text-[#107C41]">(active)</span>
+                    )}
+                    {p.buildStatus?.hasArtifacts ? (
+                      <span
+                        title={
+                          p.buildStatus.isOutdated
+                            ? `Previously built${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''} — modified since last build`
+                            : `Built & ready${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''}`
+                        }
+                        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${
+                          p.buildStatus.isOutdated
+                            ? 'bg-amber-50 border-amber-300 text-amber-800'
+                            : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                        }`}
+                      >
+                        {p.buildStatus.isOutdated ? 'Built · Outdated' : 'Built'}
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded border bg-slate-50 border-slate-200 text-slate-500 text-[9.5px] font-medium">
+                        Not built
+                      </span>
                     )}
                   </div>
                   <div className="font-mono text-[10.5px] text-slate-500">{p.folderPath}</div>
@@ -375,59 +409,166 @@ function ProjectsModalBody() {
 }
 
 function PinmuxTableBody() {
+  const [showCategory, setShowCategory] = useState(false);
+  const [showAltFunctions, setShowAltFunctions] = useState(false);
   const pinAllocations = useStudioStore((s) => s.pinAllocations);
   const focusNode = useStudioStore((s) => s.focusNode);
   const setActiveModal = useStudioStore((s) => s.setActiveModal);
 
-  return (
-    <div className="overflow-x-auto text-xs">
-      <table className="w-full border-collapse text-left">
-        <thead>
-          <tr className="bg-slate-50 border-b border-slate-200 text-[10.5px] uppercase text-slate-600">
-            <th className="py-2 px-2">Pin</th>
-            <th className="py-2 px-2">Name</th>
-            <th className="py-2 px-2">Category</th>
-            <th className="py-2 px-2">Alt Functions</th>
-            <th className="py-2 px-2">Assignment / Status</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-          {ALL_PINS.map((pin) => {
-            const allocs = pinAllocations[pin.id] ?? [];
-            const conflict = allocs.length > 1 || (allocs.length > 0 && pin.reserved);
-            return (
-              <tr key={pin.id} className={conflict ? 'bg-red-50' : 'hover:bg-slate-50'}>
-                <td className="py-1.5 px-2 font-semibold">{pin.id}</td>
-                <td className="py-1.5 px-2">{pin.name}</td>
-                <td className="py-1.5 px-2">
-                  <span style={{ color: PIN_CATEGORY_META[pin.category].color }}>
-                    {PIN_CATEGORY_META[pin.category].shortLabel}
-                  </span>
-                </td>
-                <td className="py-1.5 px-2 text-slate-600">{pin.altFunctions.join(', ')}</td>
-                <td className="py-1.5 px-2">
-                  {allocs.length > 0 ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        focusNode(allocs[0].nodeId);
-                        setActiveModal(null);
-                      }}
-                      className={`underline font-semibold ${conflict ? 'text-red-700' : 'text-[#107C41]'}`}
-                    >
-                      {allocs.map((a) => `${a.instanceName} (${a.func})`).join(', ')}
-                    </button>
-                  ) : pin.reserved ? (
-                    <span className="text-purple-700">Reserved ({pin.reservedReason})</span>
-                  ) : (
-                    <span className="text-slate-400">Available</span>
+  const countStats = (pins: PinDefinition[]) => {
+    let assigned = 0;
+    let conflicts = 0;
+    for (const pin of pins) {
+      const allocs = pinAllocations[pin.id] ?? [];
+      if (allocs.length > 0) assigned += 1;
+      if (allocs.length > 1 || (allocs.length > 0 && pin.reserved)) conflicts += 1;
+    }
+    return { assigned, conflicts };
+  };
+
+  const renderHeaderBlock = (title: string, subtitle: string, pins: PinDefinition[]) => {
+    const stats = countStats(pins);
+    const minWidthCls =
+      showCategory && showAltFunctions
+        ? 'min-w-[660px]'
+        : showAltFunctions
+          ? 'min-w-[560px]'
+          : showCategory
+            ? 'min-w-[460px]'
+            : 'min-w-[380px]';
+
+    return (
+      <section className={`border border-slate-200 rounded-md overflow-hidden bg-white flex flex-col ${minWidthCls}`}>
+        <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-[12px] font-semibold text-slate-900 leading-tight">{title}</h3>
+            <p className="text-[10px] text-slate-500">{subtitle}</p>
+          </div>
+          <div className="flex items-center gap-1.5 text-[10px] font-mono shrink-0">
+            <span className="px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-800">
+              {stats.assigned} active
+            </span>
+            {stats.conflicts > 0 && (
+              <span className="px-1.5 py-0.5 rounded border border-red-200 bg-red-50 text-red-700 font-semibold">
+                {stats.conflicts} conflict
+              </span>
+            )}
+          </div>
+        </div>
+        <table className="w-full border-collapse text-left">
+          <thead>
+            <tr className="bg-slate-50/70 border-b border-slate-200 text-[10px] uppercase text-slate-600">
+              <th className="py-1.5 px-2 whitespace-nowrap">Pin</th>
+              <th className="py-1.5 px-2 whitespace-nowrap">Name</th>
+              {showCategory && <th className="py-1.5 px-2 whitespace-nowrap">Category</th>}
+              {showAltFunctions && <th className="py-1.5 px-2 whitespace-nowrap">Alt Functions</th>}
+              <th className="py-1.5 px-2 whitespace-nowrap">Assignment / Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100 font-mono text-[10.5px]">
+            {pins.map((pin) => {
+              const allocs = pinAllocations[pin.id] ?? [];
+              const isAssigned = allocs.length > 0;
+              const conflict = allocs.length > 1 || (isAssigned && pin.reserved);
+              return (
+                <tr
+                  key={pin.id}
+                  className={
+                    conflict
+                      ? 'bg-red-50 hover:bg-red-100/70'
+                      : isAssigned
+                        ? 'bg-emerald-50/70 hover:bg-emerald-100/60'
+                        : 'hover:bg-slate-50'
+                  }
+                >
+                  <td className="py-1.5 px-2 font-semibold whitespace-nowrap text-slate-900">
+                    {pin.id}
+                  </td>
+                  <td className="py-1.5 px-2 whitespace-nowrap text-slate-800">{pin.name}</td>
+                  {showCategory && (
+                    <td className="py-1.5 px-2 whitespace-nowrap">
+                      <span
+                        className="font-semibold"
+                        style={{ color: PIN_CATEGORY_META[pin.category].color }}
+                      >
+                        {PIN_CATEGORY_META[pin.category].shortLabel}
+                      </span>
+                    </td>
                   )}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+                  {showAltFunctions && (
+                    <td className="py-1.5 px-2 text-slate-600">{pin.altFunctions.join(', ')}</td>
+                  )}
+                  <td className="py-1.5 px-2">
+                    {isAssigned ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          focusNode(allocs[0].nodeId);
+                          setActiveModal(null);
+                        }}
+                        className={`underline font-semibold text-left cursor-pointer ${
+                          conflict ? 'text-red-700' : 'text-[#107C41]'
+                        }`}
+                      >
+                        {allocs.map((a) => `${a.instanceName} (${a.func})`).join(', ')}
+                      </button>
+                    ) : pin.reserved ? (
+                      <span className="text-purple-700/80 text-[10px]">
+                        Reserved ({pin.reservedReason})
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">Available</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </section>
+    );
+  };
+
+  return (
+    <div className="space-y-3 text-xs">
+      {/* Column Visibility Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700">
+          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+            Columns:
+          </span>
+          <span className="text-slate-500">Pin, Name, Status (always shown)</span>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100">
+            <input
+              type="checkbox"
+              checked={showCategory}
+              onChange={(e) => setShowCategory(e.target.checked)}
+              className="accent-[#107C41]"
+            />
+            <span className="font-medium">Category</span>
+          </label>
+          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100">
+            <input
+              type="checkbox"
+              checked={showAltFunctions}
+              onChange={(e) => setShowAltFunctions(e.target.checked)}
+              className="accent-[#107C41]"
+            />
+            <span className="font-medium">Alt Functions</span>
+          </label>
+        </div>
+        <span className="text-[10.5px] text-slate-500">
+          Scroll horizontally if needed · J3 (left) &amp; J4 (right)
+        </span>
+      </div>
+
+      {/* Side-by-side J3 (Left) & J4 (Right) blocks matching Milk-V Duo S board layout */}
+      <div className="overflow-x-auto pb-2">
+        <div className="grid grid-cols-2 gap-4 min-w-max items-start">
+          {renderHeaderBlock('J3 Header', 'Pins 1–26 · Top dual-row 2×13', J3_PINS)}
+          {renderHeaderBlock('J4 Header', 'Pins 27–52 · Bottom dual-row 2×13', J4_PINS)}
+        </div>
+      </div>
     </div>
   );
 }

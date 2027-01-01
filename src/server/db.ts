@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { integer, sqliteTable, text } from 'drizzle-orm/sqlite-core';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, gte, like } from 'drizzle-orm';
 import fs from 'fs';
 import path from 'path';
 
@@ -56,6 +56,32 @@ export const toolchainSettingsTable = sqliteTable('toolchain_settings', {
   updatedAt: text('updated_at').notNull(),
 });
 
+export const detectionEventsTable = sqliteTable('detection_events', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  projectSlug: text('project_slug').notNull(),
+  label: text('label').notNull(),
+  classId: integer('class_id').notNull().default(0),
+  score: text('score').notNull().default('0'),
+  boxJson: text('box_json').notNull().default('{}'),
+  fps: text('fps').notNull().default('0'),
+  boxCount: integer('box_count').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+
+export const uiDashboardsTable = sqliteTable('ui_dashboards', {
+  projectSlug: text('project_slug').primaryKey(),
+  layoutJson: text('layout_json').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const uiDashboardVariantsTable = sqliteTable('ui_dashboard_variants', {
+  id: text('id').primaryKey(),
+  projectSlug: text('project_slug').notNull(),
+  name: text('name').notNull(),
+  layoutJson: text('layout_json').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
 // Ensure schema exists
 sqlite.exec(`
   CREATE TABLE IF NOT EXISTS projects (
@@ -94,6 +120,33 @@ sqlite.exec(`
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS detection_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_slug TEXT NOT NULL,
+    label TEXT NOT NULL,
+    class_id INTEGER NOT NULL DEFAULT 0,
+    score TEXT NOT NULL DEFAULT '0',
+    box_json TEXT NOT NULL DEFAULT '{}',
+    fps TEXT NOT NULL DEFAULT '0',
+    box_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_detection_events_slug_time
+    ON detection_events (project_slug, id DESC);
+  CREATE TABLE IF NOT EXISTS ui_dashboards (
+    project_slug TEXT PRIMARY KEY,
+    layout_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS ui_dashboard_variants (
+    id TEXT PRIMARY KEY,
+    project_slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    layout_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_ui_variants_slug
+    ON ui_dashboard_variants (project_slug, updated_at DESC);
 `);
 
 export const db = drizzle(sqlite);
@@ -189,7 +242,207 @@ export function listRecentBuilds(projectSlug?: string) {
 
 export function deleteProjectIndex(slug: string): void {
   db.delete(buildsTable).where(eq(buildsTable.projectSlug, slug)).run();
+  db.delete(detectionEventsTable).where(eq(detectionEventsTable.projectSlug, slug)).run();
+  db.delete(uiDashboardsTable).where(eq(uiDashboardsTable.projectSlug, slug)).run();
+  db.delete(uiDashboardVariantsTable).where(eq(uiDashboardVariantsTable.projectSlug, slug)).run();
   db.delete(projectsTable).where(eq(projectsTable.slug, slug)).run();
+}
+
+let lastPruneCheck = 0;
+
+export function recordDetectionEvent(entry: {
+  projectSlug: string;
+  label: string;
+  classId: number;
+  score: number;
+  box: Record<string, unknown>;
+  fps: number;
+  boxCount: number;
+}): void {
+  db.insert(detectionEventsTable)
+    .values({
+      projectSlug: entry.projectSlug || 'default',
+      label: String(entry.label || 'object').slice(0, 64),
+      classId: Number.isFinite(entry.classId) ? Math.round(entry.classId) : 0,
+      score: Number.isFinite(entry.score) ? entry.score.toFixed(3) : '0',
+      boxJson: JSON.stringify(entry.box ?? {}),
+      fps: Number.isFinite(entry.fps) ? entry.fps.toFixed(1) : '0',
+      boxCount: Number.isFinite(entry.boxCount) ? Math.round(entry.boxCount) : 0,
+      createdAt: new Date().toISOString(),
+    })
+    .run();
+
+  const now = Date.now();
+  if (now - lastPruneCheck > 60_000) {
+    lastPruneCheck = now;
+    try {
+      sqlite
+        .prepare(
+          `DELETE FROM detection_events WHERE id NOT IN (SELECT id FROM detection_events ORDER BY id DESC LIMIT 5000)`
+        )
+        .run();
+    } catch {
+      // non-fatal prune error
+    }
+  }
+}
+
+export function queryDetectionEvents(params: {
+  projectSlug: string;
+  label?: string;
+  sinceIso?: string;
+  limit?: number;
+}) {
+  const safeLimit = Math.max(1, Math.min(200, Math.round(params.limit ?? 50)));
+  const conditions = [eq(detectionEventsTable.projectSlug, params.projectSlug)];
+  if (params.label && params.label.trim()) {
+    conditions.push(like(detectionEventsTable.label, `%${params.label.trim()}%`));
+  }
+  if (params.sinceIso && !Number.isNaN(Date.parse(params.sinceIso))) {
+    conditions.push(gte(detectionEventsTable.createdAt, params.sinceIso));
+  }
+  const rows = db
+    .select()
+    .from(detectionEventsTable)
+    .where(and(...conditions))
+    .orderBy(desc(detectionEventsTable.id))
+    .limit(safeLimit)
+    .all();
+
+  const summaryMap = new Map<string, number>();
+  for (const r of rows) {
+    summaryMap.set(r.label, (summaryMap.get(r.label) ?? 0) + 1);
+  }
+  return {
+    rows: rows.map((r) => ({
+      id: r.id,
+      projectSlug: r.projectSlug,
+      label: r.label,
+      classId: r.classId,
+      score: Number(r.score),
+      box: (() => {
+        try {
+          return JSON.parse(r.boxJson) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      })(),
+      fps: Number(r.fps),
+      boxCount: r.boxCount,
+      createdAt: r.createdAt,
+    })),
+    countsByLabel: Object.fromEntries(summaryMap.entries()),
+    totalReturned: rows.length,
+  };
+}
+
+export function listWebUiVariants(projectSlug: string): Array<{
+  id: string;
+  projectSlug: string;
+  name: string;
+  widgets: unknown[];
+  updatedAt: string;
+}> {
+  const rows = db
+    .select()
+    .from(uiDashboardVariantsTable)
+    .where(eq(uiDashboardVariantsTable.projectSlug, projectSlug))
+    .orderBy(desc(uiDashboardVariantsTable.updatedAt))
+    .all();
+
+  return rows.map((r) => {
+    let widgets: unknown[] = [];
+    try {
+      const parsed = JSON.parse(r.layoutJson);
+      widgets = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      widgets = [];
+    }
+    return {
+      id: r.id,
+      projectSlug: r.projectSlug,
+      name: r.name,
+      widgets,
+      updatedAt: r.updatedAt,
+    };
+  });
+}
+
+export function saveWebUiVariant(
+  projectSlug: string,
+  input: { id: string; name: string; widgets: unknown[] }
+): { id: string; projectSlug: string; name: string; widgets: unknown[]; updatedAt: string } {
+  const updatedAt = new Date().toISOString();
+  const safeName = String(input.name || 'Untitled Web UI').trim().slice(0, 80) || 'Untitled Web UI';
+  const layoutJson = JSON.stringify(Array.isArray(input.widgets) ? input.widgets : []);
+  db.insert(uiDashboardVariantsTable)
+    .values({
+      id: input.id,
+      projectSlug,
+      name: safeName,
+      layoutJson,
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: uiDashboardVariantsTable.id,
+      set: {
+        name: safeName,
+        layoutJson,
+        updatedAt,
+      },
+    })
+    .run();
+  return {
+    id: input.id,
+    projectSlug,
+    name: safeName,
+    widgets: Array.isArray(input.widgets) ? input.widgets : [],
+    updatedAt,
+  };
+}
+
+export function deleteWebUiVariant(projectSlug: string, id: string): boolean {
+  const info = db
+    .delete(uiDashboardVariantsTable)
+    .where(and(eq(uiDashboardVariantsTable.projectSlug, projectSlug), eq(uiDashboardVariantsTable.id, id)))
+    .run();
+  return info.changes > 0;
+}
+
+export function getWebUiLayout(projectSlug: string): { widgets: unknown[]; updatedAt: string } | null {
+  const first = listWebUiVariants(projectSlug)[0];
+  if (first) return { widgets: first.widgets, updatedAt: first.updatedAt };
+  const row = db
+    .select()
+    .from(uiDashboardsTable)
+    .where(eq(uiDashboardsTable.projectSlug, projectSlug))
+    .get();
+  if (!row) return null;
+  try {
+    const parsed = JSON.parse(row.layoutJson) as unknown[];
+    return { widgets: Array.isArray(parsed) ? parsed : [], updatedAt: row.updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+export function saveWebUiLayout(projectSlug: string, widgets: unknown[]): { updatedAt: string } {
+  const updatedAt = new Date().toISOString();
+  db.insert(uiDashboardsTable)
+    .values({
+      projectSlug,
+      layoutJson: JSON.stringify(widgets),
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: uiDashboardsTable.projectSlug,
+      set: {
+        layoutJson: JSON.stringify(widgets),
+        updatedAt,
+      },
+    })
+    .run();
+  return { updatedAt };
 }
 
 export function closeDb(): void {

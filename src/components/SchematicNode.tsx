@@ -153,6 +153,73 @@ function SchematicSymbol({ symbol, color }: { symbol: SchematicSymbolId; color: 
           <line x1="6" y1="36" x2="58" y2="36" strokeOpacity="0.25" strokeWidth="1" />
         </svg>
       );
+    case 'mjpeg':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <rect x="6" y="8" width="52" height="28" fill="#FFFFFF" />
+          <path d="M12 28L22 18L30 26L40 15L52 28" strokeWidth="1.8" />
+          <circle cx="20" cy="15" r="3" fill={stroke} fillOpacity="0.3" />
+          <text x="32" y="34" fontSize="6.5" textAnchor="middle" fill={stroke} stroke="none" fontFamily="monospace" fontWeight="700">MJPEG</text>
+        </svg>
+      );
+    case 'storage':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <rect x="12" y="8" width="40" height="28" rx="2" fill="#FFFFFF" />
+          <line x1="12" y1="18" x2="52" y2="18" />
+          <rect x="18" y="23" width="12" height="7" fill={stroke} fillOpacity="0.2" />
+          <circle cx="44" cy="26.5" r="2.2" fill={stroke} stroke="none" />
+        </svg>
+      );
+    case 'mqtt':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <circle cx="16" cy="30" r="4" fill={stroke} fillOpacity="0.2" />
+          <path d="M16 20C21.5 20 26 24.5 26 30" />
+          <path d="M16 12C26 12 34 20 34 30" />
+          <path d="M36 22H56M49 16L56 22L49 28" strokeWidth="2" />
+        </svg>
+      );
+    case 'webui':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <rect x="6" y="7" width="52" height="30" fill="#FFFFFF" />
+          <line x1="6" y1="14" x2="58" y2="14" />
+          <rect x="11" y="18" width="22" height="14" fill={stroke} fillOpacity="0.14" />
+          <rect x="37" y="18" width="16" height="6" fill={stroke} fillOpacity="0.22" />
+          <rect x="37" y="27" width="16" height="5" fill={stroke} fillOpacity="0.14" />
+        </svg>
+      );
+    case 'counter':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <rect x="8" y="6" width="48" height="32" fill="#FFFFFF" />
+          <line x1="32" y1="6" x2="32" y2="38" stroke="#DC2626" strokeDasharray="3 2" strokeWidth="2" />
+          <path d="M14 22H27M23 18L27 22L23 26" stroke="#16A34A" strokeWidth="1.9" />
+          <path d="M37 22H50M46 18L50 22L46 26" stroke="#0284C7" strokeWidth="1.9" />
+        </svg>
+      );
+    case 'custom_fn':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <rect x="10" y="7" width="44" height="30" fill="#FFFFFF" />
+          <text x="32" y="27" fontSize="14" textAnchor="middle" fill={stroke} stroke="none" fontFamily="monospace" fontWeight="700">f(x)</text>
+        </svg>
+      );
+    case 'rtos_sync':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <circle cx="22" cy="22" r="9" fill="#DCFCE7" />
+          <circle cx="42" cy="22" r="9" fill="#E0F2FE" />
+          <path d="M27 18L37 18M34 15L37 18L34 21M37 26L27 26M30 23L27 26L30 29" strokeWidth="1.6" />
+        </svg>
+      );
+    case 'i2s':
+      return (
+        <svg viewBox="0 0 64 44" className="w-14 h-10" fill="none" stroke={stroke} strokeWidth="1.8">
+          <path d="M8 22H14L18 11L23 33L28 8L33 36L38 15L42 29L46 18L50 22H56" strokeWidth="2" />
+        </svg>
+      );
     case 'gpio':
     case 'i2c':
     case 'spi':
@@ -231,14 +298,41 @@ export function SchematicNode({ id, data }: NodeProps) {
     if (nodeData.typeId === 'rtsp_server') {
       return `:${cfg.rtspPort ?? 554}${cfg.rtspPath ?? '/live'}`;
     }
+    if (nodeData.typeId === 'mjpeg_stream') {
+      return `${cfg.streamProtocol ?? 'BOTH'} · ${cfg.mjpegFps ?? 10}fps`;
+    }
+    if (nodeData.typeId === 'storage_recorder') {
+      return `${cfg.recordMode ?? 'SNAPSHOT'} · ${cfg.recordTrigger ?? 'ON_DETECTION'}`;
+    }
+    if (nodeData.typeId === 'mqtt_publisher') {
+      return `${cfg.mqttTopic ?? 'duos/detections'}`;
+    }
+    if (nodeData.typeId === 'object_counter') {
+      return `${cfg.countMode ?? 'both'} · ${cfg.countLine?.direction ?? 'both'}`;
+    }
+    if (nodeData.typeId === 'bigcore_custom_fn') {
+      return `${cfg.fnName ?? 'user_fn'}()`;
+    }
+    if (nodeData.typeId === 'i2s_audio') {
+      return `${cfg.i2sSampleRate ?? 16000}Hz · ${cfg.i2sBitDepth ?? 16}b`;
+    }
     if (nodeData.category === 'peripherals') {
       return `${cfg.pinId ?? 'unassigned'} · ${cfg.pinFunc ?? 'GPIO'}`;
     }
     if (nodeData.typeId === 'freertos_task') {
       return `P${cfg.priority ?? 3} · ${cfg.periodMs ?? 20}ms`;
     }
+    if (nodeData.typeId === 'freertos_queue') {
+      return `depth:${cfg.queueDepth ?? 8}`;
+    }
+    if (nodeData.typeId === 'freertos_timer') {
+      return `${cfg.periodMs ?? 100}ms ${cfg.timerAutoReload !== false ? 'auto' : '1x'}`;
+    }
+    if (nodeData.typeId === 'freertos_isr') {
+      return `${cfg.isrEdge ?? 'RISING'} · ${cfg.pinId ?? 'IRQ'}`;
+    }
     if (nodeData.typeId === 'mcu8051_loop') {
-      return `${cfg.loopHz ?? 100}Hz · ${cfg.mcuMode ?? 'HEARTBEAT'}`;
+      return `${cfg.loopHz ?? 100}Hz · ${(cfg.mcuCodeLang ?? 'c').toUpperCase()}`;
     }
     if (nodeData.typeId === 'mailbox_ipc') {
       return `CMD 0x${Number(cfg.cmdId ?? 1).toString(16).padStart(2, '0')} · ${cfg.structName ?? 'msg_t'}`;

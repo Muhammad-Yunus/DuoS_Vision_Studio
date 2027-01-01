@@ -11,8 +11,11 @@ export type SignalBusType =
   | 'VPSS_CHN'
   | 'TPU_TENSOR'
   | 'BBOX_DATA'
+  | 'EVENT_DATA'
   | 'BITSTREAM'
   | 'IPC_MSG'
+  | 'RTOS_SYNC'
+  | 'AUDIO_PCM'
   | 'HW_SIGNAL'
   | 'IRQ';
 
@@ -41,20 +44,28 @@ export type SchematicSymbolId =
   | 'osd'
   | 'venc'
   | 'rtsp'
+  | 'mjpeg'
+  | 'storage'
+  | 'mqtt'
+  | 'webui'
   | 'tpu'
   | 'yolo'
   | 'scrfd'
   | 'nms'
   | 'tracker'
+  | 'counter'
+  | 'custom_fn'
   | 'ipc'
   | 'freertos'
+  | 'rtos_sync'
   | 'mcu8051'
   | 'gpio'
   | 'pwm'
   | 'i2c'
   | 'spi'
   | 'uart'
-  | 'adc';
+  | 'adc'
+  | 'i2s';
 
 export interface IpcField {
   name: string;
@@ -62,10 +73,68 @@ export interface IpcField {
   comment?: string;
 }
 
+export interface CustomPortSpec {
+  id: string;
+  name: string;
+  dataType:
+    | 'int32_t'
+    | 'uint32_t'
+    | 'float'
+    | 'double'
+    | 'bool'
+    | 'const char*'
+    | 'int32_t[]'
+    | 'float[]'
+    | 'bbox_t*'
+    | 'json_str'
+    | 'macro';
+}
+
+export interface CountLineConfig {
+  orientation: 'horizontal' | 'vertical' | 'custom';
+  x1: number; // normalized 0..1
+  y1: number;
+  x2: number;
+  y2: number;
+  direction: 'left_to_right' | 'right_to_left' | 'both';
+  label?: string;
+}
+
+export interface CountZonePoint {
+  x: number; // normalized 0..1
+  y: number;
+}
+
+export type WebUiWidgetType =
+  | 'header'
+  | 'mjpeg_stream'
+  | 'counter_stats'
+  | 'nms_controls'
+  | 'snapshot_btn'
+  | 'stream_control';
+
+export interface WebUiWidget {
+  id: string;
+  type: WebUiWidgetType;
+  title: string;
+  colSpan: 1 | 2 | 3;
+  text?: string;
+  sourceNodeId?: string;
+}
+
+export interface WebUiDashboardVariant {
+  id: string;
+  projectSlug: string;
+  name: string;
+  widgets: WebUiWidget[];
+  updatedAt: string;
+}
+
 export interface NodeConfig {
   // Common
   description?: string;
-  // Video / ISP / VPSS / VENC / RTSP
+  customCode?: string;
+  // Video / ISP / VPSS / VENC / RTSP / MJPEG / Storage
   sensor?: string;
   resolution?: string;
   fps?: number;
@@ -97,6 +166,14 @@ export interface NodeConfig {
   rtspPath?: string;
   rtspTransport?: 'TCP' | 'UDP' | 'AUTO';
   maxClients?: number;
+  streamProtocol?: 'MJPEG' | 'WebRTC' | 'BOTH';
+  mjpegQuality?: number;
+  mjpegFps?: number;
+  recordMode?: 'SNAPSHOT' | 'VIDEO' | 'BOTH';
+  recordDir?: string;
+  recordTrigger?: 'CONTINUOUS' | 'ON_DETECTION' | 'INTERVAL';
+  recordIntervalSec?: number;
+  maxFiles?: number;
   showBbox?: boolean;
   showFpsHud?: boolean;
   drawBoxes?: boolean;
@@ -109,7 +186,10 @@ export interface NodeConfig {
   mqttEnabled?: boolean;
   mqttHost?: string;
   mqttPort?: number;
-  // TPU / AI
+  mqttTopic?: string;
+  mqttQos?: 0 | 1;
+  mqttIncludeRawJson?: boolean;
+  // TPU / AI / Counter / Custom Function
   modelPath?: string;
   quantization?: 'INT8' | 'BF16' | 'FP16';
   inputSize?: string;
@@ -121,6 +201,14 @@ export interface NodeConfig {
   trackerType?: 'ByteTrack' | 'SORT' | 'IOU';
   maxMissedFrames?: number;
   minTrackHits?: number;
+  countMode?: 'line' | 'zone' | 'both';
+  countLine?: CountLineConfig;
+  countZone?: CountZonePoint[];
+  countClassFilter?: string;
+  fnName?: string;
+  fnInputs?: CustomPortSpec[];
+  fnOutputs?: CustomPortSpec[];
+  webUiLayoutId?: string;
   // IPC / FreeRTOS / 8051
   cmdId?: number;
   channelName?: string;
@@ -132,8 +220,14 @@ export interface NodeConfig {
   stackSize?: number;
   periodMs?: number;
   queueDepth?: number;
+  itemType?: string;
+  semType?: 'BINARY' | 'COUNTING';
+  semMaxCount?: number;
+  timerAutoReload?: boolean;
+  isrEdge?: 'RISING' | 'FALLING' | 'BOTH';
   loopHz?: number;
-  mcuMode?: 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO';
+  mcuMode?: 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO' | 'CUSTOM';
+  mcuCodeLang?: 'c' | 'asm51';
   wakePin?: string;
   // Peripherals
   pinId?: string;
@@ -161,6 +255,10 @@ export interface NodeConfig {
   sampleRateHz?: number;
   adcVrefMv?: number;
   adcResolutionBits?: 12;
+  i2sSampleRate?: 8000 | 16000 | 32000 | 44100 | 48000;
+  i2sBitDepth?: 16 | 24 | 32;
+  i2sChannels?: 1 | 2;
+  i2sDirection?: 'TX' | 'RX' | 'DUPLEX';
   [key: string]: unknown;
 }
 
@@ -299,6 +397,25 @@ export interface ProjectBundle {
     existsOnDisk?: boolean;
     onnxInfo?: OnnxAnalysis;
   }>;
+  buildStatus?: BuildStatusInfo;
+}
+
+export interface BuildArtifactInfo {
+  name: string;
+  path: string;
+  sizeBytes: number;
+  mtime: string;
+}
+
+export interface BuildStatusInfo {
+  hasArtifacts: boolean;
+  artifacts: BuildArtifactInfo[];
+  lastBuiltAt?: string;
+  lastTarget?: EditorMode | 'all';
+  lastSuccess?: boolean;
+  lastDurationMs?: number;
+  buildFingerprint?: string;
+  isOutdated?: boolean;
 }
 
 export interface OnnxAnalysis {
@@ -519,6 +636,7 @@ export interface BuildResult {
   durationMs: number;
   logs: ConsoleEntry[];
   error?: string;
+  buildStatus?: BuildStatusInfo;
 }
 
 export type PresetLevel = 'simple' | 'intermediate' | 'advance';
@@ -527,6 +645,7 @@ export interface PresetDefinition {
   id: string;
   name: string;
   level: PresetLevel;
+  category?: string;
   description: string;
   nodes: StudioNode[];
   edges: StudioEdge[];

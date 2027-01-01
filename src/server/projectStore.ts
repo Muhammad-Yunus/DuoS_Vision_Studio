@@ -2,7 +2,10 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import {
+  BuildArtifactInfo,
+  BuildStatusInfo,
   CalibImageInfo,
+  EditorMode,
   OnnxAnalysis,
   ProjectBundle,
   ProjectMetadata,
@@ -12,7 +15,7 @@ import {
 import { DEFAULT_PRESET } from '../shared/presets.ts';
 import { calculateIonBudget, computePinAllocations } from '../shared/drc.ts';
 import { generateProjectFiles } from '../shared/codegen.ts';
-import { deleteProjectIndex, upsertProjectIndex } from './db.ts';
+import { deleteProjectIndex, listRecentBuilds, upsertProjectIndex } from './db.ts';
 import { PROJECTS_ROOT } from './paths.ts';
 import { analyzeOnnxFileOnDisk } from './tpuMlir.ts';
 
@@ -269,8 +272,145 @@ export function readProjectBundle(slug: string): ProjectBundle {
 
   const files = collectSourceFiles(dir);
   const models = readRealModels(dir);
+  const buildStatus = readProjectBuildStatus(safeSlug);
 
-  return { project, graph, pinmux, resources, files, models };
+  return { project, graph, pinmux, resources, files, models, buildStatus };
+}
+
+const KNOWN_BUILD_ARTIFACTS = [
+  { name: 'duos_vision_app.elf', rel: 'build/duos_vision_app.elf' },
+  { name: 'freertos_app.o', rel: 'build/freertos_app.o' },
+  { name: 'mcu8051_main.ihx', rel: 'build/mcu8051_main.ihx' },
+];
+
+interface BuildMetaFile {
+  builtAt: string;
+  target: EditorMode | 'all';
+  durationMs: number;
+  fingerprint: string;
+  artifacts: Array<{ name: string; path: string; sizeBytes: number }>;
+}
+
+export function computeProjectBuildFingerprint(slug: string): string {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  const hash = crypto.createHash('sha256');
+
+  const graphPath = path.join(dir, 'graph.json');
+  if (fs.existsSync(graphPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(graphPath, 'utf8')) as {
+        nodes?: unknown;
+        edges?: unknown;
+      };
+      hash.update('GRAPH:');
+      hash.update(JSON.stringify({ nodes: parsed.nodes ?? [], edges: parsed.edges ?? [] }));
+    } catch {
+      hash.update(fs.readFileSync(graphPath));
+    }
+  }
+
+  const files = collectSourceFiles(dir);
+  for (const rel of Object.keys(files).sort()) {
+    hash.update(`\nFILE:${rel}\n`);
+    hash.update(files[rel]);
+  }
+
+  return hash.digest('hex').slice(0, 24);
+}
+
+export function writeProjectBuildMeta(
+  slug: string,
+  meta: {
+    target: EditorMode | 'all';
+    durationMs: number;
+    artifacts: Array<{ name: string; path: string; sizeBytes: number }>;
+  }
+): BuildStatusInfo {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  const buildDir = path.join(dir, 'build');
+  fs.mkdirSync(buildDir, { recursive: true });
+  const payload: BuildMetaFile = {
+    builtAt: new Date().toISOString(),
+    target: meta.target,
+    durationMs: meta.durationMs,
+    fingerprint: computeProjectBuildFingerprint(safeSlug),
+    artifacts: meta.artifacts,
+  };
+  writeFileAtomic(path.join(buildDir, 'build_meta.json'), JSON.stringify(payload, null, 2));
+  return readProjectBuildStatus(safeSlug);
+}
+
+export function readProjectBuildStatus(slug: string): BuildStatusInfo {
+  const safeSlug = sanitizeSlug(slug);
+  const dir = resolveProjectDir(safeSlug);
+  const artifacts: BuildArtifactInfo[] = [];
+
+  for (const item of KNOWN_BUILD_ARTIFACTS) {
+    const abs = path.join(dir, item.rel);
+    if (!fs.existsSync(abs)) continue;
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isFile() && stat.size > 0) {
+        artifacts.push({
+          name: item.name,
+          path: item.rel,
+          sizeBytes: stat.size,
+          mtime: stat.mtime.toISOString(),
+        });
+      }
+    } catch {
+      // ignore unreadable stat
+    }
+  }
+
+  let meta: BuildMetaFile | null = null;
+  const metaPath = path.join(dir, 'build', 'build_meta.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as BuildMetaFile;
+    } catch {
+      meta = null;
+    }
+  }
+
+  let lastDbBuild: ReturnType<typeof listRecentBuilds>[number] | undefined;
+  try {
+    lastDbBuild = listRecentBuilds(safeSlug)[0];
+  } catch {
+    lastDbBuild = undefined;
+  }
+
+  const hasArtifacts = artifacts.length > 0;
+  const latestMtime = artifacts
+    .map((a) => a.mtime)
+    .sort()
+    .at(-1);
+
+  const currentFp = hasArtifacts && meta?.fingerprint ? computeProjectBuildFingerprint(safeSlug) : undefined;
+  const isOutdated = Boolean(hasArtifacts && meta?.fingerprint && currentFp && meta.fingerprint !== currentFp);
+
+  const validTarget =
+    meta?.target === 'big_core' || meta?.target === 'little_core' || meta?.target === 'mcu_8051' || meta?.target === 'all'
+      ? meta.target
+      : lastDbBuild?.target === 'big_core' ||
+          lastDbBuild?.target === 'little_core' ||
+          lastDbBuild?.target === 'mcu_8051' ||
+          lastDbBuild?.target === 'all'
+        ? (lastDbBuild.target as EditorMode | 'all')
+        : undefined;
+
+  return {
+    hasArtifacts,
+    artifacts,
+    lastBuiltAt: meta?.builtAt ?? latestMtime ?? (lastDbBuild?.success ? lastDbBuild.createdAt : undefined),
+    lastTarget: validTarget,
+    lastSuccess: hasArtifacts ? (meta ? true : Boolean(lastDbBuild?.success ?? true)) : lastDbBuild ? Boolean(lastDbBuild.success) : undefined,
+    lastDurationMs: meta?.durationMs ?? lastDbBuild?.durationMs,
+    buildFingerprint: meta?.fingerprint,
+    isOutdated,
+  };
 }
 
 export function projectExists(slug: string): boolean {

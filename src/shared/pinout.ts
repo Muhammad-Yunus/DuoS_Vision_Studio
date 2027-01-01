@@ -77,6 +77,13 @@ export const PIN_BY_ID: Record<string, PinDefinition> = Object.fromEntries(
   ALL_PINS.map((pin) => [pin.id, pin])
 );
 
+export const PWR_8051_PIN_IDS = new Set(['J4-47', 'J4-48', 'J4-49', 'J4-50']);
+
+export function isPinAccessibleBy8051(pinId: string | undefined): boolean {
+  if (!pinId) return false;
+  return PWR_8051_PIN_IDS.has(pinId);
+}
+
 export function getPinsForPeripheral(typeId: string): PinDefinition[] {
   const usable = ALL_PINS.filter((p) => p.category !== 'power');
   switch (typeId) {
@@ -90,6 +97,8 @@ export function getPinsForPeripheral(typeId: string): PinDefinition[] {
       return usable.filter((p) => p.altFunctions.some((f) => f.includes('UART')));
     case 'adc_read':
       return usable.filter((p) => p.altFunctions.some((f) => f.startsWith('ADC')));
+    case 'i2s_audio':
+      return usable.filter((p) => p.altFunctions.some((f) => f.startsWith('I2S_')));
     default:
       return usable;
   }

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import {
   BuildResult,
+  BuildStatusInfo,
   ConsoleEntry,
   DrcIssue,
   EditorMode,
@@ -26,6 +27,7 @@ import {
 } from '../shared/drc.ts';
 import { createNodeFromTemplate, estimateNodeIonMb } from '../shared/nodeCatalog.ts';
 import { generateProjectFiles } from '../shared/codegen.ts';
+import { preserveUserCodeRegions } from '../shared/userCodeRegions.ts';
 
 function makeConsole(
   channel: ConsoleEntry['channel'],
@@ -85,6 +87,7 @@ interface StudioState {
   dirty: boolean;
   saving: boolean;
   backendError: string | null;
+  buildStatus: BuildStatusInfo;
   boardStatus: BoardConnectionState;
 
   // IDE UI mode
@@ -294,8 +297,17 @@ function recomputeGraphState(
   const generated = generateProjectFiles(projectName, nextNodes, nextEdges);
   const files: Record<string, string> = { ...generated };
   if (manualContext) {
+    for (const [path, nextCode] of Object.entries(generated)) {
+      const prevCode = manualContext.prevFiles[path];
+      if (!prevCode) continue;
+      if (manualContext.manualFiles[path]) {
+        files[path] = prevCode;
+      } else {
+        files[path] = preserveUserCodeRegions(prevCode, nextCode);
+      }
+    }
     for (const [path, isManual] of Object.entries(manualContext.manualFiles)) {
-      if (isManual && path in manualContext.prevFiles) {
+      if (isManual && path in manualContext.prevFiles && !(path in files)) {
         files[path] = manualContext.prevFiles[path];
       }
     }
@@ -345,6 +357,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   dirty: false,
   saving: false,
   backendError: null,
+  buildStatus: {
+    hasArtifacts: false,
+    artifacts: [],
+  },
   boardStatus: {
     status: 'unknown',
     reachable: false,
@@ -550,13 +566,24 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       osd_overlay: 'OSD',
       venc_enc: 'VENC',
       rtsp_server: 'RTSP',
+      mjpeg_stream: 'MJPEG',
+      storage_recorder: 'REC',
+      web_ui_sink: 'WebUI',
+      mqtt_publisher: 'MQTT',
       tpu_model: 'TPU',
       yolov8_detector: 'YOLO',
       scrfd_detector: 'SCRFD',
       nms_postproc: 'NMS',
       object_tracker: 'TRK',
+      object_counter: 'CNT',
+      bigcore_custom_fn: 'CFn',
       mailbox_ipc: 'IPC_Bridge',
       freertos_task: 'Task_LC',
+      freertos_mutex: 'Mtx',
+      freertos_semaphore: 'Sem',
+      freertos_queue: 'Que',
+      freertos_timer: 'Tmr',
+      freertos_isr: 'ISR',
       mcu8051_loop: 'MCU8051',
       gpio_pin: 'GPIO',
       pwm_out: 'PWM',
@@ -564,6 +591,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       spi_master: 'SPI',
       uart_comm: 'UART',
       adc_read: 'ADC',
+      i2s_audio: 'I2S',
     };
     const prefix = prefixMap[typeId] ?? 'Node';
     while (s.nodes.some((n) => n.id === `${prefix}_${idx}` || n.data.instanceName === `${prefix}_${idx}`)) {
@@ -742,15 +770,23 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     }),
 
   regenerateFiles: () =>
-    set((s) => ({
-      files: generateProjectFiles(s.project.name, s.nodes, s.edges),
-      manualFiles: {},
-      dirty: true,
-      consoleLogs: [
-        ...s.consoleLogs.slice(-399),
-        makeConsole('build', 'INFO', 'Regenerated C, CMakeLists.txt, FreeRTOS, 8051, and pinmux_setup.sh from current graph (manual edits reset).'),
-      ],
-    })),
+    set((s) => {
+      const generated = generateProjectFiles(s.project.name, s.nodes, s.edges);
+      const merged: Record<string, string> = {};
+      for (const [p, nextCode] of Object.entries(generated)) {
+        const prevCode = s.files[p];
+        merged[p] = prevCode ? preserveUserCodeRegions(prevCode, nextCode) : nextCode;
+      }
+      return {
+        files: merged,
+        manualFiles: {},
+        dirty: true,
+        consoleLogs: [
+          ...s.consoleLogs.slice(-399),
+          makeConsole('build', 'INFO', 'Regenerated C, CMakeLists.txt, FreeRTOS, 8051, and pinmux_setup.sh (USER CODE BEGIN/END regions preserved).'),
+        ],
+      };
+    }),
 
   loadPreset: (presetId) => {
     const preset = STUDIO_PRESETS.find((p) => p.id === presetId);
@@ -810,6 +846,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       baudRate: bundle.project.baudRate ?? s.baudRate,
       dirty: false,
       backendError: null,
+      buildStatus: bundle.buildStatus ?? { hasArtifacts: false, artifacts: [] },
       boardStatus:
         s.project.boardIp !== bundle.project.boardIp ||
         s.project.sshUser !== bundle.project.sshUser ||
@@ -914,10 +951,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         throw new Error(err.error || 'Save failed');
       }
+      const savedBundle = (await resp.json().catch(() => null)) as ProjectBundle | null;
       set((prev) => ({
         saving: false,
         dirty: false,
         backendError: null,
+        buildStatus: savedBundle?.buildStatus ?? prev.buildStatus,
         consoleLogs: [
           ...prev.consoleLogs.slice(-399),
           makeConsole('build', 'OK', `Saved project to ./projects/${prev.project.slug}/`),
@@ -940,6 +979,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   buildProject: async (target) => {
     const s = get();
+    const drcErrors = s.drcIssues.filter((i) => i.severity === 'error');
+    if (drcErrors.length > 0) {
+      set((prev) => ({
+        consoleTab: 'problems',
+        consoleCollapsed: false,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole(
+            'build',
+            'ERROR',
+            `Build blocked: resolve ${drcErrors.length} DRC error(s) first (Save is still allowed).`
+          ),
+        ],
+      }));
+      return null;
+    }
     const buildTarget = target ?? s.editorMode;
     set({ isBuilding: true, consoleTab: 'build', consoleCollapsed: false });
     const saved = await get().saveProjectToServer();
@@ -955,7 +1010,10 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         body: JSON.stringify({ slug: currentSlug, target: buildTarget }),
       });
       const data = (await resp.json()) as BuildResult & { error?: string };
-      set({ isBuilding: false });
+      set((prev) => ({
+        isBuilding: false,
+        buildStatus: data.buildStatus ?? prev.buildStatus,
+      }));
       if (!resp.ok && !Array.isArray(data.logs)) {
         throw new Error(data.error || `Build failed (HTTP ${resp.status})`);
       }
@@ -974,6 +1032,51 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   deployProject: async () => {
     const s = get();
+    const drcErrors = s.drcIssues.filter((i) => i.severity === 'error');
+    if (drcErrors.length > 0) {
+      set((prev) => ({
+        consoleTab: 'problems',
+        consoleCollapsed: false,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'ERROR', `Flash blocked: resolve ${drcErrors.length} DRC error(s) first.`),
+        ],
+      }));
+      return;
+    }
+    if (!s.buildStatus.hasArtifacts) {
+      set((prev) => ({
+        consoleTab: 'build',
+        consoleCollapsed: false,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'ERROR', 'Flash blocked: project has not been built yet. Run Build first.'),
+        ],
+      }));
+      return;
+    }
+    if (s.dirty || s.buildStatus.isOutdated) {
+      set((prev) => ({
+        consoleTab: 'build',
+        consoleCollapsed: false,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'ERROR', 'Flash blocked: canvas or source changed since last build. Rebuild first.'),
+        ],
+      }));
+      return;
+    }
+    if (!s.boardStatus.sshOk) {
+      set((prev) => ({
+        consoleTab: 'build',
+        consoleCollapsed: false,
+        consoleLogs: [
+          ...prev.consoleLogs.slice(-399),
+          makeConsole('build', 'ERROR', 'Flash blocked: SSH is not connected to Milk-V Duo S.'),
+        ],
+      }));
+      return;
+    }
     set({ isDeploying: true, consoleTab: 'build', consoleCollapsed: false });
     try {
       const resp = await fetch('/api/deploy', {

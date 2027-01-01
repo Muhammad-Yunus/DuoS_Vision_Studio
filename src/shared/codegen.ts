@@ -192,6 +192,37 @@ ${
   const adcNode = sorted.find((n) => n.data.typeId === 'adc_read');
   const mcuNode = sorted.find((n) => n.data.typeId === 'mcu8051_loop');
   const periphNodes = sorted.filter((n) => n.data.category === 'peripherals');
+  const mqttNode = sorted.find((n) => n.data.typeId === 'mqtt_publisher');
+  const counterNode = sorted.find((n) => n.data.typeId === 'object_counter');
+  const storageNode = sorted.find((n) => n.data.typeId === 'storage_recorder');
+  const i2sNode = sorted.find((n) => n.data.typeId === 'i2s_audio');
+  const customFnNodes = sorted.filter((n) => n.data.typeId === 'bigcore_custom_fn');
+  const rtosTasks = sorted.filter((n) => n.data.typeId === 'freertos_task');
+  const rtosMutexes = sorted.filter((n) => n.data.typeId === 'freertos_mutex');
+  const rtosSems = sorted.filter((n) => n.data.typeId === 'freertos_semaphore');
+  const rtosQueues = sorted.filter((n) => n.data.typeId === 'freertos_queue');
+  const rtosTimers = sorted.filter((n) => n.data.typeId === 'freertos_timer');
+  const rtosIsrs = sorted.filter((n) => n.data.typeId === 'freertos_isr');
+  const mqttTopic = escapeCString(String(mqttNode?.data.config.mqttTopic ?? 'duos/detections'));
+  const mqttHostCfg = escapeCString(String(mqttNode?.data.config.mqttHost ?? '127.0.0.1'));
+  const mqttPortCfg = Math.max(1, Math.min(65535, Number(mqttNode?.data.config.mqttPort ?? 1883)));
+  const mqttEnabledCfg = mqttNode ? Boolean(mqttNode.data.config.mqttEnabled ?? true) : true;
+  const ipcFields = Array.isArray(ipcNode?.data.config.structFields) && ipcNode.data.config.structFields.length > 0
+    ? ipcNode.data.config.structFields
+    : [
+        { name: 'class_id', type: 'uint8_t' as const, comment: 'Detected class ID' },
+        { name: 'x_norm', type: 'uint8_t' as const, comment: 'Normalized X (0..255)' },
+        { name: 'y_norm', type: 'uint8_t' as const, comment: 'Normalized Y (0..255)' },
+        { name: 'conf_pct', type: 'uint8_t' as const, comment: 'Confidence (0..100)' },
+      ];
+  const ipcFieldDecls = ipcFields
+    .map((f) => {
+      const safeName = String(f.name || 'field').replace(/[^a-zA-Z0-9_]/g, '_') || 'field';
+      const cType = f.type || 'uint8_t';
+      const cmt = f.comment ? ` /* ${f.comment.replace(/\*\//g, '')} */` : '';
+      return `        ${cType} ${safeName};${cmt}`;
+    })
+    .join('\n');
 
   const sensorName = escapeCString(String(camNode?.data.config.sensor ?? 'OV5647'));
   const useOv5647 = !camNode || sensorName.toUpperCase().includes('OV5647');
@@ -471,6 +502,94 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define TRACKER_TYPE        "${trackerType}"
 #define TRACKER_MAX_MISSED  ${trackerMaxMissed}
 #define TRACKER_MIN_HITS    ${trackerMinHits}
+#define MQTT_ENABLED        ${mqttEnabledCfg ? 1 : 0}
+#define MQTT_HOST           "${mqttHostCfg}"
+#define MQTT_PORT           ${mqttPortCfg}
+#define MQTT_TOPIC          "${mqttTopic}"
+${
+  storageNode
+    ? `#define REC_ENABLED         1
+#define REC_MODE            "${escapeCString(String(storageNode.data.config.recordMode ?? 'BOTH'))}"
+#define REC_DIR             "${escapeCString(String(storageNode.data.config.recordDir ?? '/mnt/data/recordings'))}"
+#define REC_TRIGGER         "${escapeCString(String(storageNode.data.config.recordTrigger ?? 'ON_DETECTION'))}"
+#define REC_INTERVAL_SEC    ${Math.max(1, Number(storageNode.data.config.recordIntervalSec ?? 5))}
+#define REC_MAX_FILES       ${Math.max(1, Number(storageNode.data.config.maxFiles ?? 200))}`
+    : '#define REC_ENABLED         0'
+}
+${
+  i2sNode
+    ? `#define I2S_ENABLED         1
+#define I2S_SAMPLE_RATE     ${Number(i2sNode.data.config.i2sSampleRate ?? 16000)}
+#define I2S_BIT_DEPTH       ${Number(i2sNode.data.config.i2sBitDepth ?? 16)}
+#define I2S_CHANNELS        ${Number(i2sNode.data.config.i2sChannels ?? 1)}
+#define I2S_DIR             "${escapeCString(String(i2sNode.data.config.i2sDirection ?? 'DUPLEX'))}"`
+    : '#define I2S_ENABLED         0'
+}
+/* USER CODE BEGIN DEFINES */
+/* USER CODE END DEFINES */
+
+${
+  counterNode
+    ? (() => {
+        const line = counterNode.data.config.countLine ?? {
+          orientation: 'horizontal' as const,
+          x1: 0.1,
+          y1: 0.55,
+          x2: 0.9,
+          y2: 0.55,
+          direction: 'both' as const,
+        };
+        const zone = Array.isArray(counterNode.data.config.countZone) && counterNode.data.config.countZone.length >= 3
+          ? counterNode.data.config.countZone
+          : [
+              { x: 0.2, y: 0.25 },
+              { x: 0.8, y: 0.25 },
+              { x: 0.8, y: 0.8 },
+              { x: 0.2, y: 0.8 },
+            ];
+        const dirEnum = line.direction === 'left_to_right' ? 1 : line.direction === 'right_to_left' ? 2 : 0;
+        const zoneXs = zone.map((p) => `${Number(p.x).toFixed(4)}f`).join(', ');
+        const zoneYs = zone.map((p) => `${Number(p.y).toFixed(4)}f`).join(', ');
+        return `/* Real Line & Zone Counter engine (mode=${counterNode.data.config.countMode ?? 'both'}) */
+static volatile uint32_t g_line_in_count = 0U;
+static volatile uint32_t g_line_out_count = 0U;
+static volatile uint32_t g_zone_count = 0U;
+static const float k_cnt_x1 = ${Number(line.x1).toFixed(4)}f, k_cnt_y1 = ${Number(line.y1).toFixed(4)}f;
+static const float k_cnt_x2 = ${Number(line.x2).toFixed(4)}f, k_cnt_y2 = ${Number(line.y2).toFixed(4)}f;
+static const int k_cnt_dir = ${dirEnum}; /* 0=both, 1=L->R, 2=R->L */
+static const float k_zone_x[] = { ${zoneXs} };
+static const float k_zone_y[] = { ${zoneYs} };
+static const int k_zone_n = ${zone.length};
+
+static int duos_point_in_zone(float px, float py) {
+    int inside = 0;
+    for (int i = 0, j = k_zone_n - 1; i < k_zone_n; j = i++) {
+        float xi = k_zone_x[i], yi = k_zone_y[i];
+        float xj = k_zone_x[j], yj = k_zone_y[j];
+        int intersect = ((yi > py) != (yj > py)) &&
+                        (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6f) + xi);
+        if (intersect) inside = !inside;
+    }
+    return inside;
+}
+
+static int duos_line_side(float px, float py) {
+    float cross = (k_cnt_x2 - k_cnt_x1) * (py - k_cnt_y1) - (k_cnt_y2 - k_cnt_y1) * (px - k_cnt_x1);
+    return cross > 0.0f ? 1 : (cross < 0.0f ? -1 : 0);
+}
+
+static void duos_update_line_crossing(int prev_side, int curr_side) {
+    if (prev_side == 0 || curr_side == 0 || prev_side == curr_side) return;
+    if (prev_side < 0 && curr_side > 0) {
+        if (k_cnt_dir == 0 || k_cnt_dir == 1) g_line_in_count++;
+    } else if (prev_side > 0 && curr_side < 0) {
+        if (k_cnt_dir == 0 || k_cnt_dir == 2) g_line_out_count++;
+    }
+}
+`;
+      })()
+    : ''
+}
 #define VENC_WIDTH          ${vencRes.w}
 #define VENC_HEIGHT         ${vencRes.h}
 #define VENC_FPS            ${fps}
@@ -1441,6 +1560,56 @@ static int send_mailbox_ipc(${structName} msg) {
     return 0;
 }
 
+${customFnNodes
+  .map((fn) => {
+    const fnName = String(fn.data.config.fnName ?? 'custom_fn').replace(/[^a-zA-Z0-9_]/g, '_') || 'custom_fn';
+    const mapInType = (dt: string) => {
+      switch (dt) {
+        case 'int32_t[]':
+          return 'const int32_t*';
+        case 'float[]':
+          return 'const float*';
+        case 'json_str':
+          return 'const char*';
+        case 'macro':
+          return 'int32_t';
+        case 'bbox_t*':
+          return 'const void*';
+        default:
+          return dt;
+      }
+    };
+    const mapOutType = (dt: string) => {
+      switch (dt) {
+        case 'int32_t[]':
+          return 'int32_t**';
+        case 'float[]':
+          return 'float**';
+        case 'json_str':
+          return 'char**';
+        case 'macro':
+          return 'int32_t*';
+        case 'bbox_t*':
+          return 'void**';
+        default:
+          return `${dt}*`;
+      }
+    };
+    const ins = Array.isArray(fn.data.config.fnInputs) ? fn.data.config.fnInputs : [];
+    const outs = Array.isArray(fn.data.config.fnOutputs) ? fn.data.config.fnOutputs : [];
+    const params = [
+      ...ins.map((p, i) => `${mapInType(p.dataType)} ${String(p.name || `in_${i}`).replace(/[^a-zA-Z0-9_]/g, '_')}`),
+      ...outs.map((p, i) => `${mapOutType(p.dataType)} ${String(p.name || `out_${i}`).replace(/[^a-zA-Z0-9_]/g, '_')}`),
+    ];
+    const body = String(fn.data.config.customCode ?? '/* custom logic */').trimEnd();
+    return `/* Scoped Big Core Custom C node: ${fn.data.instanceName} */
+static void ${fnName}(${params.length ? params.join(', ') : 'void'}) {
+${body.split('\n').map((l) => `    ${l}`).join('\n')}
+}
+`;
+  })
+  .join('\n')}
+
 ${
   vencNode && rtspNode
     ? `/* ── Lightweight Zero-Dependency RTSP/TCP (RFC 2326 + RFC 6184 H.264) ── */
@@ -2322,7 +2491,7 @@ ${
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
-                            mqtt_publish_qos0("duos/detections", djson);
+                            if (MQTT_ENABLED) mqtt_publish_qos0(MQTT_TOPIC, djson);
                         }
                     }
                 }
@@ -2440,7 +2609,7 @@ ${hasClassFilter ? '                            if (!is_class_enabled(obj_meta.i
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
-                            mqtt_publish_qos0("duos/detections", djson);
+                            if (MQTT_ENABLED) mqtt_publish_qos0(MQTT_TOPIC, djson);
                         }
                     }
                 }
@@ -2640,15 +2809,21 @@ echo "[OK] Pinmux configuration applied."
  * DuoS Vision Studio — Generated Little Core FreeRTOS Application
  * Target      : Milk-V Duo S (SG2000, RISC-V C906 @ 700MHz FreeRTOS)
  * Toolchain   : riscv64-unknown-elf-gcc
+ * Tasks       : ${rtosTasks.length} | Mutexes: ${rtosMutexes.length} | Semaphores: ${rtosSems.length} | Queues: ${rtosQueues.length} | Timers: ${rtosTimers.length} | ISRs: ${rtosIsrs.length}
  * Peripherals : ${freertosPeripherals.length ? freertosPeripherals.join(' | ') : 'None'}
  */
 
 #include <stdio.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "semphr.h"
+#include "timers.h"
 #include "cvi_mailbox.h"
+/* USER CODE BEGIN INCLUDES */
+/* USER CODE END INCLUDES */
 
 #define IPC_CMD_ID          0x${cmdId.toString(16).padStart(2, '0')}
 #define TASK_PRIORITY       (${Math.max(1, Math.min(7, Number(taskNode?.data.config.priority ?? 3)))})
@@ -2659,19 +2834,24 @@ echo "[OK] Pinmux configuration applied."
 #define PWM_DUTY_PERMILLE   (${Math.round(pwmDutyPct * 10)})
 #define PWM_POLARITY        "${pwmPolarity}"
 #define PWM_PIN_FUNC        "${escapeCString(String(pwmNode?.data.config.pinFunc ?? 'PWM_4'))}"
+/* USER CODE BEGIN DEFINES */
+/* USER CODE END DEFINES */
 
-/* Matches Big Core 32-bit packed cmdqu_t.param_ptr bit layout */
+/* Matches Big Core mailbox_ipc structFields layout */
 typedef union {
     struct __attribute__((packed)) {
-        uint8_t class_id;
-        uint8_t x_norm;
-        uint8_t y_norm;
-        uint8_t conf_pct;
+${ipcFieldDecls}
     } fields;
     uint32_t raw;
 } ${structName};
 
 static QueueHandle_t g_ipc_queue = NULL;
+${rtosMutexes.map((m) => `static SemaphoreHandle_t g_mtx_${m.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} = NULL;`).join('\n')}
+${rtosSems.map((s) => `static SemaphoreHandle_t g_sem_${s.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} = NULL;`).join('\n')}
+${rtosQueues.map((q) => `static QueueHandle_t g_que_${q.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} = NULL;`).join('\n')}
+${rtosTimers.map((t) => `static TimerHandle_t g_tmr_${t.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} = NULL;`).join('\n')}
+/* USER CODE BEGIN GLOBALS */
+/* USER CODE END GLOBALS */
 
 void mailbox_rx_isr(uint8_t cmd_id, uint32_t param) {
     if (cmd_id != IPC_CMD_ID || g_ipc_queue == NULL) return;
@@ -2683,63 +2863,155 @@ void mailbox_rx_isr(uint8_t cmd_id, uint32_t param) {
     }
 }
 
-static void vVisionControlTask(void *pvParameters) {
+${rtosIsrs
+  .map((isr) => {
+    const safe = isr.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const body = String(isr.data.config.customCode ?? 'BaseType_t woken = pdFALSE;\n(void)woken;').trimEnd();
+    return `/* External GPIO/IRQ ISR: ${isr.data.instanceName} (edge=${isr.data.config.isrEdge ?? 'RISING'}) */
+void ext_isr_${safe}(void) {
+${body.split('\n').map((l) => `    ${l}`).join('\n')}
+}
+`;
+  })
+  .join('\n')}
+${rtosTimers
+  .map((tmr) => {
+    const safe = tmr.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const body = String(tmr.data.config.customCode ?? '/* periodic callback */').trimEnd();
+    return `/* FreeRTOS Soft Timer callback: ${tmr.data.instanceName} */
+static void vTimerCb_${safe}(TimerHandle_t xTimer) {
+    (void)xTimer;
+${body.split('\n').map((l) => `    ${l}`).join('\n')}
+}
+`;
+  })
+  .join('\n')}
+${(rtosTasks.length > 0 ? rtosTasks : [])
+  .map((t) => {
+    const safe = t.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const period = Math.max(1, Number(t.data.config.periodMs ?? 20));
+    const prio = Math.max(1, Math.min(7, Number(t.data.config.priority ?? 3)));
+    const body = String(
+      t.data.config.customCode ??
+        '/* Add task logic here or edit in the Task inspector */'
+    ).trimEnd();
+    return `static void vTask_${safe}(void *pvParameters) {
     (void)pvParameters;
     ${structName} rx_msg;
     TickType_t last_wake = xTaskGetTickCount();
-
-    printf("[RTOS] %s started (prio=%d, period=%dms, queue=%d, pwm=%s @ %dHz duty=%d.%d%% pol=%s)\\n",
-           "${escapeCString(taskNode?.data.instanceName ?? 'Task_LC_0')}",
-           TASK_PRIORITY, TASK_PERIOD_MS, QUEUE_DEPTH, PWM_PIN_FUNC, PWM_FREQ_HZ,
-           PWM_DUTY_PERMILLE / 10, PWM_DUTY_PERMILLE % 10, PWM_POLARITY);
+    printf("[RTOS] %s started (prio=%d, period=%dms)\\n", "${escapeCString(t.data.instanceName)}", ${prio}, ${period});
 
     for (;;) {
-        if (xQueueReceive(g_ipc_queue, &rx_msg, pdMS_TO_TICKS(TASK_PERIOD_MS)) == pdTRUE) {
-            /* Normalized coordinate 0..255 -> 5%..10% servo pulse width */
-            uint32_t duty_permille = 50U + ((uint32_t)rx_msg.fields.x_norm * 50U) / 255U;
-            (void)duty_permille;
-        }
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TASK_PERIOD_MS));
+        bool has_ipc_msg = (xQueueReceive(g_ipc_queue, &rx_msg, 0) == pdTRUE);
+        (void)has_ipc_msg;
+${body.split('\n').map((l) => `        ${l}`).join('\n')}
+        /* USER CODE BEGIN LOOP_${safe.toUpperCase()} */
+        /* USER CODE END LOOP_${safe.toUpperCase()} */
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(${period}));
     }
 }
-
+`;
+  })
+  .join('\n')}
 int freertos_user_app_init(void) {
     g_ipc_queue = xQueueCreate(QUEUE_DEPTH, sizeof(${structName}));
     if (g_ipc_queue == NULL) {
         printf("[RTOS][ERROR] Failed to allocate IPC queue\\n");
         return -1;
     }
-    BaseType_t ok = xTaskCreate(
-        vVisionControlTask,
-        "${escapeCString(taskNode?.data.instanceName ?? 'Task_LC_0')}",
-        TASK_STACK_WORDS,
-        NULL,
-        TASK_PRIORITY,
-        NULL
-    );
-    return (ok == pdPASS) ? 0 : -1;
+${rtosMutexes.map((m) => `    g_mtx_${m.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} = xSemaphoreCreateMutex();`).join('\n')}
+${rtosSems
+  .map((s) => {
+    const safe = s.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const isCount = String(s.data.config.semType ?? 'BINARY') === 'COUNTING';
+    const maxCnt = Math.max(1, Number(s.data.config.semMaxCount ?? 8));
+    return isCount
+      ? `    g_sem_${safe} = xSemaphoreCreateCounting(${maxCnt}, 0);`
+      : `    g_sem_${safe} = xSemaphoreCreateBinary();`;
+  })
+  .join('\n')}
+${rtosQueues
+  .map((q) => {
+    const safe = q.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const depth = Math.max(1, Number(q.data.config.queueDepth ?? 16));
+    const itemType = String(q.data.config.itemType ?? 'uint32_t').replace(/[^a-zA-Z0-9_ ]/g, '') || 'uint32_t';
+    return `    g_que_${safe} = xQueueCreate(${depth}, sizeof(${itemType}));`;
+  })
+  .join('\n')}
+${rtosTimers
+  .map((t) => {
+    const safe = t.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const period = Math.max(1, Number(t.data.config.periodMs ?? 500));
+    const autoReload = t.data.config.timerAutoReload !== false ? 'pdTRUE' : 'pdFALSE';
+    return `    g_tmr_${safe} = xTimerCreate("${escapeCString(t.data.instanceName)}", pdMS_TO_TICKS(${period}), ${autoReload}, NULL, vTimerCb_${safe});
+    if (g_tmr_${safe} != NULL) xTimerStart(g_tmr_${safe}, 0);`;
+  })
+  .join('\n')}
+    /* USER CODE BEGIN INIT */
+    /* USER CODE END INIT */
+${rtosTasks
+  .map((t) => {
+    const safe = t.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    const stackWords = Math.max(256, Math.round(Number(t.data.config.stackSize ?? 4096) / 4));
+    const prio = Math.max(1, Math.min(7, Number(t.data.config.priority ?? 3)));
+    return `    if (xTaskCreate(vTask_${safe}, "${escapeCString(t.data.instanceName)}", ${stackWords}, NULL, ${prio}, NULL) != pdPASS) return -1;`;
+  })
+  .join('\n')}
+    return 0;
 }
 `;
 
-  const mcuLoopHz = Math.max(1, Math.min(1000, Number(mcuNode?.data.config.loopHz ?? 100)));
+  const mcuLoopHz = Math.max(1, Math.min(1000, Number(mcuNode?.data.config.loopHz ?? 2)));
   const mcuMode = escapeCString(String(mcuNode?.data.config.mcuMode ?? 'HEARTBEAT'));
   const mcuWakePin = escapeCString(String(mcuNode?.data.config.wakePin ?? 'J4-47'));
+  const mcuCodeLang = String(mcuNode?.data.config.mcuCodeLang ?? 'c');
+  const mcuCustomCode = String(
+    mcuNode?.data.config.customCode ??
+      'heartbeat ^= 0x01;\nif (heartbeat) P1 |= 0x01;\nelse P1 &= (uint8_t)~0x01;'
+  ).trimEnd();
   const mcu8051C = `/*
- * DuoS Vision Studio — Generated SG2000 8051 MCU Firmware
- * Target   : Internal 8051 subsystem (low-power wake / auxiliary IO)
- * Mode     : ${mcuMode}
- * Wake Pin : ${mcuWakePin}
+ * DuoS Vision Studio — Generated SG2000 DW8051 RTC/PWR Firmware
+ * Target   : Internal 8051 subsystem (native PWR pins J4-47..J4-50 only)
+ * Mode     : ${mcuMode} | Language: ${mcuCodeLang.toUpperCase()}
+ * Wake Pin : ${mcuWakePin} (PWR_GPIO_0..3 / MCU_I2C / PWR_UART0)
  * Compiler : sdcc -mmcs51 mcu8051_main.c
  */
 
 #include <stdint.h>
+/* USER CODE BEGIN INCLUDES */
+/* USER CODE END INCLUDES */
 
 #define LOOP_HZ     ${mcuLoopHz}
+#define IPC_CMD_ID  0x${cmdId.toString(16).padStart(2, '0')}
 #define MCU_MODE    "${mcuMode}"
 #define WAKE_PIN    "${mcuWakePin}"
+/* USER CODE BEGIN DEFINES */
+/* USER CODE END DEFINES */
 
 __sfr __at(0x80) P0;
 __sfr __at(0x90) P1;
+__sfr __at(0xA0) P2;
+__sfr __at(0xB0) P3;
+__sfr __at(0x88) TCON;
+__sfr __at(0x89) TMOD;
+__sfr __at(0x8A) TL0;
+__sfr __at(0x8B) TL1;
+__sfr __at(0x8C) TH0;
+__sfr __at(0x8D) TH1;
+__sfr __at(0xA8) IE;
+__sfr __at(0xB8) IP;
+__sfr __at(0xD0) PSW;
+__sfr __at(0x98) SCON;
+__sfr __at(0x99) SBUF;
+
+typedef struct {
+${ipcFieldDecls}
+} ipc_rx_data_t;
+
+volatile uint8_t ipc_rx_flag = 0;
+volatile ipc_rx_data_t ipc_rx_data;
+/* USER CODE BEGIN GLOBALS */
+/* USER CODE END GLOBALS */
 
 static void delay_ms(uint16_t ms) {
     volatile uint16_t i, j;
@@ -2754,14 +3026,17 @@ void main(void) {
     uint8_t heartbeat = 0;
     P0 = 0x00;
     P1 = 0x00;
+    /* USER CODE BEGIN INIT */
+    /* USER CODE END INIT */
 
     while (1) {
-        heartbeat ^= 0x01;
-        if (heartbeat) {
-            P1 |= 0x01;
-        } else {
-            P1 &= (uint8_t)~0x01;
-        }
+${
+  mcuCodeLang === 'asm51'
+    ? `        __asm\n${mcuCustomCode.split('\n').map((l) => `        ${l}`).join('\n')}\n        __endasm;`
+    : mcuCustomCode.split('\n').map((l) => `        ${l}`).join('\n')
+}
+        /* USER CODE BEGIN LOOP */
+        /* USER CODE END LOOP */
         delay_ms(1000 / LOOP_HZ);
     }
 }

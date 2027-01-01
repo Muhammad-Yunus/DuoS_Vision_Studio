@@ -3,8 +3,8 @@ import {
   ArrowSyncRegular,
   BrainCircuitRegular,
   BranchRegular,
+  CameraRegular,
   CheckmarkCircleRegular,
-  ChevronDownRegular,
   CodeRegular,
   CopyRegular,
   CubeRegular,
@@ -17,29 +17,25 @@ import {
   KeyRegular,
   OrganizationRegular,
   PanelLeftContractRegular,
+  PlayRegular,
   PlugConnectedRegular,
   QuestionCircleRegular,
   SaveRegular,
   SparkleRegular,
+  StopRegular,
   TableRegular,
   WarningRegular,
   WrenchRegular,
 } from '@fluentui/react-icons';
 import { BoardCheckApiResponse, useStudioStore } from '../store/useStudioStore.ts';
 import { STUDIO_PRESETS } from '../shared/presets.ts';
-import { EditorMode, PresetLevel, ViewMode } from '../shared/types.ts';
+import { EditorMode, ViewMode } from '../shared/types.ts';
 
-type MenuKey = 'file' | 'edit' | 'board' | 'tools' | 'help' | 'presets' | 'device' | null;
-
-const PRESET_LEVEL_META: Array<{ id: PresetLevel; label: string; badgeCls: string }> = [
-  { id: 'simple', label: 'Simple', badgeCls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  { id: 'intermediate', label: 'Intermediate', badgeCls: 'bg-sky-50 text-sky-700 border-sky-200' },
-  { id: 'advance', label: 'Advance', badgeCls: 'bg-violet-50 text-violet-700 border-violet-200' },
-];
+type MenuKey = 'file' | 'edit' | 'board' | 'tools' | 'help' | 'device' | null;
 
 export function TopToolbar() {
   const [openMenu, setOpenMenu] = useState<MenuKey>(null);
-  const [presetFilter, setPresetFilter] = useState<'all' | PresetLevel>('all');
+  const [examplesOpen, setExamplesOpen] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement>(null);
 
   const editorMode = useStudioStore((s) => s.editorMode);
@@ -49,6 +45,8 @@ export function TopToolbar() {
   const sshUser = useStudioStore((s) => s.project.sshUser);
   const sshPort = useStudioStore((s) => s.project.sshPort);
   const boardStatus = useStudioStore((s) => s.boardStatus);
+  const buildStatus = useStudioStore((s) => s.buildStatus);
+  const drcIssues = useStudioStore((s) => s.drcIssues);
   const telemetry = useStudioStore((s) => s.telemetry);
   const runnerBusy = useStudioStore((s) => s.runnerBusy);
   const dirty = useStudioStore((s) => s.dirty);
@@ -64,6 +62,18 @@ export function TopToolbar() {
   const [deviceNotice, setDeviceNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [confirmReboot, setConfirmReboot] = useState(false);
+  const [camConnector, setCamConnector] = useState<'J2' | 'J1'>('J2');
+  const [camBusy, setCamBusy] = useState<null | 'detect' | 'configure' | 'test_start' | 'test_stop'>(null);
+  const [camStatus, setCamStatus] = useState<{
+    detected?: boolean;
+    sensorCfgLink?: string;
+    ispBinLink?: string;
+    demoModelExists?: boolean;
+    demoRunning?: boolean;
+    demoPid?: number;
+    rtspUrl?: string;
+  } | null>(null);
+  const [copiedRtsp, setCopiedRtsp] = useState(false);
 
   const setEditorMode = useStudioStore((s) => s.setEditorMode);
   const setViewMode = useStudioStore((s) => s.setViewMode);
@@ -229,9 +239,101 @@ export function TopToolbar() {
     }
   };
 
+  const runCameraSetup = async (action: 'detect' | 'configure' | 'test_start' | 'test_stop') => {
+    setCamBusy(action);
+    setDeviceNotice(null);
+    try {
+      const resp = await fetch('/api/board/camera/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: draftIp.trim() || boardIp,
+          sshUser: draftUser.trim() || sshUser || 'root',
+          sshPort: parsedDraftPort(),
+          action,
+          connector: camConnector,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detected?: boolean;
+        sensorCfgLink?: string;
+        ispBinLink?: string;
+        demoModelExists?: boolean;
+        demoRunning?: boolean;
+        demoPid?: number;
+        rtspUrl?: string;
+        error?: string;
+      };
+      setCamStatus((prev) => ({
+        detected: data.detected !== undefined ? data.detected : prev?.detected,
+        sensorCfgLink: data.sensorCfgLink !== undefined ? data.sensorCfgLink : prev?.sensorCfgLink,
+        ispBinLink: data.ispBinLink !== undefined ? data.ispBinLink : prev?.ispBinLink,
+        demoModelExists: data.demoModelExists !== undefined ? data.demoModelExists : prev?.demoModelExists,
+        demoRunning: data.demoRunning !== undefined ? data.demoRunning : prev?.demoRunning,
+        demoPid: data.demoPid !== undefined ? data.demoPid : prev?.demoPid,
+        rtspUrl: data.rtspUrl !== undefined ? data.rtspUrl : prev?.rtspUrl,
+      }));
+      if (!resp.ok || !data.ok) {
+        setDeviceNotice({ kind: 'err', text: data.error || `Camera ${action} failed.` });
+      } else if (action === 'detect') {
+        setDeviceNotice({
+          kind: data.detected ? 'ok' : 'err',
+          text: data.detected
+            ? `OV5647 detected on I2C2 (0x36).`
+            : 'OV5647 (0x36) not detected on I2C bus 2.',
+        });
+      } else if (action === 'configure') {
+        setDeviceNotice({
+          kind: 'ok',
+          text: `OV5647 (${camConnector}) & ISP calibration saved persistently.`,
+        });
+      } else if (action === 'test_start') {
+        setDeviceNotice({
+          kind: 'ok',
+          text: `SCRFD face demo running${data.demoPid ? ` (pid=${data.demoPid})` : ''}.`,
+        });
+      } else {
+        setDeviceNotice({ kind: 'ok', text: 'SCRFD face demo stopped.' });
+      }
+    } catch (err) {
+      setDeviceNotice({ kind: 'err', text: (err as Error).message });
+    } finally {
+      setCamBusy(null);
+    }
+  };
+
+  const drcErrorCount = drcIssues.filter((i) => i.severity === 'error').length;
+  const hasDrcError = drcErrorCount > 0;
+  const hasBuildArtifacts = buildStatus.hasArtifacts;
+  const buildIsStale = Boolean(hasBuildArtifacts && (dirty || buildStatus.isOutdated));
+  const buildReady = hasBuildArtifacts && !buildIsStale;
+
+  const formatArtifactSize = (bytes: number) =>
+    bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const artifactSummary = hasBuildArtifacts
+    ? buildStatus.artifacts.map((a) => `${a.name} (${formatArtifactSize(a.sizeBytes)})`).join(', ')
+    : 'No compiled artifacts in build/';
+  const builtTimeLabel = buildStatus.lastBuiltAt
+    ? new Date(buildStatus.lastBuiltAt).toLocaleString()
+    : '';
+
   const flashReady = boardStatus.sshOk;
   const boardActionBusy = runnerBusy !== null || isBuilding || isDeploying;
-  const flashDisabled = isDeploying || isBuilding || runnerBusy === 'reboot' || !flashReady;
+  const buildDisabled = isBuilding || isDeploying || runnerBusy === 'reboot' || hasDrcError;
+  const flashDisabled =
+    isDeploying || isBuilding || runnerBusy === 'reboot' || hasDrcError || !flashReady || !buildReady;
+  const buildButtonTitle = isBuilding
+    ? 'Building project...'
+    : hasDrcError
+      ? `Build disabled: fix ${drcErrorCount} DRC error(s) first (Save is still available)`
+      : isDeploying
+        ? 'Disabled while flashing...'
+        : buildIsStale
+          ? 'Rebuild project (changes detected since last build)'
+          : hasBuildArtifacts
+            ? `Rebuild project (last built ${builtTimeLabel || 'previously'})`
+            : 'Build project artifacts';
   const statusDotCls =
     boardStatus.status === 'ready'
       ? 'bg-emerald-500 ring-2 ring-emerald-200'
@@ -252,6 +354,21 @@ export function TopToolbar() {
           : boardStatus.status === 'offline'
             ? `Milk-V Duo S unreachable${boardStatus.sshError ? `: ${boardStatus.sshError}` : ''}`
             : 'Device status not checked yet — click to configure';
+  const flashButtonTitle = isBuilding
+    ? 'Disabled while building...'
+    : isDeploying
+      ? 'Flashing to Milk-V Duo S...'
+      : runnerBusy === 'reboot'
+        ? 'Waiting for board reboot...'
+        : hasDrcError
+          ? `Flash disabled: fix ${drcErrorCount} DRC error(s) first`
+          : !hasBuildArtifacts
+            ? 'Flash disabled: project has not been built yet (run Build first)'
+            : buildIsStale
+              ? 'Flash disabled: canvas changed since last build (rebuild first)'
+              : !flashReady
+                ? statusTitle
+                : `Flash / Deploy to Milk-V Duo S (${artifactSummary})`;
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -344,14 +461,83 @@ export function TopToolbar() {
                           onClick={() => {
                             setActiveModal('projects');
                             setOpenMenu(null);
+                            setExamplesOpen(false);
                           }}
                         />
+                        <div
+                          className="relative"
+                          onMouseEnter={() => setExamplesOpen(true)}
+                          onMouseLeave={() => setExamplesOpen(false)}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setExamplesOpen((v) => !v)}
+                            className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-[#F0FDF4] hover:text-[#064E3B] flex items-center justify-between gap-2 transition-colors"
+                          >
+                            <span className="flex items-center gap-2">
+                              <CubeRegular className="w-3.5 h-3.5 text-slate-500" />
+                              <span>Examples</span>
+                            </span>
+                            <span className="text-[10px] text-slate-400">▸</span>
+                          </button>
+                          {examplesOpen && (
+                            <div className="absolute left-full top-0 ml-0.5 w-80 max-h-[440px] overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl py-1 z-50">
+                              {Array.from(
+                                new Set(
+                                  STUDIO_PRESETS.map(
+                                    (p) =>
+                                      p.category ||
+                                      (p.level === 'simple'
+                                        ? 'Basic & Peripherals'
+                                        : p.level === 'intermediate'
+                                          ? 'Video & Multi-Core'
+                                          : 'AI & Advanced Systems')
+                                  )
+                                )
+                              ).map((cat) => (
+                                <div key={cat}>
+                                  <div className="px-3 py-1 text-[9.5px] font-semibold uppercase tracking-wider text-slate-500 bg-slate-50 border-y border-slate-100 first:border-t-0">
+                                    {cat}
+                                  </div>
+                                  {STUDIO_PRESETS.filter(
+                                    (p) =>
+                                      (p.category ||
+                                        (p.level === 'simple'
+                                          ? 'Basic & Peripherals'
+                                          : p.level === 'intermediate'
+                                            ? 'Video & Multi-Core'
+                                            : 'AI & Advanced Systems')) === cat
+                                  ).map((p) => (
+                                    <button
+                                      key={p.id}
+                                      type="button"
+                                      onClick={() => {
+                                        loadPreset(p.id);
+                                        setExamplesOpen(false);
+                                        setOpenMenu(null);
+                                      }}
+                                      className="w-full px-3 py-1.5 text-left hover:bg-[#F0FDF4] transition-colors"
+                                    >
+                                      <div className="text-[11.5px] font-medium text-slate-900 leading-tight">
+                                        {p.name}
+                                      </div>
+                                      <div className="text-[10px] text-slate-500 line-clamp-1">
+                                        {p.description}
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                         <MenuItem
                           icon={<SaveRegular className="w-3.5 h-3.5" />}
                           label="Save Project to Disk"
                           onClick={() => {
                             void saveProjectToServer();
                             setOpenMenu(null);
+                            setExamplesOpen(false);
                           }}
                         />
                         <div className="my-1 border-t border-slate-100" />
@@ -361,6 +547,7 @@ export function TopToolbar() {
                           onClick={() => {
                             regenerateFiles();
                             setOpenMenu(null);
+                            setExamplesOpen(false);
                           }}
                         />
                       </>
@@ -465,9 +652,16 @@ export function TopToolbar() {
                         />
                         <MenuItem
                           icon={<WrenchRegular className="w-3.5 h-3.5" />}
-                          label={isBuilding ? 'Building...' : 'Build All Cores'}
+                          label={
+                            isBuilding
+                              ? 'Building...'
+                              : hasDrcError
+                                ? `Build All Cores (${drcErrorCount} DRC err)`
+                                : 'Build All Cores'
+                          }
+                          disabled={buildDisabled}
                           onClick={() => {
-                            if (isBuilding || isDeploying || runnerBusy === 'reboot') return;
+                            if (buildDisabled) return;
                             void buildProject('all');
                             setOpenMenu(null);
                           }}
@@ -554,6 +748,7 @@ export function TopToolbar() {
                   key={v.id}
                   type="button"
                   onClick={() => setViewMode(v.id)}
+                  title={`Open ${v.label} view`}
                   className={`h-8 px-2.5 text-[11.5px] font-medium flex items-center gap-1.5 border-r last:border-r-0 border-slate-200 transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-[#107C41] text-white font-semibold'
@@ -568,85 +763,8 @@ export function TopToolbar() {
           </div>
         </div>
 
-        {/* Right: Presets, Save, AI Assistant, Build, Flash / Deploy, Run, Check */}
+        {/* Right: Save, AI Assistant, Build, Flash / Deploy, Device */}
         <div className="flex items-center gap-1.5 shrink-0">
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenMenu(openMenu === 'presets' ? null : 'presets')}
-              className="h-8 px-2.5 text-[11.5px] font-medium bg-white border border-[#CBD5E1] text-[#1E293B] hover:bg-slate-50 flex items-center gap-1 rounded-md whitespace-nowrap shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
-            >
-              <span>Presets</span>
-              <ChevronDownRegular className="w-3 h-3 text-slate-500" />
-            </button>
-            {openMenu === 'presets' && (
-              <div className="absolute right-0 top-full mt-1 w-[348px] bg-white border border-slate-200 rounded-md shadow-xl z-50 overflow-hidden">
-                <div className="px-2.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-slate-700">
-                    Presets ({STUDIO_PRESETS.length})
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {(['all', 'simple', 'intermediate', 'advance'] as const).map((lvl) => (
-                      <button
-                        key={lvl}
-                        type="button"
-                        onClick={() => setPresetFilter(lvl)}
-                        className={`px-1.5 py-0.5 text-[10px] font-medium rounded border capitalize transition-colors ${
-                          presetFilter === lvl
-                            ? 'bg-[#107C41] text-white border-[#107C41]'
-                            : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
-                        }`}
-                      >
-                        {lvl}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="max-h-[460px] overflow-y-auto">
-                  {PRESET_LEVEL_META.filter((g) => presetFilter === 'all' || presetFilter === g.id).map(
-                    (group) => {
-                      const items = STUDIO_PRESETS.filter((p) => p.level === group.id);
-                      if (items.length === 0) return null;
-                      return (
-                        <div key={group.id}>
-                          <div className="sticky top-0 z-10 px-3 py-1 bg-slate-100/95 backdrop-blur-sm border-b border-slate-200 flex items-center justify-between">
-                            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-600">
-                              {group.label}
-                            </span>
-                            <span className={`px-1.5 py-0 text-[9.5px] font-mono rounded border ${group.badgeCls}`}>
-                              {items.length}
-                            </span>
-                          </div>
-                          {items.map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => {
-                                loadPreset(p.id);
-                                setOpenMenu(null);
-                              }}
-                              className="w-full px-3 py-2 text-left hover:bg-[#F0FDF4] transition-colors border-b border-slate-100 flex items-start gap-2"
-                            >
-                              <CubeRegular className="w-3.5 h-3.5 text-[#107C41] shrink-0 mt-0.5" />
-                              <div className="min-w-0 flex-1">
-                                <div className="text-[11.5px] font-semibold text-slate-900 leading-tight">
-                                  {p.name}
-                                </div>
-                                <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
-                                  {p.description}
-                                </div>
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      );
-                    }
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
           <button
             type="button"
             onClick={() => void saveProjectToServer()}
@@ -677,8 +795,9 @@ export function TopToolbar() {
           <button
             type="button"
             onClick={() => void buildProject()}
-            disabled={isBuilding || isDeploying || runnerBusy === 'reboot'}
-            className="h-8 px-3 text-[11.5px] font-semibold bg-[#15803D] hover:bg-[#166534] disabled:opacity-60 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
+            disabled={buildDisabled}
+            title={buildButtonTitle}
+            className="h-8 px-3 text-[11.5px] font-semibold bg-[#15803D] hover:bg-[#166534] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
             <WrenchRegular className="w-3.5 h-3.5" />
             <span>{isBuilding ? 'Building...' : 'Build'}</span>
@@ -688,17 +807,7 @@ export function TopToolbar() {
             type="button"
             onClick={() => void deployProject()}
             disabled={flashDisabled}
-            title={
-              isBuilding
-                ? 'Disabled while building...'
-                : isDeploying
-                  ? 'Flashing to Milk-V Duo S...'
-                  : runnerBusy === 'reboot'
-                    ? 'Waiting for board reboot...'
-                    : flashReady
-                      ? 'Flash / Deploy to Milk-V Duo S'
-                      : statusTitle
-            }
+            title={flashButtonTitle}
             className="h-8 px-3 text-[11.5px] font-semibold bg-[#0D6835] hover:bg-[#084724] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white flex items-center gap-1.5 rounded-md whitespace-nowrap transition-colors shadow-[0_1px_2px_rgba(15,23,42,0.06)]"
           >
             <FlashRegular className="w-3.5 h-3.5" />
@@ -740,7 +849,7 @@ export function TopToolbar() {
             </button>
 
             {openMenu === 'device' && (
-              <div className="absolute right-0 top-full mt-1 w-[348px] bg-white border border-slate-200 rounded-md shadow-xl z-50 overflow-hidden select-text">
+              <div className="absolute right-0 top-full mt-1 w-[360px] max-h-[calc(100vh-58px)] overflow-y-auto bg-white border border-slate-200 rounded-md shadow-xl z-50 select-text">
                 <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className={`w-2 h-2 rounded-full ${statusDotCls}`} />
@@ -855,6 +964,22 @@ export function TopToolbar() {
                           : boardStatus.reachable
                             ? 'Key not authorized'
                             : 'Waiting'
+                      }
+                    />
+                    <StatusCheckRow
+                      ok={!hasDrcError}
+                      label="DRC Validation"
+                      detail={hasDrcError ? `${drcErrorCount} error(s)` : 'Passed'}
+                    />
+                    <StatusCheckRow
+                      ok={buildReady}
+                      label="Build Artifacts"
+                      detail={
+                        !hasBuildArtifacts
+                          ? 'Not built'
+                          : buildIsStale
+                            ? 'Outdated (rebuild)'
+                            : `${buildStatus.artifacts.length} file(s) ready`
                       }
                     />
                     <StatusCheckRow
@@ -982,6 +1107,136 @@ export function TopToolbar() {
                     </div>
                   )}
 
+                  {/* OV5647 Camera Setup & Built-in SCRFD Face Demo */}
+                  {boardStatus.sshOk && (
+                    <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-800">
+                          <CameraRegular className="w-3.5 h-3.5 text-[#107C41]" />
+                          <span>Camera Setup (OV5647)</span>
+                        </span>
+                        <div className="flex items-center border border-slate-300 rounded overflow-hidden bg-white text-[9.5px] font-mono">
+                          {(['J2', 'J1'] as const).map((port) => (
+                            <button
+                              key={port}
+                              type="button"
+                              onClick={() => setCamConnector(port)}
+                              disabled={camBusy !== null}
+                              className={`px-1.5 py-0.5 transition-colors ${
+                                camConnector === port
+                                  ? 'bg-[#107C41] text-white font-semibold'
+                                  : 'text-slate-600 hover:bg-slate-100'
+                              }`}
+                            >
+                              {port}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={boardActionBusy || camBusy !== null}
+                          onClick={() => void runCameraSetup('detect')}
+                          className="h-7 px-2 text-[10.5px] font-medium bg-white border border-slate-300 text-slate-800 hover:bg-slate-100 disabled:opacity-55 disabled:cursor-not-allowed rounded flex items-center justify-center gap-1"
+                        >
+                          <ArrowSyncRegular className={`w-3 h-3 ${camBusy === 'detect' ? 'animate-spin' : ''}`} />
+                          <span>{camBusy === 'detect' ? 'Scanning...' : 'Detect I2C'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={boardActionBusy || camBusy !== null}
+                          onClick={() => void runCameraSetup('configure')}
+                          className="h-7 px-2 text-[10.5px] font-semibold bg-[#107C41] hover:bg-[#0D6835] disabled:opacity-55 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1"
+                        >
+                          <CameraRegular className="w-3 h-3" />
+                          <span>{camBusy === 'configure' ? 'Applying...' : `Set ${camConnector} + ISP`}</span>
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          disabled={boardActionBusy || camBusy !== null}
+                          onClick={() => void runCameraSetup('test_start')}
+                          className="h-7 px-2 text-[10.5px] font-semibold bg-[#0F172A] hover:bg-slate-800 disabled:opacity-55 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1"
+                        >
+                          <PlayRegular className="w-3 h-3" />
+                          <span>{camBusy === 'test_start' ? 'Starting...' : 'Test SCRFD Demo'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={boardActionBusy || camBusy !== null}
+                          onClick={() => void runCameraSetup('test_stop')}
+                          className="h-7 px-2 text-[10.5px] font-medium bg-white border border-slate-300 text-slate-700 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 disabled:opacity-55 disabled:cursor-not-allowed rounded flex items-center justify-center gap-1"
+                        >
+                          <StopRegular className="w-3 h-3" />
+                          <span>{camBusy === 'test_stop' ? 'Stopping...' : 'Stop Demo'}</span>
+                        </button>
+                      </div>
+
+                      {camStatus && (
+                        <div className="rounded border border-slate-200 bg-white px-2 py-1.5 space-y-1 text-[10px] font-mono">
+                          {camStatus.detected !== undefined && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-500">I2C2 (0x36)</span>
+                              <span className={camStatus.detected ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                                {camStatus.detected ? 'DETECTED' : 'NOT FOUND'}
+                              </span>
+                            </div>
+                          )}
+                          {camStatus.sensorCfgLink && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-500 shrink-0">sensor_cfg</span>
+                              <span className="text-slate-800 truncate" title={camStatus.sensorCfgLink}>
+                                {camStatus.sensorCfgLink}
+                              </span>
+                            </div>
+                          )}
+                          {camStatus.ispBinLink && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-500 shrink-0">cvi_sdr_bin</span>
+                              <span className="text-slate-800 truncate" title={camStatus.ispBinLink}>
+                                {camStatus.ispBinLink}
+                              </span>
+                            </div>
+                          )}
+                          {camStatus.demoRunning !== undefined && (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-slate-500">sample_vi_fd</span>
+                              <span className={camStatus.demoRunning ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                                {camStatus.demoRunning ? `RUNNING${camStatus.demoPid ? ` (${camStatus.demoPid})` : ''}` : 'STOPPED'}
+                              </span>
+                            </div>
+                          )}
+                          {camStatus.demoRunning && camStatus.rtspUrl && (
+                            <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-100">
+                              <span className="text-emerald-800 truncate" title={camStatus.rtspUrl}>
+                                {camStatus.rtspUrl}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(camStatus.rtspUrl || '');
+                                    setCopiedRtsp(true);
+                                    window.setTimeout(() => setCopiedRtsp(false), 1600);
+                                  } catch {
+                                    // ignore
+                                  }
+                                }}
+                                className="shrink-0 text-[#107C41] hover:underline font-sans text-[9.5px] font-medium"
+                              >
+                                {copiedRtsp ? 'Copied!' : 'Copy'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Generate SSH Key helper */}
                   {!boardStatus.hasLocalKey && (
                     <div className="flex items-center justify-between gap-2 p-2 rounded border border-amber-200 bg-amber-50">
@@ -1070,19 +1325,22 @@ export function TopToolbar() {
 function MenuItem({
   label,
   icon,
+  disabled,
   onClick,
 }: {
   label: string;
   icon?: React.ReactNode;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
-      className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-[#F0FDF4] hover:text-[#064E3B] flex items-center gap-2 transition-colors"
+      className="w-full px-3 py-1.5 text-left text-slate-700 hover:bg-[#F0FDF4] hover:text-[#064E3B] disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-not-allowed flex items-center gap-2 transition-colors"
     >
-      {icon && <span className="text-slate-500">{icon}</span>}
+      {icon && <span className={disabled ? 'text-slate-300' : 'text-slate-500'}>{icon}</span>}
       <span>{label}</span>
     </button>
   );

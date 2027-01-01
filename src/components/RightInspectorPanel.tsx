@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CameraOffRegular,
   CameraRegular,
+  ChevronLeftRegular,
+  ChevronRightRegular,
   DeleteRegular,
   DismissRegular,
   FolderOpenRegular,
@@ -12,12 +14,21 @@ import {
   WarningRegular,
 } from '@fluentui/react-icons';
 import { useStudioStore } from '../store/useStudioStore.ts';
-import { getPinsForPeripheral, PIN_BY_ID } from '../shared/pinout.ts';
+import { getPinsForPeripheral, isPinAccessibleBy8051, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
 import { ClassLabelsEditor } from './ClassLabelsEditor.tsx';
 import { RemoteModelBrowserModal } from './RemoteModelBrowserModal.tsx';
+import { ScopedCodeEditor } from './ScopedCodeEditor.tsx';
+import { WebUiEditorModal } from './WebUiEditorModal.tsx';
 import { parseResPair } from '../shared/drc.ts';
-import { LiveDetectionsPacket, OsdLayer } from '../shared/types.ts';
+import {
+  CountLineConfig,
+  CountZonePoint,
+  CustomPortSpec,
+  LiveDetectionsPacket,
+  OsdLayer,
+  WebUiDashboardVariant,
+} from '../shared/types.ts';
 import { DEFAULT_OSD_LAYERS, formatOsdLabel, resolveHudCoords } from '../shared/osdDefaults.ts';
 import {
   buildOsdBitmapRuns,
@@ -35,8 +46,8 @@ const MAX_PANEL_WIDTH = 640;
 export function RightInspectorPanel() {
   const rightTab = useStudioStore((s) => s.rightTab);
   const setRightTab = useStudioStore((s) => s.setRightTab);
-  const selectNode = useStudioStore((s) => s.selectNode);
 
+  const [collapsed, setCollapsed] = useState(false);
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
   const dragStartRef = useRef<{ x: number; width: number } | null>(null);
@@ -88,6 +99,60 @@ export function RightInspectorPanel() {
     };
   }, [isResizing]);
 
+  if (collapsed) {
+    return (
+      <aside className="w-8 shrink-0 bg-white border-l border-slate-200 flex flex-col items-center h-full">
+        <button
+          type="button"
+          onClick={() => {
+            setRightTab('preview');
+            setCollapsed(false);
+          }}
+          title="Expand Camera Preview"
+          aria-label="Expand Camera Preview"
+          className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
+            rightTab === 'preview'
+              ? 'text-[#107C41] bg-[#F0FDF4]'
+              : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
+          }`}
+        >
+          <CameraRegular className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setRightTab('properties');
+            setCollapsed(false);
+          }}
+          title="Expand Node Properties"
+          aria-label="Expand Node Properties"
+          className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
+            rightTab === 'properties'
+              ? 'text-[#107C41] bg-[#F0FDF4]'
+              : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
+          }`}
+        >
+          <OptionsRegular className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          title="Expand Camera Preview & Node Properties"
+          aria-label="Expand Camera Preview & Node Properties"
+          className="flex-1 w-full flex flex-col items-center justify-start gap-2.5 pt-3 pb-4 hover:bg-[#F0FDF4] text-[#0F172A] hover:text-[#107C41] transition-colors cursor-pointer select-none"
+        >
+          <ChevronLeftRegular className="w-3.5 h-3.5 shrink-0" />
+          <span
+            className="text-[10.5px] font-semibold tracking-wide whitespace-nowrap"
+            style={{ writingMode: 'vertical-rl' }}
+          >
+            Camera Preview &amp; Node Properties
+          </span>
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside
       style={{ width: panelWidth }}
@@ -135,14 +200,12 @@ export function RightInspectorPanel() {
         </div>
         <button
           type="button"
-          onClick={() => {
-            selectNode(null);
-            setRightTab('preview');
-          }}
-          title="Close inspector selection"
-          className="p-1 text-slate-400 hover:text-slate-700 shrink-0"
+          onClick={() => setCollapsed(true)}
+          title="Collapse Camera Preview & Node Properties"
+          aria-label="Collapse Camera Preview & Node Properties"
+          className="p-1 text-slate-500 hover:text-[#107C41] shrink-0 rounded hover:bg-[#F0FDF4]"
         >
-          <DismissRegular className="w-3.5 h-3.5" />
+          <ChevronRightRegular className="w-3.5 h-3.5" />
         </button>
       </div>
 
@@ -159,57 +222,11 @@ function CameraPreviewTab() {
   const telemetry = useStudioStore((s) => s.telemetry);
   const boardStatus = useStudioStore((s) => s.boardStatus);
   const liveDetections = useStudioStore((s) => s.liveDetections);
-  const updateNodeConfig = useStudioStore((s) => s.updateNodeConfig);
-  const sendLiveConfig = useStudioStore((s) => s.sendLiveConfig);
   const connectMqttBridge = useStudioStore((s) => s.connectMqttBridge);
   const pushConsoleLog = useStudioStore((s) => s.pushConsoleLog);
 
-  const liveCfgTimerRef = useRef<number | null>(null);
-  const scheduleLiveConfig = useCallback(
-    (patch: {
-      conf?: number;
-      iou?: number;
-      osd_mode?: 'direct_yuv' | 'mqtt_only';
-      show_bbox?: boolean;
-      show_labels?: boolean;
-      show_hud?: boolean;
-    }) => {
-      if (liveCfgTimerRef.current !== null) {
-        window.clearTimeout(liveCfgTimerRef.current);
-      }
-      liveCfgTimerRef.current = window.setTimeout(() => {
-        liveCfgTimerRef.current = null;
-        void sendLiveConfig(patch);
-      }, 120);
-    },
-    [sendLiveConfig]
-  );
-
-  useEffect(() => {
-    return () => {
-      if (liveCfgTimerRef.current !== null) {
-        window.clearTimeout(liveCfgTimerRef.current);
-      }
-    };
-  }, []);
-
   const rtspNode = useMemo(() => nodes.find((n) => n.data.typeId === 'rtsp_server'), [nodes]);
-  const nmsNode = useMemo(() => nodes.find((n) => n.data.typeId === 'nms_postproc'), [nodes]);
-  const tpuNode = useMemo(
-    () =>
-      nodes.find(
-        (n) =>
-          n.data.typeId === 'tpu_model' ||
-          n.data.typeId === 'yolov8_detector' ||
-          n.data.typeId === 'scrfd_detector'
-      ),
-    [nodes]
-  );
   const osdNode = useMemo(() => nodes.find((n) => n.data.typeId === 'osd_overlay'), [nodes]);
-
-  const targetThresholdNode = nmsNode ?? tpuNode;
-  const confidencePct = Math.round(Number(targetThresholdNode?.data.config.confidence ?? 0.65) * 100);
-  const iouPct = Math.round(Number(targetThresholdNode?.data.config.iouThreshold ?? 0.45) * 100);
   const showBbox = osdNode
     ? osdNode.data.config.showBbox !== false && osdNode.data.config.drawBoxes !== false
     : false;
@@ -987,112 +1004,6 @@ function CameraPreviewTab() {
         </div>
       )}
 
-      {/* Pipeline Parameters synced directly to NMS/TPU/OSD schematic nodes + live MQTT */}
-      <div className="border border-slate-200 rounded-md p-3 space-y-3 bg-white">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <h3 className="text-[13px] font-semibold text-[#0F172A] truncate">Pipeline Parameters</h3>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide shrink-0 ${
-                telemetry.mqttConnected
-                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                  : 'bg-slate-100 text-slate-500 border border-slate-200'
-              }`}
-            >
-              {telemetry.mqttConnected ? 'MQTT Live' : 'Build-time'}
-            </span>
-          </div>
-          <span className="text-[9.5px] font-mono text-slate-400 shrink-0">
-            {targetThresholdNode ? targetThresholdNode.data.instanceName : 'No TPU/NMS'}
-          </span>
-        </div>
-
-        <div className={`space-y-1.5 ${!targetThresholdNode ? 'opacity-50' : ''}`}>
-          <div className="flex justify-between text-[11.5px]">
-            <span className="text-slate-700">Confidence Threshold</span>
-            <span className="font-mono font-semibold tabular-nums text-slate-900">
-              {confidencePct}%
-            </span>
-          </div>
-          <input
-            type="range"
-            min={10}
-            max={95}
-            disabled={!targetThresholdNode}
-            value={Math.max(10, Math.min(95, confidencePct))}
-            onChange={(e) => {
-              const conf = Number((Number(e.target.value) / 100).toFixed(2));
-              if (targetThresholdNode) {
-                updateNodeConfig(targetThresholdNode.id, { confidence: conf });
-                scheduleLiveConfig({ conf });
-              }
-            }}
-            className="w-full milkv-slider disabled:cursor-not-allowed"
-            style={{
-              background: (() => {
-                const pct = Math.max(0, Math.min(100, (confidencePct - 10) / 0.85));
-                return `linear-gradient(to right, #107C41 ${pct}%, #CBD5E1 ${pct}%)`;
-              })(),
-            }}
-          />
-        </div>
-
-        <div className={`space-y-1.5 ${!targetThresholdNode ? 'opacity-50' : ''}`}>
-          <div className="flex justify-between text-[11.5px]">
-            <span className="text-slate-700">IoU NMS Threshold</span>
-            <span className="font-mono font-semibold tabular-nums text-slate-900">
-              {iouPct}%
-            </span>
-          </div>
-          <input
-            type="range"
-            min={10}
-            max={90}
-            disabled={!targetThresholdNode}
-            value={Math.max(10, Math.min(90, iouPct))}
-            onChange={(e) => {
-              const iou = Number((Number(e.target.value) / 100).toFixed(2));
-              if (targetThresholdNode) {
-                updateNodeConfig(targetThresholdNode.id, { iouThreshold: iou });
-                scheduleLiveConfig({ iou });
-              }
-            }}
-            className="w-full milkv-slider disabled:cursor-not-allowed"
-            style={{
-              background: (() => {
-                const pct = Math.max(0, Math.min(100, (iouPct - 10) / 0.8));
-                return `linear-gradient(to right, #107C41 ${pct}%, #CBD5E1 ${pct}%)`;
-              })(),
-            }}
-          />
-        </div>
-
-        <div className={`space-y-2 pt-0.5 ${!osdNode ? 'opacity-50' : ''}`}>
-          <CheckToggle
-            label={`Bounding Box${osdNode ? '' : ' (no OSD node)'}`}
-            checked={showBbox}
-            disabled={!osdNode}
-            onChange={(v) => {
-              if (osdNode) {
-                updateNodeConfig(osdNode.id, { showBbox: v, drawBoxes: v });
-                void sendLiveConfig({ show_bbox: v });
-              }
-            }}
-          />
-          <CheckToggle
-            label={`FPS / Latency HUD${osdNode ? '' : ' (no OSD node)'}`}
-            checked={showFpsHud}
-            disabled={!osdNode}
-            onChange={(v) => {
-              if (osdNode) {
-                updateNodeConfig(osdNode.id, { showFpsHud: v, drawFps: v });
-                void sendLiveConfig({ show_hud: v });
-              }
-            }}
-          />
-        </div>
-      </div>
-
       {/* Live Resource Monitor Card */}
       <div className="border border-slate-200 rounded-md p-3 space-y-2.5 bg-white">
         <div className="flex items-center justify-between gap-2">
@@ -1255,6 +1166,7 @@ function ResourceBar({
 function NodePropertiesTab() {
   const selectedNodeId = useStudioStore((s) => s.selectedNodeId);
   const nodes = useStudioStore((s) => s.nodes);
+  const edges = useStudioStore((s) => s.edges);
   const drcIssues = useStudioStore((s) => s.drcIssues);
   const pinAllocations = useStudioStore((s) => s.pinAllocations);
   const project = useStudioStore((s) => s.project);
@@ -1270,6 +1182,7 @@ function NodePropertiesTab() {
   const sendLiveConfig = useStudioStore((s) => s.sendLiveConfig);
   const osdDesignerOpen = useStudioStore((s) => s.osdDesignerOpen);
   const setOsdDesignerOpen = useStudioStore((s) => s.setOsdDesignerOpen);
+  const setViewMode = useStudioStore((s) => s.setViewMode);
   const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
   const [remoteHint, setRemoteHint] = useState<string | null>(null);
 
@@ -2311,27 +2224,445 @@ function NodePropertiesTab() {
               </select>
             </Field>
           </div>
+          <ScopedCodeEditor
+            title={`FreeRTOS Task: vTask_${node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}`}
+            nodeId={node.id}
+            scope="little_core"
+            nodeKind="task"
+            language="c"
+            height={170}
+            value={String(
+              cfg.customCode ??
+                `/* Runs inside while(1) of vTask_${node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')} */\n/* Access IPC structs & FreeRTOS handles via autocomplete */\n`
+            )}
+            onChange={(next) => updateNodeConfig(node.id, { customCode: next })}
+          />
         </>
       )}
 
-      {node.data.typeId === 'mcu8051_loop' && (
+      {node.data.typeId === 'freertos_mutex' && (
         <>
-          <SectionTitle label="8051 Subsystem" />
-          <Field label="Operating Mode">
+          <SectionTitle label="FreeRTOS Mutex (Little Core)" />
+          <p className="text-[10.5px] text-slate-600 leading-snug">
+            Creates handle{' '}
+            <code className="font-mono text-emerald-700">
+              g_mtx_{node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}
+            </code>{' '}
+            via <code className="font-mono">xSemaphoreCreateMutex()</code>. Wire only to Little Core FreeRTOS tasks/timers.
+          </p>
+          <Field label="Description / Protected Resource">
+            <input
+              type="text"
+              value={String(cfg.description ?? 'Shared I2C/SPI bus lock')}
+              onChange={(e) => updateNodeConfig(node.id, { description: e.target.value })}
+              className={INPUT_CLS}
+            />
+          </Field>
+        </>
+      )}
+
+      {node.data.typeId === 'freertos_semaphore' && (
+        <>
+          <SectionTitle label="FreeRTOS Semaphore (Little Core)" />
+          <p className="text-[10.5px] text-slate-600 leading-snug">
+            Creates handle{' '}
+            <code className="font-mono text-emerald-700">
+              g_sem_{node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}
+            </code>
+            . Use <code className="font-mono">xSemaphoreGiveFromISR()</code> from ISR blocks or{' '}
+            <code className="font-mono">xSemaphoreTake()</code> in tasks.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Semaphore Type">
+              <select
+                value={String(cfg.semType ?? 'BINARY')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { semType: e.target.value as 'BINARY' | 'COUNTING' })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="BINARY">Binary</option>
+                <option value="COUNTING">Counting</option>
+              </select>
+            </Field>
+            <Field label="Max Count">
+              <input
+                type="number"
+                min={1}
+                max={255}
+                disabled={cfg.semType !== 'COUNTING'}
+                value={Number(cfg.semMaxCount ?? 10)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { semMaxCount: Math.max(1, Number(e.target.value) || 1) })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+        </>
+      )}
+
+      {node.data.typeId === 'freertos_queue' && (
+        <>
+          <SectionTitle label="FreeRTOS Queue (Little Core)" />
+          <p className="text-[10.5px] text-slate-600 leading-snug">
+            Creates handle{' '}
+            <code className="font-mono text-emerald-700">
+              g_que_{node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}
+            </code>{' '}
+            via <code className="font-mono">xQueueCreate()</code>.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Queue Depth">
+              <input
+                type="number"
+                min={1}
+                max={256}
+                value={Number(cfg.queueDepth ?? 8)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { queueDepth: Math.max(1, Number(e.target.value) || 8) })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="Item C Type">
+              <select
+                value={String(cfg.itemType ?? 'uint32_t')}
+                onChange={(e) => updateNodeConfig(node.id, { itemType: e.target.value })}
+                className={SELECT_CLS}
+              >
+                <option value="uint8_t">uint8_t</option>
+                <option value="uint16_t">uint16_t</option>
+                <option value="uint32_t">uint32_t</option>
+                <option value="int32_t">int32_t</option>
+                <option value="float">float</option>
+              </select>
+            </Field>
+          </div>
+        </>
+      )}
+
+      {node.data.typeId === 'freertos_timer' && (
+        <>
+          <SectionTitle label="FreeRTOS Software Timer" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Period (ms)">
+              <input
+                type="number"
+                min={1}
+                max={60000}
+                value={Number(cfg.periodMs ?? 500)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { periodMs: Math.max(1, Number(e.target.value) || 500) })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="Reload Mode">
+              <select
+                value={cfg.timerAutoReload !== false ? 'AUTO' : 'ONESHOT'}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { timerAutoReload: e.target.value === 'AUTO' })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="AUTO">Auto-reload</option>
+                <option value="ONESHOT">One-shot</option>
+              </select>
+            </Field>
+          </div>
+          <ScopedCodeEditor
+            title={`Timer Callback: vTimerCb_${node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}`}
+            nodeId={node.id}
+            scope="little_core"
+            nodeKind="timer"
+            language="c"
+            height={150}
+            value={String(cfg.customCode ?? `/* Timer callback (keep short & non-blocking) */\n`)}
+            onChange={(next) => updateNodeConfig(node.id, { customCode: next })}
+          />
+        </>
+      )}
+
+      {node.data.typeId === 'freertos_isr' && (
+        <>
+          <SectionTitle label="FreeRTOS External Interrupt / ISR" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Trigger Edge">
+              <select
+                value={String(cfg.isrEdge ?? 'RISING')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    isrEdge: e.target.value as 'RISING' | 'FALLING' | 'BOTH',
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="RISING">Rising Edge</option>
+                <option value="FALLING">Falling Edge</option>
+                <option value="BOTH">Both Edges</option>
+              </select>
+            </Field>
+            <Field label="Pin Label">
+              <input
+                type="text"
+                value={String(cfg.pinId ?? 'J4-31')}
+                onChange={(e) => updateNodeConfig(node.id, { pinId: e.target.value })}
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+          <ScopedCodeEditor
+            title={`ISR Handler: ext_isr_${node.data.instanceName.toLowerCase().replace(/[^a-z0-9_]/g, '_')}`}
+            nodeId={node.id}
+            scope="little_core"
+            nodeKind="isr"
+            language="c"
+            height={150}
+            value={String(
+              cfg.customCode ??
+                `BaseType_t woken = pdFALSE;\n/* Use *FromISR APIs only */\nportYIELD_FROM_ISR(woken);\n`
+            )}
+            onChange={(next) => updateNodeConfig(node.id, { customCode: next })}
+          />
+        </>
+      )}
+
+      {node.data.typeId === 'mjpeg_stream' && (
+        <>
+          <SectionTitle label="MJPEG / WebRTC Browser Stream" />
+          <Field label="Protocol">
             <select
-              value={String(cfg.mcuMode ?? 'HEARTBEAT')}
+              value={String(cfg.streamProtocol ?? 'BOTH')}
               onChange={(e) =>
                 updateNodeConfig(node.id, {
-                  mcuMode: e.target.value as 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO',
+                  streamProtocol: e.target.value as 'MJPEG' | 'WebRTC' | 'BOTH',
                 })
               }
               className={SELECT_CLS}
             >
-              <option value="HEARTBEAT">HEARTBEAT (LED / Watchdog)</option>
-              <option value="LOW_POWER_WAKE">LOW_POWER_WAKE (Deep Sleep)</option>
-              <option value="POLL_IO">POLL_IO (Sensor Scan)</option>
+              <option value="BOTH">MJPEG + WebRTC Bridge</option>
+              <option value="MJPEG">MJPEG HTTP Stream</option>
+              <option value="WebRTC">WebRTC H.264</option>
             </select>
           </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Target FPS">
+              <input
+                type="number"
+                min={1}
+                max={30}
+                value={Number(cfg.mjpegFps ?? 10)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    mjpegFps: Math.max(1, Math.min(30, Number(e.target.value) || 10)),
+                  })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="JPEG Quality (1–31)">
+              <input
+                type="number"
+                min={1}
+                max={31}
+                value={Number(cfg.mjpegQuality ?? 5)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    mjpegQuality: Math.max(1, Math.min(31, Number(e.target.value) || 5)),
+                  })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+          <p className="text-[10px] text-slate-500">
+            Served via <code className="font-mono">/api/stream/mjpeg</code> using host <code className="font-mono">ffmpeg</code>.
+          </p>
+        </>
+      )}
+
+      {node.data.typeId === 'storage_recorder' && (
+        <>
+          <SectionTitle label="Snapshot / Video Recorder" />
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Mode">
+              <select
+                value={String(cfg.recordMode ?? 'SNAPSHOT')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    recordMode: e.target.value as 'SNAPSHOT' | 'VIDEO' | 'BOTH',
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="SNAPSHOT">JPEG Snapshot</option>
+                <option value="VIDEO">Video Segment</option>
+                <option value="BOTH">Snapshot + Video</option>
+              </select>
+            </Field>
+            <Field label="Trigger">
+              <select
+                value={String(cfg.recordTrigger ?? 'ON_DETECTION')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    recordTrigger: e.target.value as 'CONTINUOUS' | 'ON_DETECTION' | 'INTERVAL',
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="ON_DETECTION">On Detection</option>
+                <option value="INTERVAL">Periodic Interval</option>
+                <option value="CONTINUOUS">Continuous</option>
+              </select>
+            </Field>
+          </div>
+          <Field label="Target Board Folder">
+            <input
+              type="text"
+              value={String(cfg.recordDir ?? '/mnt/data/recordings')}
+              onChange={(e) => updateNodeConfig(node.id, { recordDir: e.target.value })}
+              className={INPUT_CLS}
+            />
+          </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Interval (sec)">
+              <input
+                type="number"
+                min={1}
+                max={3600}
+                value={Number(cfg.recordIntervalSec ?? 10)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { recordIntervalSec: Math.max(1, Number(e.target.value) || 10) })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+            <Field label="Max Files">
+              <input
+                type="number"
+                min={1}
+                max={10000}
+                value={Number(cfg.maxFiles ?? 200)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { maxFiles: Math.max(1, Number(e.target.value) || 200) })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+        </>
+      )}
+
+      {node.data.typeId === 'mqtt_publisher' && (
+        <>
+          <SectionTitle label="MQTT Publisher (Big Core)" />
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-2">
+              <Field label="Broker Host">
+                <input
+                  type="text"
+                  value={String(cfg.mqttHost ?? '127.0.0.1')}
+                  onChange={(e) => updateNodeConfig(node.id, { mqttHost: e.target.value })}
+                  className={INPUT_CLS}
+                />
+              </Field>
+            </div>
+            <Field label="Port">
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={Number(cfg.mqttPort ?? 1883)}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { mqttPort: Number(e.target.value) || 1883 })
+                }
+                className={INPUT_CLS}
+              />
+            </Field>
+          </div>
+          <Field label="Publish Topic">
+            <input
+              type="text"
+              value={String(cfg.mqttTopic ?? 'duos/detections')}
+              onChange={(e) => updateNodeConfig(node.id, { mqttTopic: e.target.value })}
+              className={INPUT_CLS}
+            />
+          </Field>
+          <CheckToggle
+            label="Include Raw BBox JSON"
+            checked={cfg.mqttIncludeRawJson !== false}
+            onChange={(v) => updateNodeConfig(node.id, { mqttIncludeRawJson: v })}
+          />
+          <p className="text-[10px] text-slate-500 leading-snug">
+            Explicit 1:1 representation of the built-in <code className="font-mono">duos_mqttd</code> telemetry &amp; detection publisher.
+          </p>
+        </>
+      )}
+
+      {node.data.typeId === 'web_ui_sink' && (
+        <WebUiSinkInspector
+          nodeId={node.id}
+          instanceName={node.data.instanceName}
+          selectedVariantId={typeof cfg.webUiLayoutId === 'string' ? cfg.webUiLayoutId : undefined}
+          onChangeVariant={(variantId) => updateNodeConfig(node.id, { webUiLayoutId: variantId })}
+        />
+      )}
+
+      {node.data.typeId === 'object_counter' && (
+        <ObjectCounterInspector
+          config={cfg}
+          onChange={(patch) => updateNodeConfig(node.id, patch)}
+        />
+      )}
+
+      {node.data.typeId === 'bigcore_custom_fn' && (
+        <BigCoreCustomFnInspector
+          nodeId={node.id}
+          instanceName={node.data.instanceName}
+          config={cfg}
+          onChange={(patch) => updateNodeConfig(node.id, patch)}
+        />
+      )}
+
+      {node.data.typeId === 'mcu8051_loop' && (
+        <>
+          <SectionTitle label="8051 Subsystem (DW8051)" />
+          <div className="rounded border border-amber-200 bg-amber-50 px-2 py-1.5 text-[10px] text-amber-900 leading-snug">
+            <strong>SG2000 Hardware Scope:</strong> 8051 only accesses PWR/RTC pins{' '}
+            <code className="font-mono">J4-47..J4-50</code> (<code className="font-mono">PWR_GPIO_0..3</code>,{' '}
+            <code className="font-mono">MCU_I2C</code>, <code className="font-mono">PWR_UART0</code>). PWM/SPI/ADC/I2S are not accessible from 8051.
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Operating Mode">
+              <select
+                value={String(cfg.mcuMode ?? 'HEARTBEAT')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, {
+                    mcuMode: e.target.value as 'HEARTBEAT' | 'LOW_POWER_WAKE' | 'POLL_IO' | 'CUSTOM',
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="HEARTBEAT">HEARTBEAT (LED / WDT)</option>
+                <option value="LOW_POWER_WAKE">LOW_POWER_WAKE (Sleep)</option>
+                <option value="POLL_IO">POLL_IO (PWR Scan)</option>
+                <option value="CUSTOM">CUSTOM (C / ASM)</option>
+              </select>
+            </Field>
+            <Field label="Code Language">
+              <select
+                value={String(cfg.mcuCodeLang ?? 'c')}
+                onChange={(e) =>
+                  updateNodeConfig(node.id, { mcuCodeLang: e.target.value as 'c' | 'asm51' })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="c">C (SDCC)</option>
+                <option value="asm51">8051 Assembly</option>
+              </select>
+            </Field>
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <Field label="Loop Rate">
               <select
@@ -2349,7 +2680,7 @@ function NodePropertiesTab() {
                 <option value={1000}>1000 Hz</option>
               </select>
             </Field>
-            <Field label="Wake Pin">
+            <Field label="Wake Pin (PWR Domain)">
               <select
                 value={String(cfg.wakePin ?? 'J4-47')}
                 onChange={(e) => updateNodeConfig(node.id, { wakePin: e.target.value })}
@@ -2362,6 +2693,21 @@ function NodePropertiesTab() {
               </select>
             </Field>
           </div>
+          <ScopedCodeEditor
+            title={`8051 Loop (${(cfg.mcuCodeLang ?? 'c') === 'asm51' ? 'ASM51' : 'SDCC C'})`}
+            nodeId={node.id}
+            scope="mcu_8051"
+            nodeKind="mcu8051"
+            language={cfg.mcuCodeLang === 'asm51' ? 'asm51' : 'c'}
+            height={170}
+            value={String(
+              cfg.customCode ??
+                (cfg.mcuCodeLang === 'asm51'
+                  ? `; Embedded in __asm ... __endasm;\nCPL P1.0\nNOP\n`
+                  : `/* Runs inside 8051 while(1) loop */\nP1 ^= 0x01;\n`)
+            )}
+            onChange={(next) => updateNodeConfig(node.id, { customCode: next })}
+          />
         </>
       )}
 
@@ -2429,6 +2775,19 @@ function NodePropertiesTab() {
       {node.data.category === 'peripherals' && (
         <>
           <SectionTitle label="Pinmux & Peripheral Config" />
+          {(() => {
+            const linkedTo8051 = edges.some((e) => {
+              const otherId = e.source === node.id ? e.target : e.target === node.id ? e.source : null;
+              if (!otherId) return false;
+              return nodes.find((n) => n.id === otherId)?.data.typeId === 'mcu8051_loop';
+            });
+            if (!linkedTo8051 || isPinAccessibleBy8051(String(cfg.pinId ?? ''))) return null;
+            return (
+              <div className="rounded border border-rose-300 bg-rose-50 px-2 py-1.5 text-[10px] text-rose-800 leading-snug">
+                <strong>8051 Pin Error:</strong> Connected to 8051 but <code className="font-mono">{String(cfg.pinId ?? 'unset')}</code> is outside the PWR/RTC domain. Use <code className="font-mono">J4-47..J4-50</code>.
+              </div>
+            );
+          })()}
           <Field label="J3 / J4 Physical Pin">
             <select
               value={String(cfg.pinId ?? '')}
@@ -2446,6 +2805,7 @@ function NodePropertiesTab() {
                 return (
                   <option key={p.id} value={p.id}>
                     {p.id} · {p.name}
+                    {isPinAccessibleBy8051(p.id) ? ' [PWR/8051]' : ''}
                     {p.reserved ? ' [RESERVED]' : inUse ? ' [CONFLICT]' : ''}
                   </option>
                 );
@@ -2774,8 +3134,533 @@ function NodePropertiesTab() {
               </div>
             </>
           )}
+          {node.data.typeId === 'i2s_audio' && (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Sample Rate">
+                  <select
+                    value={Number(cfg.i2sSampleRate ?? 16000)}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, {
+                        i2sSampleRate: Number(e.target.value) as 8000 | 16000 | 32000 | 44100 | 48000,
+                      })
+                    }
+                    className={SELECT_CLS}
+                  >
+                    <option value={8000}>8 kHz</option>
+                    <option value={16000}>16 kHz (Voice)</option>
+                    <option value={32000}>32 kHz</option>
+                    <option value={44100}>44.1 kHz</option>
+                    <option value={48000}>48 kHz (PCM)</option>
+                  </select>
+                </Field>
+                <Field label="Bit Depth">
+                  <select
+                    value={Number(cfg.i2sBitDepth ?? 16)}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, {
+                        i2sBitDepth: Number(e.target.value) as 16 | 24 | 32,
+                      })
+                    }
+                    className={SELECT_CLS}
+                  >
+                    <option value={16}>16-bit</option>
+                    <option value={24}>24-bit</option>
+                    <option value={32}>32-bit</option>
+                  </select>
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Channels">
+                  <select
+                    value={Number(cfg.i2sChannels ?? 2)}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, { i2sChannels: Number(e.target.value) as 1 | 2 })
+                    }
+                    className={SELECT_CLS}
+                  >
+                    <option value={1}>Mono (1ch)</option>
+                    <option value={2}>Stereo (2ch)</option>
+                  </select>
+                </Field>
+                <Field label="Direction">
+                  <select
+                    value={String(cfg.i2sDirection ?? 'DUPLEX')}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, {
+                        i2sDirection: e.target.value as 'TX' | 'RX' | 'DUPLEX',
+                      })
+                    }
+                    className={SELECT_CLS}
+                  >
+                    <option value="TX">TX (Speaker)</option>
+                    <option value="RX">RX (Mic)</option>
+                    <option value="DUPLEX">Full Duplex</option>
+                  </select>
+                </Field>
+              </div>
+            </>
+          )}
         </>
       )}
+    </div>
+  );
+}
+
+const DEFAULT_COUNT_LINE: CountLineConfig = {
+  orientation: 'vertical',
+  x1: 0.5,
+  y1: 0.1,
+  x2: 0.5,
+  y2: 0.9,
+  direction: 'both',
+  label: 'Gate A',
+};
+
+const DEFAULT_COUNT_ZONE: CountZonePoint[] = [
+  { x: 0.2, y: 0.25 },
+  { x: 0.8, y: 0.25 },
+  { x: 0.8, y: 0.75 },
+  { x: 0.2, y: 0.75 },
+];
+
+function ObjectCounterInspector({
+  config,
+  onChange,
+}: {
+  config: Record<string, unknown>;
+  onChange: (patch: Record<string, unknown>) => void;
+}) {
+  const mode = String(config.countMode ?? 'both') as 'line' | 'zone' | 'both';
+  const line = (config.countLine as CountLineConfig | undefined) ?? DEFAULT_COUNT_LINE;
+  const zone = Array.isArray(config.countZone)
+    ? (config.countZone as CountZonePoint[])
+    : DEFAULT_COUNT_ZONE;
+
+  const setOrientation = (ori: CountLineConfig['orientation']) => {
+    const next: CountLineConfig =
+      ori === 'horizontal'
+        ? { ...line, orientation: ori, x1: 0.1, y1: 0.5, x2: 0.9, y2: 0.5 }
+        : ori === 'vertical'
+          ? { ...line, orientation: ori, x1: 0.5, y1: 0.1, x2: 0.5, y2: 0.9 }
+          : { ...line, orientation: ori };
+    onChange({ countLine: next });
+  };
+
+  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(2));
+    const ny = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(2));
+    if (mode === 'zone') {
+      onChange({ countZone: [...zone, { x: nx, y: ny }] });
+    }
+  };
+
+  const zonePts = zone.map((p) => `${p.x * 240},${p.y * 135}`).join(' ');
+
+  return (
+    <div className="space-y-2">
+      <SectionTitle label="Line & Zone Counter" />
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Count Mode">
+          <select
+            value={mode}
+            onChange={(e) => onChange({ countMode: e.target.value as 'line' | 'zone' | 'both' })}
+            className={SELECT_CLS}
+          >
+            <option value="line">Line Crossing</option>
+            <option value="zone">Polygon Zone</option>
+            <option value="both">Line + Zone</option>
+          </select>
+        </Field>
+        <Field label="Class Filter">
+          <input
+            type="text"
+            value={String(config.countClassFilter ?? '*')}
+            onChange={(e) => onChange({ countClassFilter: e.target.value })}
+            placeholder="person,car or *"
+            className={INPUT_CLS}
+          />
+        </Field>
+      </div>
+
+      {/* Live interactive geometry preview */}
+      <div className="rounded border border-slate-200 bg-slate-900 p-1.5">
+        <svg
+          viewBox="0 0 240 135"
+          className={`w-full h-auto block bg-[#0F172A] rounded ${mode === 'zone' ? 'cursor-crosshair' : ''}`}
+          onClick={handleSvgClick}
+        >
+          <rect x="0" y="0" width="240" height="135" fill="none" stroke="#334155" strokeWidth="1" />
+          {(mode === 'zone' || mode === 'both') && zone.length >= 3 && (
+            <polygon points={zonePts} fill="rgba(16, 185, 129, 0.2)" stroke="#10B981" strokeWidth="1.5" />
+          )}
+          {(mode === 'line' || mode === 'both') && (
+            <>
+              <line
+                x1={line.x1 * 240}
+                y1={line.y1 * 135}
+                x2={line.x2 * 240}
+                y2={line.y2 * 135}
+                stroke="#F43F5E"
+                strokeWidth="2.5"
+              />
+              <circle cx={line.x1 * 240} cy={line.y1 * 135} r="3.5" fill="#FDE047" />
+              <circle cx={line.x2 * 240} cy={line.y2 * 135} r="3.5" fill="#38BDF8" />
+            </>
+          )}
+        </svg>
+        <div className="mt-1 flex items-center justify-between text-[9.5px] text-slate-400 px-0.5">
+          <span>{mode === 'zone' ? 'Click canvas to append polygon vertex' : 'Red line = crossing boundary'}</span>
+          {mode !== 'line' && (
+            <button
+              type="button"
+              onClick={() => onChange({ countZone: DEFAULT_COUNT_ZONE })}
+              className="text-emerald-400 hover:underline"
+            >
+              Reset zone
+            </button>
+          )}
+        </div>
+      </div>
+
+      {(mode === 'line' || mode === 'both') && (
+        <>
+          <div className="grid grid-cols-2 gap-2">
+            <Field label="Orientation">
+              <select
+                value={line.orientation}
+                onChange={(e) => setOrientation(e.target.value as CountLineConfig['orientation'])}
+                className={SELECT_CLS}
+              >
+                <option value="vertical">Vertical</option>
+                <option value="horizontal">Horizontal</option>
+                <option value="custom">Custom Angle</option>
+              </select>
+            </Field>
+            <Field label="Direction">
+              <select
+                value={line.direction}
+                onChange={(e) =>
+                  onChange({
+                    countLine: {
+                      ...line,
+                      direction: e.target.value as CountLineConfig['direction'],
+                    },
+                  })
+                }
+                className={SELECT_CLS}
+              >
+                <option value="both">Both Directions</option>
+                <option value="left_to_right">L → R / In</option>
+                <option value="right_to_left">R → L / Out</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid grid-cols-4 gap-1">
+            {(['x1', 'y1', 'x2', 'y2'] as const).map((k) => (
+              <Field key={k} label={k.toUpperCase()}>
+                <input
+                  type="number"
+                  step={0.05}
+                  min={0}
+                  max={1}
+                  value={Number(line[k])}
+                  onChange={(e) =>
+                    onChange({
+                      countLine: {
+                        ...line,
+                        [k]: Math.max(0, Math.min(1, Number(e.target.value) || 0)),
+                      },
+                    })
+                  }
+                  className={INPUT_CLS}
+                />
+              </Field>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const PORT_DATA_TYPES: CustomPortSpec['dataType'][] = [
+  'int32_t',
+  'uint32_t',
+  'float',
+  'double',
+  'bool',
+  'const char*',
+  'int32_t[]',
+  'float[]',
+  'bbox_t*',
+  'json_str',
+  'macro',
+];
+
+function BigCoreCustomFnInspector({
+  nodeId,
+  instanceName,
+  config,
+  onChange,
+}: {
+  nodeId: string;
+  instanceName: string;
+  config: Record<string, unknown>;
+  onChange: (patch: Record<string, unknown>) => void;
+}) {
+  const fnInputs = Array.isArray(config.fnInputs) ? (config.fnInputs as CustomPortSpec[]) : [];
+  const fnOutputs = Array.isArray(config.fnOutputs) ? (config.fnOutputs as CustomPortSpec[]) : [];
+
+  const updateList = (key: 'fnInputs' | 'fnOutputs', next: CustomPortSpec[]) => {
+    onChange({ [key]: next });
+  };
+
+  const renderPortTable = (label: string, key: 'fnInputs' | 'fnOutputs', items: CustomPortSpec[]) => (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">{label}</span>
+        <button
+          type="button"
+          onClick={() =>
+            updateList(key, [
+              ...items,
+              {
+                id: `${key}_${Date.now()}`,
+                name: `${key === 'fnInputs' ? 'in' : 'out'}_${items.length}`,
+                dataType: 'int32_t',
+              },
+            ])
+          }
+          className="text-[10px] font-semibold text-[#107C41] hover:underline"
+        >
+          + Add
+        </button>
+      </div>
+      {items.length === 0 ? (
+        <div className="text-[10px] text-slate-400 italic">No parameters</div>
+      ) : (
+        items.map((p, idx) => (
+          <div key={p.id} className="grid grid-cols-[1fr_92px_20px] gap-1 items-center">
+            <input
+              type="text"
+              value={p.name}
+              onChange={(e) => {
+                const copy = [...items];
+                copy[idx] = { ...p, name: e.target.value.replace(/[^a-zA-Z0-9_]/g, '') };
+                updateList(key, copy);
+              }}
+              className="h-6 px-1.5 font-mono text-[10.5px] border border-slate-300 rounded outline-none"
+            />
+            <select
+              value={p.dataType}
+              onChange={(e) => {
+                const copy = [...items];
+                copy[idx] = { ...p, dataType: e.target.value as CustomPortSpec['dataType'] };
+                updateList(key, copy);
+              }}
+              className="h-6 px-1 font-mono text-[10px] border border-slate-300 rounded bg-white outline-none"
+            >
+              {PORT_DATA_TYPES.map((dt) => (
+                <option key={dt} value={dt}>
+                  {dt}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => updateList(key, items.filter((_, i) => i !== idx))}
+              className="text-rose-500 hover:text-rose-700 text-[12px] leading-none"
+              title="Remove parameter"
+            >
+              ×
+            </button>
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  return (
+    <div className="space-y-2.5">
+      <SectionTitle label="Big Core Custom C Function" />
+      <Field label="C Function Name">
+        <input
+          type="text"
+          value={String(config.fnName ?? `fn_${instanceName.toLowerCase()}`)}
+          onChange={(e) =>
+            onChange({ fnName: e.target.value.replace(/[^a-zA-Z0-9_]/g, '') })
+          }
+          className={INPUT_CLS}
+        />
+      </Field>
+      {renderPortTable('Inputs', 'fnInputs', fnInputs)}
+      {renderPortTable('Outputs (by pointer)', 'fnOutputs', fnOutputs)}
+      <div className="rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[9.5px] text-slate-700 break-all">
+        <span className="text-slate-400">Generated: </span>
+        static void {String(config.fnName ?? `fn_${instanceName.toLowerCase()}`).replace(/[^a-zA-Z0-9_]/g, '_') || 'custom_fn'}(
+        {[
+          ...fnInputs.map((p, i) => {
+            const t =
+              p.dataType === 'int32_t[]'
+                ? 'const int32_t*'
+                : p.dataType === 'float[]'
+                  ? 'const float*'
+                  : p.dataType === 'json_str'
+                    ? 'const char*'
+                    : p.dataType === 'macro'
+                      ? 'int32_t'
+                      : p.dataType === 'bbox_t*'
+                        ? 'const void*'
+                        : p.dataType;
+            return `${t} ${p.name || `in_${i}`}`;
+          }),
+          ...fnOutputs.map((p, i) => {
+            const t =
+              p.dataType === 'int32_t[]'
+                ? 'int32_t**'
+                : p.dataType === 'float[]'
+                  ? 'float**'
+                  : p.dataType === 'json_str'
+                    ? 'char**'
+                    : p.dataType === 'macro'
+                      ? 'int32_t*'
+                      : p.dataType === 'bbox_t*'
+                        ? 'void**'
+                        : `${p.dataType}*`;
+            return `${t} ${p.name || `out_${i}`}`;
+          }),
+        ].join(', ') || 'void'}
+        )
+      </div>
+      <ScopedCodeEditor
+        title={`C Function: ${String(config.fnName ?? instanceName)}()`}
+        nodeId={nodeId}
+        scope="big_core"
+        nodeKind="custom_fn"
+        language="c"
+        height={180}
+        fnInputs={fnInputs}
+        fnOutputs={fnOutputs}
+        value={String(config.customCode ?? `/* Implement custom Big Core processing logic */\n`)}
+        onChange={(next) => onChange({ customCode: next })}
+      />
+    </div>
+  );
+}
+
+function WebUiSinkInspector({
+  nodeId,
+  instanceName,
+  selectedVariantId,
+  onChangeVariant,
+}: {
+  nodeId: string;
+  instanceName: string;
+  selectedVariantId?: string;
+  onChangeVariant: (variantId: string) => void;
+}) {
+  const projectSlug = useStudioStore((s) => s.project.slug);
+  const nodes = useStudioStore((s) => s.nodes);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [variants, setVariants] = useState<WebUiDashboardVariant[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    fetch(`/api/projects/${encodeURIComponent(projectSlug)}/web-ui/variants`)
+      .then((r) => r.json())
+      .then((data: { ok?: boolean; variants?: WebUiDashboardVariant[] }) => {
+        if (!active) return;
+        const list = Array.isArray(data.variants) ? data.variants : [];
+        setVariants(list);
+        if (!selectedVariantId && list.length > 0) {
+          onChangeVariant(list[0].id);
+        }
+      })
+      .catch(() => {
+        // leave empty
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectSlug]);
+
+  const activeVariant = variants.find((v) => v.id === selectedVariantId) ?? variants[0];
+  const streamCount = nodes.filter(
+    (n) => n.data.typeId === 'mjpeg_stream' || n.data.typeId === 'rtsp_server'
+  ).length;
+  const counterCount = nodes.filter((n) => n.data.typeId === 'object_counter').length;
+  const tpuCount = nodes.filter((n) => n.data.typeId === 'tpu_model').length;
+
+  return (
+    <div className="space-y-2.5">
+      <SectionTitle label="Web UI Dashboard Sink" />
+      <Field label="Bound Web UI Variant">
+        <select
+          value={selectedVariantId ?? ''}
+          onChange={(e) => onChangeVariant(e.target.value)}
+          disabled={loading}
+          className={SELECT_CLS}
+        >
+          {variants.length === 0 ? (
+            <option value="">No saved variants yet</option>
+          ) : (
+            variants.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.name} ({v.widgets?.length ?? 0} widgets)
+              </option>
+            ))
+          )}
+        </select>
+      </Field>
+      <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-2 space-y-1 text-[10px] text-slate-600">
+        <div className="font-semibold text-slate-700">Available Data Sources on Canvas</div>
+        <div className="font-mono flex justify-between">
+          <span>Stream (MJPEG / RTSP)</span>
+          <span className={streamCount > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+            {streamCount}
+          </span>
+        </div>
+        <div className="font-mono flex justify-between">
+          <span>Line &amp; Zone Counter</span>
+          <span className={counterCount > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+            {counterCount}
+          </span>
+        </div>
+        <div className="font-mono flex justify-between">
+          <span>TPU Model (NMS)</span>
+          <span className={tpuCount > 0 ? 'text-emerald-700 font-semibold' : 'text-slate-400'}>
+            {tpuCount}
+          </span>
+        </div>
+      </div>
+      {activeVariant && (
+        <div className="text-[10px] text-slate-500 leading-snug">
+          Active: <span className="font-semibold text-slate-700">{activeVariant.name}</span> (saved in SQLite)
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={() => setEditorOpen(true)}
+        className="w-full h-8 px-3 rounded-md bg-[#107C41] hover:bg-[#0D6835] text-white text-[11.5px] font-semibold transition-colors"
+      >
+        Open Web UI Editor
+      </button>
+      <WebUiEditorModal
+        open={editorOpen}
+        boundNodeId={nodeId}
+        boundNodeName={instanceName}
+        selectedVariantId={selectedVariantId}
+        onBindVariant={(id) => onChangeVariant(id)}
+        onVariantsChanged={setVariants}
+        onClose={() => setEditorOpen(false)}
+      />
     </div>
   );
 }

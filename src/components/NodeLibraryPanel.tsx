@@ -40,11 +40,21 @@ function getSymbolIcon(symbol: SchematicSymbolId) {
     case 'venc':
       return <CubeRegular className={cls} />;
     case 'rtsp':
+    case 'mjpeg':
       return <LiveRegular className={cls} />;
+    case 'storage':
+      return <CubeRegular className={cls} />;
+    case 'mqtt':
+      return <PlugConnectedRegular className={cls} />;
+    case 'webui':
+      return <GridRegular className={cls} />;
     case 'tpu':
       return <DeveloperBoardRegular className={cls} />;
     case 'yolo':
+    case 'counter':
       return <TargetRegular className={cls} />;
+    case 'custom_fn':
+      return <CodeRegular className={cls} />;
     case 'nms':
       return <DataBarVerticalRegular className={cls} />;
     case 'tracker':
@@ -52,12 +62,14 @@ function getSymbolIcon(symbol: SchematicSymbolId) {
     case 'ipc':
       return <PlugConnectedRegular className={cls} />;
     case 'freertos':
+    case 'rtos_sync':
       return <CodeRegular className={cls} />;
     case 'mcu8051':
       return <DeveloperBoardRegular className={cls} />;
     case 'pwm':
       return <FlashRegular className={cls} />;
     case 'adc':
+    case 'i2s':
       return <GaugeRegular className={cls} />;
     default:
       return <SerialPortRegular className={cls} />;
@@ -168,10 +180,22 @@ export function NodeLibraryPanel() {
               {isOpen && (
                 <div className="space-y-0.5 pl-1">
                   {items.map((tpl) => {
+                    const is8051AllowedPeriph =
+                      tpl.typeId === 'gpio_pin' ||
+                      tpl.typeId === 'i2c_master' ||
+                      tpl.typeId === 'uart_comm';
+                    const isPeriph = tpl.category === 'peripherals';
                     const dimForMode =
-                      tpl.domain !== 'shared' &&
-                      tpl.domain !== editorMode &&
-                      tpl.typeId !== 'mailbox_ipc';
+                      (tpl.domain !== 'shared' &&
+                        tpl.domain !== editorMode &&
+                        tpl.typeId !== 'mailbox_ipc') ||
+                      (editorMode === 'mcu_8051' && isPeriph && !is8051AllowedPeriph);
+                    const badge =
+                      editorMode === 'mcu_8051' && isPeriph
+                        ? is8051AllowedPeriph
+                          ? 'PWR'
+                          : 'No 8051'
+                        : null;
                     return (
                       <button
                         key={tpl.typeId}
@@ -182,15 +206,34 @@ export function NodeLibraryPanel() {
                           e.dataTransfer.effectAllowed = 'move';
                         }}
                         onClick={() => addNodeFromTemplate(tpl.typeId)}
-                        title={`${tpl.shortDesc} — Click or drag onto canvas`}
-                        className={`w-full px-2 py-1.5 flex items-center gap-2 text-left rounded-md hover:bg-[#F0FDF4] transition-colors cursor-grab active:cursor-grabbing ${
+                        title={
+                          editorMode === 'mcu_8051' && isPeriph && !is8051AllowedPeriph
+                            ? `${tpl.title}: Not natively accessible from SG2000 8051 subsystem — use Little Core (FreeRTOS) or Big Core.`
+                            : editorMode === 'mcu_8051' && is8051AllowedPeriph
+                              ? `${tpl.title}: 8051 accesses PWR/RTC pins only (J4-47..J4-50).`
+                              : `${tpl.shortDesc} — Click or drag onto canvas`
+                        }
+                        className={`w-full px-2 py-1.5 flex items-center justify-between gap-1.5 text-left rounded-md hover:bg-[#F0FDF4] transition-colors cursor-grab active:cursor-grabbing ${
                           dimForMode ? 'opacity-45' : 'opacity-100'
                         }`}
                       >
-                        {getSymbolIcon(tpl.symbol)}
-                        <span className="text-[12px] font-medium text-[#1E293B] truncate leading-tight">
-                          {tpl.title}
-                        </span>
+                        <div className="flex items-center gap-2 min-w-0">
+                          {getSymbolIcon(tpl.symbol)}
+                          <span className="text-[12px] font-medium text-[#1E293B] truncate leading-tight">
+                            {tpl.title}
+                          </span>
+                        </div>
+                        {badge && (
+                          <span
+                            className={`shrink-0 rounded px-1 py-0 text-[8.5px] font-mono font-semibold border ${
+                              badge === 'PWR'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-rose-50 text-rose-600 border-rose-200'
+                            }`}
+                          >
+                            {badge}
+                          </span>
+                        )}
                       </button>
                     );
                   })}

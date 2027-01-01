@@ -10,7 +10,7 @@ import {
   TransferMode,
 } from './types.ts';
 import { estimateNodeIonMb } from './nodeCatalog.ts';
-import { PIN_BY_ID } from './pinout.ts';
+import { isPinAccessibleBy8051, PIN_BY_ID } from './pinout.ts';
 
 export interface DrcContext {
   models?: ProjectBundle['models'];
@@ -25,11 +25,14 @@ const COMPATIBLE_BUS_MAP: Record<SignalBusType, SignalBusType[]> = {
   MIPI_RAW: ['MIPI_RAW'],
   VI_FRAME: ['VI_FRAME'],
   ISP_YUV: ['ISP_YUV'],
-  VPSS_CHN: ['VPSS_CHN'],
+  VPSS_CHN: ['VPSS_CHN', 'BITSTREAM'],
   TPU_TENSOR: ['TPU_TENSOR'],
   BBOX_DATA: ['BBOX_DATA'],
+  EVENT_DATA: ['EVENT_DATA'],
   BITSTREAM: ['BITSTREAM'],
   IPC_MSG: ['IPC_MSG'],
+  RTOS_SYNC: ['RTOS_SYNC'],
+  AUDIO_PCM: ['AUDIO_PCM'],
   HW_SIGNAL: ['HW_SIGNAL'],
   IRQ: ['IRQ'],
 };
@@ -164,6 +167,15 @@ function getInterconnectRoleError(
 ): { code: string; message: string } | null {
   // VPSS channel role checks
   if (src.data.typeId === 'vpss_proc') {
+    const dstPort = dst.data.inputs.find((p) => p.id === targetHandle);
+    if (dstPort?.busType === 'BITSTREAM') {
+      if (sourceHandle !== 'chn1_nv21' || dst.data.typeId !== 'venc_enc') {
+        return {
+          code: 'DRC_CHANNEL_MISMATCH',
+          message: `${src.data.instanceName}.${sourceHandle} can only bypass OSD straight into VENC (from chn1_nv21), not ${dst.data.instanceName}.`,
+        };
+      }
+    }
     if (sourceHandle === 'chn0_rgb' && dst.data.typeId === 'osd_overlay') {
       return {
         code: 'DRC_CHANNEL_MISMATCH',
@@ -179,37 +191,64 @@ function getInterconnectRoleError(
   }
 
   // BITSTREAM stage disambiguation: OSD outputs uncompressed NV21/RGN frame, VENC outputs encoded H.264/H.265/MJPEG
-  if (src.data.typeId === 'osd_overlay' && dst.data.typeId === 'rtsp_server') {
-    return {
-      code: 'DRC_STREAM_ORDER',
-      message: `${src.data.instanceName} outputs raw RGN/NV21 video and cannot bypass VENC straight into ${dst.data.instanceName} (RTSP requires encoded H.264/H.265/MJPEG bitstream).`,
-    };
-  }
-  if (src.data.typeId === 'venc_enc' && dst.data.typeId === 'venc_enc') {
-    return {
-      code: 'DRC_STREAM_ORDER',
-      message: `${src.data.instanceName} outputs encoded bitstream and cannot feed another encoder (${dst.data.instanceName}). Wire to RTSP Server instead.`,
-    };
-  }
   if (src.data.typeId === 'osd_overlay' && dst.data.typeId !== 'venc_enc' && sourceHandle === 'video_out') {
     return {
       code: 'DRC_STREAM_ORDER',
-      message: `${src.data.instanceName}.${sourceHandle} must connect to a VENC encoder input.`,
+      message: `${src.data.instanceName} outputs raw RGN/NV21 video and cannot bypass VENC straight into ${dst.data.instanceName} (must connect to VENC encoder input).`,
     };
   }
-  if (src.data.typeId === 'venc_enc' && dst.data.typeId !== 'rtsp_server' && sourceHandle === 'h264_out') {
-    return {
-      code: 'DRC_STREAM_ORDER',
-      message: `${src.data.instanceName}.${sourceHandle} must connect to an RTSP Server stream input.`,
-    };
+  const ENCODED_SINKS = new Set(['rtsp_server', 'mjpeg_stream', 'storage_recorder']);
+  if (src.data.typeId === 'venc_enc' && sourceHandle === 'h264_out') {
+    if (dst.data.typeId === 'venc_enc') {
+      return {
+        code: 'DRC_STREAM_ORDER',
+        message: `${src.data.instanceName} outputs encoded bitstream and cannot feed another encoder (${dst.data.instanceName}).`,
+      };
+    }
+    if (!ENCODED_SINKS.has(dst.data.typeId)) {
+      return {
+        code: 'DRC_STREAM_ORDER',
+        message: `${src.data.instanceName}.${sourceHandle} must connect to RTSP Server, MJPEG/WebRTC Stream, or Snapshot/Recorder.`,
+      };
+    }
   }
+  // Allow VPSS Chn1 directly into VENC for simple no-OSD video pipelines? No, warn/keep strict unless direct port type matches!
 
   // BBOX_DATA ordering: avoid chaining object_tracker -> object_tracker
   if (src.data.typeId === 'object_tracker' && dst.data.typeId === 'object_tracker') {
     return {
       code: 'DRC_BBOX_ORDER',
-      message: `Redundant tracker chain: ${src.data.instanceName} should wire its tracked boxes to OSD Overlay, not another tracker.`,
+      message: `Redundant tracker chain: ${src.data.instanceName} should wire its tracked boxes to Counter, OSD Overlay, or MQTT Publisher.`,
     };
+  }
+
+  // RTOS_SYNC strict Little Core FreeRTOS domain isolation
+  const srcPort = src.data.outputs.find((p) => p.id === sourceHandle);
+  if (srcPort?.busType === 'RTOS_SYNC') {
+    if (src.data.domain !== 'little_core' || dst.data.domain !== 'little_core') {
+      return {
+        code: 'DRC_RTOS_SYNC_DOMAIN',
+        message: `FreeRTOS sync primitives (${src.data.instanceName} → ${dst.data.instanceName}) can only connect between Little Core FreeRTOS blocks.`,
+      };
+    }
+  }
+
+  // SG2000 DW8051 hardware peripheral isolation: ONLY J4-47..J4-50 (PWR_GPIO_0..3 / MCU_I2C / PWR_UART0)
+  if (src.data.typeId === 'mcu8051_loop' && srcPort?.busType === 'HW_SIGNAL') {
+    const allowed8051Types = new Set(['gpio_pin', 'i2c_master', 'uart_comm']);
+    if (!allowed8051Types.has(dst.data.typeId)) {
+      return {
+        code: 'DRC_8051_PIN_INVALID',
+        message: `SG2000 8051 subsystem cannot natively drive ${dst.data.title} (${dst.data.instanceName}). Use Little Core (FreeRTOS) or Big Core for PWM/SPI/ADC/I2S.`,
+      };
+    }
+    const pinId = dst.data.config.pinId ? String(dst.data.config.pinId) : undefined;
+    if (pinId && !isPinAccessibleBy8051(pinId)) {
+      return {
+        code: 'DRC_8051_PIN_INVALID',
+        message: `Pin ${pinId} on ${dst.data.instanceName} is outside the SG2000 8051 PWR/RTC domain. Assign J4-47..J4-50 (PWR_GPIO_0..3, MCU_I2C, PWR_UART0) or drive it from Little Core / Big Core.`,
+      };
+    }
   }
 
   // IPC_MSG strict routing:
@@ -223,7 +262,7 @@ function getInterconnectRoleError(
       };
     }
   }
-  if (src.data.domain === 'big_core' && src.data.outputs.find((p) => p.id === sourceHandle)?.busType === 'IPC_MSG') {
+  if (src.data.domain === 'big_core' && srcPort?.busType === 'IPC_MSG') {
     if (dst.data.typeId !== 'mailbox_ipc' || targetHandle !== 'ipc_in') {
       return {
         code: 'DRC_IPC_ROUTING',
@@ -232,12 +271,20 @@ function getInterconnectRoleError(
     }
   }
 
-  // IRQ routing: 8051 receives IRQ from GPIO or FreeRTOS Little Core
+  // IRQ routing: 8051 & FreeRTOS ISR accept IRQ from GPIO (or FreeRTOS -> 8051)
   if (dst.data.typeId === 'mcu8051_loop' && targetHandle === 'irq_in') {
     if (src.data.typeId !== 'gpio_pin' && src.data.typeId !== 'freertos_task') {
       return {
         code: 'DRC_IRQ_ROUTING',
         message: `${dst.data.instanceName}.irq_in only accepts IRQ triggers from a GPIO pin or FreeRTOS task.`,
+      };
+    }
+  }
+  if (dst.data.typeId === 'freertos_isr' && targetHandle === 'irq_in') {
+    if (src.data.typeId !== 'gpio_pin') {
+      return {
+        code: 'DRC_IRQ_ROUTING',
+        message: `${dst.data.instanceName}.irq_in accepts external IRQ signals from a GPIO pin.`,
       };
     }
   }

@@ -5,7 +5,12 @@ import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
 import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
-import { readProjectBundle, resolveProjectDir } from './projectStore.ts';
+import {
+  readProjectBuildStatus,
+  readProjectBundle,
+  resolveProjectDir,
+  writeProjectBuildMeta,
+} from './projectStore.ts';
 import { recordBuild } from './db.ts';
 import { APP_ROOT, APP_ROOT_SOURCE, ENV_FILE_PATH } from './paths.ts';
 import { DUOS_MQTTD_SOURCE_C, INIT_SCRIPT_SH, RUNNER_SCRIPT_SH } from './boardRunner.ts';
@@ -1066,6 +1071,10 @@ export async function runProjectBuild(
     artifactPath: artifacts[0]?.path ?? '',
   });
 
+  const buildStatus = success
+    ? writeProjectBuildMeta(slug, { target, durationMs, artifacts })
+    : readProjectBuildStatus(slug);
+
   return {
     success,
     mode: success ? 'real' : 'check_failed',
@@ -1074,6 +1083,7 @@ export async function runProjectBuild(
     durationMs,
     logs,
     error: buildError,
+    buildStatus,
   };
 }
 
@@ -2272,3 +2282,245 @@ export async function listRemoteBoardDir(
   }
 }
 
+export type CameraSetupAction = 'detect' | 'configure' | 'test_start' | 'test_stop';
+export type CameraConnector = 'J2' | 'J1';
+
+export interface CameraSetupResult {
+  ok: boolean;
+  action: CameraSetupAction;
+  connector: CameraConnector;
+  detected?: boolean;
+  sensorCfgLink?: string;
+  ispBinLink?: string;
+  demoModelExists?: boolean;
+  demoRunning?: boolean;
+  demoPid?: number;
+  rtspUrl?: string;
+  output: string;
+  error?: string;
+}
+
+export async function setupBoardCameraOv5647(
+  rawBoardIp: string,
+  action: CameraSetupAction,
+  options?: {
+    connector?: CameraConnector;
+    sshUser?: string;
+    sshPort?: number;
+    onLog?: (entry: ConsoleEntry) => void;
+  }
+): Promise<CameraSetupResult> {
+  const safeAction: CameraSetupAction =
+    action === 'detect' || action === 'configure' || action === 'test_start' || action === 'test_stop'
+      ? action
+      : 'detect';
+  const connector: CameraConnector = options?.connector === 'J1' ? 'J1' : 'J2';
+  const sshUser = String(options?.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options?.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, action: safeAction, connector, output: '', error: target.error };
+  }
+
+  const pushLog = (level: ConsoleEntry['level'], text: string) => {
+    options?.onLog?.({
+      id: `cam-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+      channel: 'build',
+      level,
+      text,
+    });
+  };
+
+  const sensorIniName = connector === 'J1' ? 'sensor_cfg_OV5647_J1.ini' : 'sensor_cfg_OV5647_J2.ini';
+  const rtspUrl = `rtsp://${target.ip}/h264`;
+
+  let remoteCmd = '';
+  if (safeAction === 'detect') {
+    remoteCmd = [
+      'echo "=== I2C BUS 2 ==="',
+      'if command -v i2cdetect >/dev/null 2>&1; then i2cdetect -y -r 2 2>&1 || true; else echo "I2CDETECT_MISSING"; fi',
+      'echo "=== SENSOR_CFG ==="',
+      'readlink /mnt/data/sensor_cfg.ini 2>/dev/null || (test -e /mnt/data/sensor_cfg.ini && echo "(regular file)" || echo "(missing)")',
+      'echo "=== ISP_BIN ==="',
+      'readlink /mnt/cfg/param/cvi_sdr_bin 2>/dev/null || (test -e /mnt/cfg/param/cvi_sdr_bin && echo "(regular file)" || echo "(missing)")',
+      'echo "=== DEMO_MODEL ==="',
+      'if [ -f /mnt/cvimodel/scrfd_768_432_int8_1x.cvimodel ]; then echo "EXISTS"; else echo "MISSING"; fi',
+      'echo "=== DEMO_PID ==="',
+      'pidof sample_vi_fd 2>/dev/null | awk \'{print $1}\' || echo "0"',
+    ].join('; ');
+  } else if (safeAction === 'configure') {
+    remoteCmd = [
+      `INI="/mnt/data/${sensorIniName}"`,
+      'ISP_TARGET="/mnt/cfg/param/cvi_sdr_bin_OV5647.bin"',
+      'if [ ! -f "$INI" ]; then echo "ERR_NO_INI:$INI"; exit 11; fi',
+      'if [ ! -f "$ISP_TARGET" ]; then echo "ERR_NO_ISP:$ISP_TARGET"; exit 12; fi',
+      'cd /mnt/data || exit 13',
+      'if [ -L sensor_cfg.ini ] || [ -e sensor_cfg.ini ]; then unlink sensor_cfg.ini 2>/dev/null || rm -f sensor_cfg.ini; fi',
+      `ln -s "${sensorIniName}" sensor_cfg.ini || exit 14`,
+      'cd /mnt/cfg/param || exit 15',
+      'if [ -e cvi_sdr_bin ] && [ ! -L cvi_sdr_bin ] && [ ! -e cvi_sdr_bin.bak ]; then mv cvi_sdr_bin cvi_sdr_bin.bak || exit 16; fi',
+      'if [ -L cvi_sdr_bin ] || [ -e cvi_sdr_bin ]; then unlink cvi_sdr_bin 2>/dev/null || rm -f cvi_sdr_bin; fi',
+      'ln -s cvi_sdr_bin_OV5647.bin cvi_sdr_bin || exit 17',
+      'sync',
+      'echo "=== SENSOR_CFG ==="',
+      'readlink /mnt/data/sensor_cfg.ini 2>/dev/null || echo "(unknown)"',
+      'echo "=== ISP_BIN ==="',
+      'readlink /mnt/cfg/param/cvi_sdr_bin 2>/dev/null || echo "(unknown)"',
+      'echo "[OK] OV5647 sensor & ISP calibration configured"',
+    ].join('; ');
+  } else if (safeAction === 'test_start') {
+    remoteCmd = [
+      'MODEL="/mnt/cvimodel/scrfd_768_432_int8_1x.cvimodel"',
+      'if [ ! -f "$MODEL" ]; then echo "ERR_NO_MODEL:$MODEL"; exit 21; fi',
+      'BIN="$(command -v sample_vi_fd 2>/dev/null || true)"',
+      'if [ -z "$BIN" ] && [ -x /mnt/system/usr/bin/sample_vi_fd ]; then BIN="/mnt/system/usr/bin/sample_vi_fd"; fi',
+      'if [ -z "$BIN" ]; then echo "ERR_NO_BIN:sample_vi_fd"; exit 22; fi',
+      'killall sample_vi_fd 2>/dev/null || true',
+      'sleep 1',
+      'export LD_LIBRARY_PATH="/mnt/system/lib:/mnt/system/usr/lib:/mnt/system/usr/lib/3rd${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
+      'nohup "$BIN" "$MODEL" >/tmp/sample_vi_fd.log 2>&1 </dev/null &',
+      'PID=$!',
+      'echo "$PID" > /tmp/sample_vi_fd.pid',
+      'sleep 2',
+      'if kill -0 "$PID" 2>/dev/null; then echo "DEMO_STATE=RUNNING:$PID"; else echo "DEMO_STATE=EXITED:$PID"; fi',
+      'echo "=== DEMO_LOG ==="',
+      'tail -n 25 /tmp/sample_vi_fd.log 2>/dev/null || true',
+    ].join('; ');
+  } else {
+    remoteCmd = [
+      'killall sample_vi_fd 2>/dev/null || true',
+      'sleep 1',
+      'rm -f /tmp/sample_vi_fd.pid',
+      'PID="$(pidof sample_vi_fd 2>/dev/null | awk \'{print $1}\' || echo "0")"',
+      'echo "DEMO_PID=$PID"',
+      'echo "[OK] sample_vi_fd stopped"',
+    ].join('; ');
+  }
+
+  pushLog('CMD', `ssh -p ${target.port} ${sshUser}@${target.ip} "[OV5647 ${safeAction} (${connector})]"`);
+
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'ssh',
+      [
+        '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5',
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-p', String(target.port),
+        `${sshUser}@${target.ip}`,
+        remoteCmd,
+      ],
+      { timeout: 25_000 }
+    );
+    const out = `${stdout}${stderr ? `\n${stderr}` : ''}`.trim();
+
+    const extractSection = (name: string): string => {
+      const m = out.match(new RegExp(`=== ${name} ===\\r?\\n([\\s\\S]*?)(?=\\r?\\n=== [A-Z0-9_]+ ===|$)`));
+      return m ? m[1].trim() : '';
+    };
+
+    if (safeAction === 'detect') {
+      const i2cSection = extractSection('I2C BUS 2');
+      const detected = /(^|\s)36(\s|$)/.test(i2cSection) || /^30:.*(\b36\b|\bUU\b)/m.test(i2cSection);
+      const sensorCfgLink = extractSection('SENSOR_CFG');
+      const ispBinLink = extractSection('ISP_BIN');
+      const demoModelExists = extractSection('DEMO_MODEL') === 'EXISTS';
+      const demoPid = Number(extractSection('DEMO_PID')) || 0;
+      pushLog(
+        detected ? 'OK' : 'WARN',
+        detected
+          ? `OV5647 terdeteksi pada I2C bus 2 (0x36). sensor_cfg=${sensorCfgLink}, cvi_sdr_bin=${ispBinLink}`
+          : i2cSection.includes('I2CDETECT_MISSING')
+            ? 'Utility i2cdetect tidak ditemukan pada board.'
+            : 'OV5647 (0x36) belum terdeteksi pada I2C bus 2. Periksa kabel pita FPC pada port kamera.'
+      );
+      return {
+        ok: true,
+        action: safeAction,
+        connector,
+        detected,
+        sensorCfgLink,
+        ispBinLink,
+        demoModelExists,
+        demoRunning: demoPid > 0,
+        demoPid,
+        rtspUrl,
+        output: out,
+      };
+    }
+
+    if (safeAction === 'configure') {
+      const sensorCfgLink = extractSection('SENSOR_CFG');
+      const ispBinLink = extractSection('ISP_BIN');
+      pushLog('OK', `Konfigurasi OV5647 (${connector}) berhasil: ${sensorCfgLink} & ${ispBinLink}`);
+      return {
+        ok: true,
+        action: safeAction,
+        connector,
+        sensorCfgLink,
+        ispBinLink,
+        rtspUrl,
+        output: out,
+      };
+    }
+
+    if (safeAction === 'test_start') {
+      const stateMatch = out.match(/DEMO_STATE=(RUNNING|EXITED):(\d+)/);
+      const running = stateMatch?.[1] === 'RUNNING';
+      const demoPid = Number(stateMatch?.[2] || 0);
+      const logTail = extractSection('DEMO_LOG');
+      pushLog(
+        running ? 'OK' : 'ERROR',
+        running
+          ? `sample_vi_fd berjalan (pid=${demoPid}). Stream RTSP: ${rtspUrl}`
+          : `sample_vi_fd langsung berhenti. Cek log: ${logTail.slice(0, 240)}`
+      );
+      return {
+        ok: running,
+        action: safeAction,
+        connector,
+        demoRunning: running,
+        demoPid,
+        rtspUrl,
+        output: logTail || out,
+        error: running ? undefined : 'sample_vi_fd berhenti saat startup. Pastikan OV5647 terhubung dan konfigurasi sudah diterapkan.',
+      };
+    }
+
+    const pidMatch = out.match(/DEMO_PID=(\d+)/);
+    const demoPid = Number(pidMatch?.[1] || 0);
+    pushLog('OK', `sample_vi_fd dihentikan (pid=${demoPid}).`);
+    return {
+      ok: true,
+      action: safeAction,
+      connector,
+      demoRunning: demoPid > 0,
+      demoPid,
+      rtspUrl,
+      output: out,
+    };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const out = `${e.stdout || ''}${e.stderr ? `\n${e.stderr}` : ''}`.trim();
+    let error = out || e.message || 'SSH camera setup failed';
+    if (out.includes('ERR_NO_INI:')) {
+      error = `File konfigurasi ${sensorIniName} tidak ditemukan di /mnt/data/ board.`;
+    } else if (out.includes('ERR_NO_ISP:')) {
+      error = 'File kalibrasi cvi_sdr_bin_OV5647.bin tidak ditemukan di /mnt/cfg/param/ board.';
+    } else if (out.includes('ERR_NO_MODEL:')) {
+      error = 'Model bawaan /mnt/cvimodel/scrfd_768_432_int8_1x.cvimodel tidak ditemukan di board.';
+    } else if (out.includes('ERR_NO_BIN:sample_vi_fd')) {
+      error = 'Binary demo sample_vi_fd tidak ditemukan di PATH board.';
+    }
+    pushLog('ERROR', error);
+    return {
+      ok: false,
+      action: safeAction,
+      connector,
+      rtspUrl,
+      output: out,
+      error,
+    };
+  }
+}

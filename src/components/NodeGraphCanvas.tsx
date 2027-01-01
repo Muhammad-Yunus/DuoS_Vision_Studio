@@ -13,12 +13,15 @@ import '@xyflow/react/dist/style.css';
 import {
   AddRegular,
   CheckmarkCircleFilled,
+  CheckmarkCircleRegular,
+  DismissCircleRegular,
   ErrorCircleFilled,
   EyeRegular,
   FullScreenMaximizeRegular,
   MapRegular,
   SubtractRegular,
   WarningFilled,
+  WarningRegular,
 } from '@fluentui/react-icons';
 import { SchematicNode } from './SchematicNode.tsx';
 import { ManhattanEdge } from './ManhattanEdge.tsx';
@@ -49,6 +52,8 @@ export function NodeGraphCanvas() {
   const addNodeFromTemplate = useStudioStore((s) => s.addNodeFromTemplate);
   const toggleNodePreviews = useStudioStore((s) => s.toggleNodePreviews);
   const toggleMinimap = useStudioStore((s) => s.toggleMinimap);
+  const buildStatus = useStudioStore((s) => s.buildStatus);
+  const dirty = useStudioStore((s) => s.dirty);
   const setConsoleTab = useStudioStore((s) => s.setConsoleTab);
 
   const errorCount = useMemo(
@@ -59,6 +64,25 @@ export function NodeGraphCanvas() {
     () => drcIssues.filter((i) => i.severity === 'warning').length,
     [drcIssues]
   );
+
+  const hasDrcError = errorCount > 0;
+  const hasBuildArtifacts = buildStatus.hasArtifacts;
+  const buildIsStale = Boolean(hasBuildArtifacts && (dirty || buildStatus.isOutdated));
+  const formatArtifactSize = (bytes: number) =>
+    bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const artifactSummary = hasBuildArtifacts
+    ? buildStatus.artifacts.map((a) => `${a.name} (${formatArtifactSize(a.sizeBytes)})`).join(', ')
+    : 'No compiled artifacts in build/';
+  const builtTimeLabel = buildStatus.lastBuiltAt
+    ? new Date(buildStatus.lastBuiltAt).toLocaleString()
+    : '';
+  const buildStatusTitle = hasBuildArtifacts
+    ? hasDrcError
+      ? `Previously built${builtTimeLabel ? ` (${builtTimeLabel})` : ''}: ${artifactSummary} — current canvas has ${errorCount} DRC error(s), fix & rebuild before flashing`
+      : buildIsStale
+        ? `Previously built${builtTimeLabel ? ` (${builtTimeLabel})` : ''}: ${artifactSummary} — canvas or code changed since last build, rebuild required before flashing`
+        : `Built & ready to flash${builtTimeLabel ? ` (${builtTimeLabel})` : ''}: ${artifactSummary}`
+    : 'Not built yet — run Build to generate firmware artifacts before flashing';
 
   // Zoom / center on requested DRC problem node
   useEffect(() => {
@@ -181,6 +205,35 @@ export function NodeGraphCanvas() {
         </button>
 
         <div className="pointer-events-auto flex items-center gap-2 shrink-0">
+          <div
+            role="status"
+            aria-live="polite"
+            title={buildStatusTitle}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-md border shadow-[0_1px_2px_rgba(15,23,42,0.05)] whitespace-nowrap shrink-0 select-none cursor-default ${
+              !hasBuildArtifacts
+                ? 'bg-white/95 text-slate-600 border-slate-300'
+                : buildIsStale || hasDrcError
+                  ? 'bg-amber-50/95 text-amber-800 border-amber-300'
+                  : 'bg-emerald-50/95 text-emerald-800 border-emerald-300'
+            }`}
+          >
+            {!hasBuildArtifacts ? (
+              <DismissCircleRegular className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            ) : buildIsStale || hasDrcError ? (
+              <WarningRegular className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            ) : (
+              <CheckmarkCircleRegular className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            )}
+            <span>
+              {!hasBuildArtifacts
+                ? 'Not built'
+                : hasDrcError
+                  ? 'Fix DRC'
+                  : buildIsStale
+                    ? 'Outdated'
+                    : 'Built'}
+            </span>
+          </div>
           <button
             type="button"
             onClick={toggleNodePreviews}

@@ -1,4 +1,5 @@
 import express from 'express';
+import { spawn } from 'child_process';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
@@ -13,7 +14,9 @@ import {
   getCalibImagePath,
   listCalibImages,
   projectExists,
+  readProjectBuildStatus,
   readProjectBundle,
+  resolveProjectDir,
   resolveSafeProjectFile,
   sanitizeSlug,
   saveCalibImages,
@@ -35,9 +38,22 @@ import {
   runPtToOnnx,
   setupTpuMlirEnv,
 } from './src/server/tpuMlir.ts';
-import { closeDb, listProjectsIndex, listRecentBuilds } from './src/server/db.ts';
+import {
+  closeDb,
+  deleteWebUiVariant,
+  getWebUiLayout,
+  listProjectsIndex,
+  listRecentBuilds,
+  listWebUiVariants,
+  queryDetectionEvents,
+  recordDetectionEvent,
+  saveWebUiLayout,
+  saveWebUiVariant,
+} from './src/server/db.ts';
 import {
   BoardLogSource,
+  CameraConnector,
+  CameraSetupAction,
   checkBoardConnection,
   controlBoardApp,
   detectToolchains,
@@ -52,6 +68,7 @@ import {
   probeRtspEndpoint,
   runProjectBuild,
   runRealDeploy,
+  setupBoardCameraOv5647,
   validateBoardTarget,
 } from './src/server/toolchain.ts';
 import { BoardMqttBridge } from './src/server/boardRunner.ts';
@@ -60,8 +77,10 @@ import {
   closeAllWebRtcSessions,
   createWebRtcAnswer,
   getWebRtcStats,
+  isFfmpegAvailable,
   setWebRtcLogger,
   stopWebRtcSession,
+  validateRtspUrl,
 } from './src/server/webrtcBridge.ts';
 import { ConsoleEntry, ProjectBundle } from './src/shared/types.ts';
 import { STUDIO_PRESETS } from './src/shared/presets.ts';
@@ -139,12 +158,34 @@ async function startServer() {
     }
   };
 
+  let activeProjectSlug = 'ov5647-ai-rtsp-pwm';
+  let lastHistoryWriteMs = 0;
+
   const mqttBridge = new BoardMqttBridge({
     onTelemetry: (data) => {
       broadcast('telemetry', data);
     },
     onDetections: (data) => {
       broadcast('detections', data);
+      const now = Date.now();
+      if (data?.boxes && data.boxes.length > 0 && now - lastHistoryWriteMs >= 500) {
+        lastHistoryWriteMs = now;
+        try {
+          for (const box of data.boxes.slice(0, 10)) {
+            recordDetectionEvent({
+              projectSlug: activeProjectSlug,
+              label: box.label || 'object',
+              classId: Number(box.id ?? 0),
+              score: Number(box.score ?? 0),
+              box: { x: box.x, y: box.y, w: box.w, h: box.h },
+              fps: Number(data.fps ?? 0),
+              boxCount: data.boxes.length,
+            });
+          }
+        } catch {
+          // non-fatal SQLite insert error
+        }
+      }
     },
     onStatus: (connected, host, port) => {
       broadcast('telemetry', { mqttConnected: connected });
@@ -186,12 +227,20 @@ async function startServer() {
   });
 
   app.get('/api/projects', (_req, res) => {
-    res.json({ projects: listProjectsIndex() });
+    const projects = listProjectsIndex().map((p) => {
+      try {
+        return { ...p, buildStatus: readProjectBuildStatus(p.slug) };
+      } catch {
+        return { ...p, buildStatus: { hasArtifacts: false, artifacts: [] } };
+      }
+    });
+    res.json({ projects });
   });
 
   app.get('/api/projects/:slug', (req, res) => {
     try {
       const bundle = readProjectBundle(req.params.slug);
+      activeProjectSlug = bundle.project.slug;
       res.json(bundle);
     } catch (err) {
       res.status(404).json({ error: (err as Error).message });
@@ -212,6 +261,7 @@ async function startServer() {
       }
       body.project.slug = safeSlug;
       const saved = writeProjectBundleToDisk(body);
+      activeProjectSlug = saved.project.slug;
       res.json(saved);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -721,6 +771,32 @@ async function startServer() {
     }
   });
 
+  app.post('/api/board/camera/setup', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, action, connector } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        action?: CameraSetupAction;
+        connector?: CameraConnector;
+      };
+      const allowedActions = new Set<CameraSetupAction>(['detect', 'configure', 'test_start', 'test_stop']);
+      const safeAction = allowedActions.has(action as CameraSetupAction)
+        ? (action as CameraSetupAction)
+        : 'detect';
+      const safeConnector: CameraConnector = connector === 'J1' ? 'J1' : 'J2';
+      const result = await setupBoardCameraOv5647(String(boardIp || ''), safeAction, {
+        connector: safeConnector,
+        sshUser,
+        sshPort,
+        onLog: (entry: ConsoleEntry) => broadcast('console', entry),
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
   app.post('/api/board/logs', async (req, res) => {
     try {
       const { boardIp, sshPort, sshUser, source, lines } = req.body as {
@@ -873,6 +949,291 @@ async function startServer() {
 
   app.get('/api/stream/webrtc/stats', (_req, res) => {
     res.json(getWebRtcStats());
+  });
+
+  // Helper: capture one real JPEG frame from an RTSP URL via ffmpeg
+  const captureRtspJpeg = async (safeRtspUrl: string, timeoutMs = 8000): Promise<Buffer> => {
+    return new Promise((resolve, reject) => {
+      const ff = spawn(
+        'ffmpeg',
+        ['-loglevel', 'error', '-rtsp_transport', 'tcp', '-i', safeRtspUrl, '-frames:v', '1', '-q:v', '4', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      const chunks: Buffer[] = [];
+      let stderr = '';
+      const timer = setTimeout(() => {
+        try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+        reject(new Error('Timed out waiting for JPEG frame from RTSP stream.'));
+      }, timeoutMs);
+      ff.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+      ff.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+      ff.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      ff.on('close', (code) => {
+        clearTimeout(timer);
+        const buf = Buffer.concat(chunks);
+        if (code === 0 && buf.length > 0) {
+          resolve(buf);
+        } else {
+          reject(new Error(stderr.trim() || `ffmpeg exited with code ${code}`));
+        }
+      });
+    });
+  };
+
+  app.get('/api/stream/mjpeg', async (req, res) => {
+    const rawUrl = String(req.query.rtspUrl || '');
+    const fps = Math.max(1, Math.min(25, Math.round(Number(req.query.fps || 10))));
+    const valid = validateRtspUrl(rawUrl);
+    if (!valid.ok) {
+      res.status(400).json({ ok: false, error: valid.error });
+      return;
+    }
+    if (!(await isFfmpegAvailable())) {
+      res.status(503).json({ ok: false, error: 'ffmpeg is not installed on the host server; MJPEG bridge unavailable.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'multipart/x-mixed-replace; boundary=frame');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Connection', 'close');
+
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-loglevel', 'error',
+        '-rtsp_transport', 'tcp',
+        '-i', valid.url,
+        '-vf', `fps=${fps}`,
+        '-q:v', '5',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        'pipe:1',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+
+    const SOI = Buffer.from([0xff, 0xd8]);
+    const EOI = Buffer.from([0xff, 0xd9]);
+    let buf = Buffer.alloc(0);
+    let closed = false;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      try { ff.kill('SIGTERM'); } catch { /* ignore */ }
+    };
+
+    ff.stdout.on('data', (chunk: Buffer) => {
+      if (closed) return;
+      buf = Buffer.concat([buf, chunk]);
+      // Cap buffer to avoid runaway memory if stream is malformed
+      if (buf.length > 8 * 1024 * 1024) {
+        buf = Buffer.alloc(0);
+        return;
+      }
+      while (true) {
+        const start = buf.indexOf(SOI);
+        if (start < 0) break;
+        const end = buf.indexOf(EOI, start + 2);
+        if (end < 0) break;
+        const frame = buf.subarray(start, end + 2);
+        buf = buf.subarray(end + 2);
+        try {
+          res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`);
+          res.write(frame);
+          res.write('\r\n');
+        } catch {
+          cleanup();
+          break;
+        }
+      }
+    });
+
+    ff.on('error', () => {
+      cleanup();
+      if (!res.headersSent) res.status(502).json({ ok: false, error: 'Failed to launch ffmpeg MJPEG worker.' });
+      else res.end();
+    });
+    ff.on('close', () => {
+      closed = true;
+      if (!res.writableEnded) res.end();
+    });
+    req.on('close', cleanup);
+  });
+
+  app.get('/api/stream/snapshot', async (req, res) => {
+    const rawUrl = String(req.query.rtspUrl || '');
+    const valid = validateRtspUrl(rawUrl);
+    if (!valid.ok) {
+      res.status(400).json({ ok: false, error: valid.error });
+      return;
+    }
+    if (!(await isFfmpegAvailable())) {
+      res.status(503).json({ ok: false, error: 'ffmpeg is not installed on the host server.' });
+      return;
+    }
+    try {
+      const jpeg = await captureRtspJpeg(valid.url);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(jpeg);
+    } catch (err) {
+      res.status(502).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/recordings', (req, res) => {
+    try {
+      const recDir = path.join(resolveProjectDir(req.params.slug), 'recordings');
+      if (!fs.existsSync(recDir)) {
+        res.json({ ok: true, files: [] });
+        return;
+      }
+      const files = fs
+        .readdirSync(recDir)
+        .filter((f) => /\.(jpe?g|png|mp4|mkv|h264|h265)$/i.test(f))
+        .map((name) => {
+          const stat = fs.statSync(path.join(recDir, name));
+          return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString() };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      res.json({ ok: true, files });
+    } catch (err) {
+      res.status(400).json({ ok: false, files: [], error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/recordings/file/:name', (req, res) => {
+    try {
+      const safeName = path.basename(String(req.params.name || ''));
+      if (!safeName || !/\.(jpe?g|png|mp4|mkv)$/i.test(safeName)) {
+        res.status(400).json({ error: 'Invalid recording filename' });
+        return;
+      }
+      const absPath = resolveSafeProjectFile(req.params.slug, `recordings/${safeName}`);
+      if (!fs.existsSync(absPath)) {
+        res.status(404).json({ error: 'Recording not found' });
+        return;
+      }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(absPath);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/projects/:slug/recordings/snapshot', async (req, res) => {
+    try {
+      const { rtspUrl } = (req.body || {}) as { rtspUrl?: string };
+      const valid = validateRtspUrl(String(rtspUrl || ''));
+      if (!valid.ok) {
+        res.status(400).json({ ok: false, error: valid.error });
+        return;
+      }
+      if (!(await isFfmpegAvailable())) {
+        res.status(503).json({ ok: false, error: 'ffmpeg is not installed on the host server.' });
+        return;
+      }
+      const jpeg = await captureRtspJpeg(valid.url);
+      const recDir = path.join(resolveProjectDir(req.params.slug), 'recordings');
+      fs.mkdirSync(recDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const filename = `snap_${stamp}.jpg`;
+      fs.writeFileSync(path.join(recDir, filename), jpeg);
+      res.json({ ok: true, file: { name: filename, sizeBytes: jpeg.length, createdAt: new Date().toISOString() } });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/history', (req, res) => {
+    try {
+      const label = typeof req.query.label === 'string' ? req.query.label : undefined;
+      const sinceIso = typeof req.query.since === 'string' ? req.query.since : undefined;
+      const limit = req.query.limit ? Number(req.query.limit) : 50;
+      const result = queryDetectionEvents({
+        projectSlug: sanitizeSlug(req.params.slug),
+        label,
+        sinceIso,
+        limit: Number.isFinite(limit) ? limit : 50,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/web-ui/variants', (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug);
+      const variants = listWebUiVariants(slug);
+      res.json({ ok: true, variants });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/projects/:slug/web-ui/variants/:id', (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug);
+      const safeId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      if (!safeId) {
+        res.status(400).json({ ok: false, error: 'Valid variant id is required.' });
+        return;
+      }
+      const { name, widgets } = (req.body || {}) as { name?: string; widgets?: unknown[] };
+      if (!Array.isArray(widgets)) {
+        res.status(400).json({ ok: false, error: 'widgets array is required.' });
+        return;
+      }
+      const variant = saveWebUiVariant(slug, {
+        id: safeId,
+        name: String(name || 'Untitled Web UI'),
+        widgets,
+      });
+      res.json({ ok: true, variant });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/projects/:slug/web-ui/variants/:id', (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug);
+      const safeId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const deleted = deleteWebUiVariant(slug, safeId);
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/projects/:slug/web-ui', (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug);
+      const layout = getWebUiLayout(slug);
+      res.json({ ok: true, widgets: layout?.widgets ?? null, updatedAt: layout?.updatedAt ?? null });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.put('/api/projects/:slug/web-ui', (req, res) => {
+    try {
+      const slug = sanitizeSlug(req.params.slug);
+      const { widgets } = (req.body || {}) as { widgets?: unknown[] };
+      if (!Array.isArray(widgets)) {
+        res.status(400).json({ ok: false, error: 'widgets array is required.' });
+        return;
+      }
+      const saved = saveWebUiLayout(slug, widgets);
+      res.json({ ok: true, updatedAt: saved.updatedAt });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
   });
 
   app.post('/api/ai-assistant', async (req, res) => {
