@@ -67,9 +67,9 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define VI_RAW_BIT_WIDTH    DATA_BITWIDTH_12
 #define ISP_WDR_MODE        WDR_MODE_NONE
 #define ISP_ENABLE_3A       1
-#define ISP_ENABLE_3DNR     1
-#define ISP_ENABLE_DEHAZE   0
-#define VPSS_CHN0_W         640
+  #define ISP_ENABLE_3DNR     1
+  #define ISP_ENABLE_DEHAZE   0
+  #define VPSS_CHN0_W         640
 #define VPSS_CHN0_H         640
 #define VPSS_CHN1_W         1920
 #define VPSS_CHN1_H         1080

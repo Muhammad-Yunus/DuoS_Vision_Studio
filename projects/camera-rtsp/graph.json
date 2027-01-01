@@ -134,7 +134,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": true
+      "selected": false
     },
     {
       "id": "VPSS_0",
@@ -194,7 +194,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": true
     },
     {
       "id": "VENC_0",

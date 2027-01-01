@@ -249,7 +249,6 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       enable3DNR: true,
       enableDehaze: false,
       enableHDR: false,
-      enableLDC: false,
     },
   },
   {

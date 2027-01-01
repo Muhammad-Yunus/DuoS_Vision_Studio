@@ -507,9 +507,9 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define VI_RAW_BIT_WIDTH    ${viBitWidth}
 #define ISP_WDR_MODE        ${ispWdrModeC}
 #define ISP_ENABLE_3A       ${ispEnable3A ? 1 : 0}
-#define ISP_ENABLE_3DNR     ${ispEnable3DNR ? 1 : 0}
-#define ISP_ENABLE_DEHAZE   ${ispEnableDehaze ? 1 : 0}
-#define VPSS_CHN0_W         ${chn0Res.w}
+  #define ISP_ENABLE_3DNR     ${ispEnable3DNR ? 1 : 0}
+  #define ISP_ENABLE_DEHAZE   ${ispEnableDehaze ? 1 : 0}
+  #define VPSS_CHN0_W         ${chn0Res.w}
 #define VPSS_CHN0_H         ${chn0Res.h}
 #define VPSS_CHN1_W         ${chn1Res.w}
 #define VPSS_CHN1_H         ${chn1Res.h}
