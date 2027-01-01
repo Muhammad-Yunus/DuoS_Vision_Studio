@@ -38,6 +38,7 @@ import {
   getOsdBracketArm,
 } from '../shared/osdFont.ts';
 import { Paintbrush } from 'lucide-react';
+import { OV5647_SENSOR_CFG_DEFAULTS } from '../shared/nodeCatalog.ts';
 
 const DEFAULT_PANEL_WIDTH = 320;
 const MIN_PANEL_WIDTH = 280;
@@ -1267,63 +1268,31 @@ function NodePropertiesTab() {
           <SectionTitle label="Sensor & MIPI-CSI" />
           <Field label="Sensor Model">
             <select
-              value={String(cfg.sensor ?? 'OV5647')}
-              onChange={(e) => updateNodeConfig(node.id, { sensor: e.target.value })}
+              value="OV5647 (2MP Milk-V Duo S)"
               className={SELECT_CLS}
             >
-              <option value="OV5647">OV5647 (5MP Milk-V Duo S)</option>
-              <option value="GC2083">GC2083 (2MP Low-light)</option>
-              <option value="GC4653">GC4653 (4MP QHD)</option>
-              <option value="IMX307">IMX307 (2MP Starvis)</option>
-              <option value="IMX335">IMX335 (5MP HDR)</option>
+              <option value="OV5647 (2MP Milk-V Duo S)">OV5647 (2MP Milk-V Duo S)</option>
             </select>
           </Field>
-          <Field label="Resolution">
-            <select
-              value={String(cfg.resolution ?? '1920x1080')}
-              onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="640x480">640×480 (VGA)</option>
-              <option value="1280x720">1280×720 (720p)</option>
-              <option value="1920x1080">1920×1080 (1080p)</option>
-              <option value="2592x1944">2592×1944 (5MP OV5647)</option>
-            </select>
-          </Field>
-          <Field label="Frame Rate (FPS)">
-            <select
-              value={Number(cfg.fps ?? 30)}
-              onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
-              className={SELECT_CLS}
-            >
-              <option value={10}>10 FPS</option>
-              <option value={15}>15 FPS</option>
-              <option value={25}>25 FPS</option>
-              <option value={30}>30 FPS</option>
-              <option value={60}>60 FPS</option>
-            </select>
-          </Field>
-          <Field label="MIPI-CSI Lanes">
-            <select
-              value={Number(cfg.lanes ?? 2)}
-              onChange={(e) => updateNodeConfig(node.id, { lanes: Number(e.target.value) })}
-              className={SELECT_CLS}
-            >
-              <option value={2}>2-Lane MIPI-CSI</option>
-              <option value={4}>4-Lane MIPI-CSI</option>
-            </select>
-          </Field>
-          <Field label="Raw Pixel Format">
-            <select
-              value={String(cfg.pixelFormat ?? 'RAW10')}
-              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="RAW10">BAYER RAW10</option>
-              <option value="RAW12">BAYER RAW12</option>
-              <option value="NV21">NV21 (YUV420SP)</option>
-            </select>
-          </Field>
+          <SectionTitle label="Sensor Configuration (read-only)" />
+          <div className="space-y-1 rounded border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px]">
+            {[
+              ['Source', '/mnt/data/sensor_cfg.ini (board)'],
+              ['I2C Bus', String(OV5647_SENSOR_CFG_DEFAULTS.busId)],
+              ['I2C Address', OV5647_SENSOR_CFG_DEFAULTS.i2cAddr],
+              ['MIPI Device', String(OV5647_SENSOR_CFG_DEFAULTS.mipiDev)],
+              ['MIPI Lanes (lane_id)', OV5647_SENSOR_CFG_DEFAULTS.laneId],
+              ['PN Swap', OV5647_SENSOR_CFG_DEFAULTS.pnSwap],
+            ].map(([k, v]) => (
+              <div key={k} className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">{k}</span>
+                <span className="font-mono text-slate-700">{v}</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-1 text-[10px] leading-tight text-slate-400">
+            Defaults shown; the device loads the live values from /mnt/data/sensor_cfg.ini at boot.
+          </p>
         </>
       )}
 
@@ -1358,10 +1327,7 @@ function NodePropertiesTab() {
               onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
               className={SELECT_CLS}
             >
-              <option value="640x480">640×480 (VGA)</option>
-              <option value="1280x720">1280×720 (720p)</option>
               <option value="1920x1080">1920×1080 (1080p)</option>
-              <option value="2592x1944">2592×1944 (5MP)</option>
             </select>
           </Field>
           <Field label="Frame Rate (FPS)">
@@ -1370,77 +1336,37 @@ function NodePropertiesTab() {
               onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
               className={SELECT_CLS}
             >
-              <option value={10}>10 FPS</option>
-              <option value={15}>15 FPS</option>
-              <option value={25}>25 FPS</option>
               <option value={30}>30 FPS</option>
-              <option value={60}>60 FPS</option>
             </select>
           </Field>
-          <Field label="Pixel Format">
+          <Field label="Raw Pixel Format">
             <select
-              value={String(cfg.pixelFormat ?? 'NV21')}
-              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
+              value={String(cfg.rawFormat ?? 'RAW12')}
+              onChange={(e) => updateNodeConfig(node.id, { rawFormat: e.target.value as 'RAW10' | 'RAW12' })}
               className={SELECT_CLS}
             >
-              <option value="NV21">NV21 (YUV420SP)</option>
-              <option value="NV12">NV12 (YUV420SP)</option>
-              <option value="YUV420P">YUV420P (Planar)</option>
+              <option value="RAW12">BAYER RAW12</option>
+              <option value="RAW10">BAYER RAW10</option>
             </select>
           </Field>
-          <div className="space-y-1.5 pt-1">
-            <CheckToggle
-              label="Horizontal Mirror"
-              checked={Boolean(cfg.mirror)}
-              onChange={(v) => updateNodeConfig(node.id, { mirror: v })}
-            />
-            <CheckToggle
-              label="Vertical Flip"
-              checked={Boolean(cfg.flip)}
-              onChange={(v) => updateNodeConfig(node.id, { flip: v })}
-            />
-          </div>
         </>
       )}
 
       {node.data.typeId === 'isp_proc' && (
         <>
           <SectionTitle label="ISP Configuration" />
-          <Field label="Resolution">
-            <select
-              value={String(cfg.resolution ?? '1920x1080')}
-              onChange={(e) => updateNodeConfig(node.id, { resolution: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="1280x720">1280×720 (720p)</option>
-              <option value="1920x1080">1920×1080 (1080p)</option>
-              <option value="2592x1944">2592×1944 (5MP)</option>
-            </select>
-          </Field>
-          <Field label="Output Pixel Format">
-            <select
-              value={String(cfg.pixelFormat ?? 'NV21')}
-              onChange={(e) => updateNodeConfig(node.id, { pixelFormat: e.target.value })}
-              className={SELECT_CLS}
-            >
-              <option value="NV21">NV21 (Recommended)</option>
-              <option value="NV12">NV12</option>
-              <option value="YUV420P">YUV420P</option>
-            </select>
-          </Field>
           <Field label="WDR / Dynamic Range">
             <select
-              value={String(cfg.ispWdrMode ?? (cfg.enableHDR ? '2F_HDR' : 'NONE'))}
+              value={String(cfg.ispWdrMode ?? 'NONE')}
               onChange={(e) =>
                 updateNodeConfig(node.id, {
                   ispWdrMode: e.target.value as 'NONE' | '2F_HDR',
-                  enableHDR: e.target.value === '2F_HDR',
                 })
               }
               className={SELECT_CLS}
             >
               <option value="NONE">Linear (SDR)</option>
-              <option value="2F_HDR">2-Frame HDR (+8 MB ION)</option>
+              <option value="2F_HDR">2-Frame HDR</option>
             </select>
           </Field>
           <div className="space-y-1.5 pt-1">
@@ -1450,7 +1376,6 @@ function NodePropertiesTab() {
             <CheckToggle label="3A (AE / AWB / AF)" checked={cfg.enable3A !== false} onChange={(v) => updateNodeConfig(node.id, { enable3A: v })} />
             <CheckToggle label="3DNR Noise Reduction" checked={cfg.enable3DNR !== false} onChange={(v) => updateNodeConfig(node.id, { enable3DNR: v })} />
             <CheckToggle label="Dehaze Filter" checked={Boolean(cfg.enableDehaze)} onChange={(v) => updateNodeConfig(node.id, { enableDehaze: v })} />
-            <CheckToggle label="Lens Distortion Correction (LDC)" checked={Boolean(cfg.enableLDC)} onChange={(v) => updateNodeConfig(node.id, { enableLDC: v })} />
           </div>
         </>
       )}
@@ -1458,16 +1383,6 @@ function NodePropertiesTab() {
       {node.data.typeId === 'vpss_proc' && (
         <>
           <SectionTitle label="VPSS Multi-Channel" />
-          <Field label="Bind Mode">
-            <select
-              value={String(cfg.vpssBindMode ?? 'HW_BIND')}
-              onChange={(e) => updateNodeConfig(node.id, { vpssBindMode: e.target.value as 'HW_BIND' | 'DMA_PULL' })}
-              className={SELECT_CLS}
-            >
-              <option value="HW_BIND">HW_BIND (Zero-copy online)</option>
-              <option value="DMA_PULL">DMA_PULL (Offline buffer)</option>
-            </select>
-          </Field>
           <div className="grid grid-cols-2 gap-2">
             <Field label="Chn0 (AI) Res">
               <select
@@ -1504,7 +1419,6 @@ function NodePropertiesTab() {
                 <option value="640x480">640×480</option>
                 <option value="1280x720">1280×720</option>
                 <option value="1920x1080">1920×1080</option>
-                <option value="2592x1944">2592×1944</option>
               </select>
             </Field>
             <Field label="Chn1 Format">
@@ -1524,6 +1438,9 @@ function NodePropertiesTab() {
             checked={Boolean(cfg.chn2Enabled)}
             onChange={(v) => updateNodeConfig(node.id, { chn2Enabled: v })}
           />
+          <p className="text-[10px] leading-tight text-slate-400">
+            When enabled, the chn2 output port becomes available for DMA_PULL wiring.
+          </p>
           {Boolean(cfg.chn2Enabled) && (
             <div className="grid grid-cols-2 gap-2">
               <Field label="Chn2 Res">
@@ -1550,6 +1467,18 @@ function NodePropertiesTab() {
               </Field>
             </div>
           )}
+          <div className="space-y-1.5 pt-2">
+            <CheckToggle
+              label="Horizontal Mirror"
+              checked={Boolean(cfg.mirror)}
+              onChange={(v) => updateNodeConfig(node.id, { mirror: v })}
+            />
+            <CheckToggle
+              label="Vertical Flip"
+              checked={Boolean(cfg.flip)}
+              onChange={(v) => updateNodeConfig(node.id, { flip: v })}
+            />
+          </div>
         </>
       )}
 
@@ -1677,7 +1606,6 @@ function NodePropertiesTab() {
                 <option value="640x480">640×480</option>
                 <option value="1280x720">1280×720</option>
                 <option value="1920x1080">1920×1080</option>
-                <option value="2592x1944">2592×1944</option>
               </select>
             </Field>
             <Field label="Target FPS">
@@ -1686,11 +1614,7 @@ function NodePropertiesTab() {
                 onChange={(e) => updateNodeConfig(node.id, { fps: Number(e.target.value) })}
                 className={SELECT_CLS}
               >
-                <option value={10}>10 FPS</option>
-                <option value={15}>15 FPS</option>
-                <option value={25}>25 FPS</option>
                 <option value={30}>30 FPS</option>
-                <option value={60}>60 FPS</option>
               </select>
             </Field>
           </div>
@@ -1731,31 +1655,16 @@ function NodePropertiesTab() {
       {node.data.typeId === 'rtsp_server' && (
         <>
           <SectionTitle label="RTSP Streaming Server" />
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="RTSP Port">
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={Number(cfg.rtspPort ?? 554)}
-                onChange={(e) => updateNodeConfig(node.id, { rtspPort: Number(e.target.value) })}
-                className={INPUT_CLS}
-              />
-            </Field>
-            <Field label="Transport">
-              <select
-                value={String(cfg.rtspTransport ?? 'TCP')}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, { rtspTransport: e.target.value as 'TCP' | 'UDP' | 'AUTO' })
-                }
-                className={SELECT_CLS}
-              >
-                <option value="TCP">TCP (Interleaved)</option>
-                <option value="UDP">UDP (Low latency)</option>
-                <option value="AUTO">AUTO</option>
-              </select>
-            </Field>
-          </div>
+          <Field label="RTSP Port">
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              value={Number(cfg.rtspPort ?? 554)}
+              onChange={(e) => updateNodeConfig(node.id, { rtspPort: Number(e.target.value) })}
+              className={INPUT_CLS}
+            />
+          </Field>
           <Field label="Stream Path">
             <input
               type="text"

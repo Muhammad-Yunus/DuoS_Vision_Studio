@@ -8,6 +8,30 @@ import {
   StudioNode,
 } from './types.ts';
 
+export const OV5647_SENSOR_CFG_DEFAULTS = {
+  busId: 2,
+  i2cAddr: '0x24',
+  mipiDev: 0,
+  laneId: '5, 3, 4, -1, -1',
+  pnSwap: '0, 0, 0, 0, 0',
+} as const;
+
+export const VPSS_PORT_ID_MIGRATION: Record<string, string> = {
+  chn0_rgb: 'chn0',
+  chn1_nv21: 'chn1',
+  chn2_nv21: 'chn2',
+};
+
+export function resolveNodePorts(node: StudioNode): { inputs: NodePort[]; outputs: NodePort[] } {
+  const cfg = node.data.config as Record<string, unknown>;
+  const filter = (ports: NodePort[]) =>
+    ports.filter((p) => !p.when || Boolean(cfg[p.when]));
+  return {
+    inputs: filter(node.data.inputs),
+    outputs: filter(node.data.outputs),
+  };
+}
+
 export const BUS_STYLE_META: Record<
   SignalBusType,
   {
@@ -245,8 +269,8 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
       { id: 'isp_in', label: 'In', direction: 'input', busType: 'ISP_YUV' },
     ],
     outputs: [
-      { id: 'chn0_rgb', label: 'chn0_rgb', direction: 'output', busType: 'VPSS_CHN', transferHint: 'DMA_PULL' },
-      { id: 'chn1_nv21', label: 'chn1_nv21', direction: 'output', busType: 'VPSS_CHN', transferHint: 'HW_BIND' },
+      { id: 'chn0', label: 'chn0', direction: 'output', busType: 'VPSS_CHN', transferHint: 'DMA_PULL' },
+      { id: 'chn1', label: 'chn1', direction: 'output', busType: 'VPSS_CHN', transferHint: 'HW_BIND' },
     ],
     defaultConfig: {
       chn0Resolution: '640x640',

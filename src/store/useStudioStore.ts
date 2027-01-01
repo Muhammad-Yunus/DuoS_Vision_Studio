@@ -8,6 +8,7 @@ import {
   IonBudget,
   LiveDetectionsPacket,
   NodeConfig,
+  NodePort,
   PinAllocation,
   ProjectBundle,
   ProjectMetadata,
@@ -25,7 +26,7 @@ import {
   resolveTransferMode,
   runDrc,
 } from '../shared/drc.ts';
-import { createNodeFromTemplate, estimateNodeIonMb } from '../shared/nodeCatalog.ts';
+import { createNodeFromTemplate, estimateNodeIonMb, resolveNodePorts, VPSS_PORT_ID_MIGRATION, NODE_TEMPLATES } from '../shared/nodeCatalog.ts';
 import { generateProjectFiles } from '../shared/codegen.ts';
 import { preserveUserCodeRegions } from '../shared/userCodeRegions.ts';
 
@@ -248,6 +249,51 @@ const decoratedInitialEdges = initialEdges.map((e) => {
 
 const MAX_HISTORY = 30;
 
+// Sync saved node ports with the current template on load. Saved graphs may
+// predate conditional-port support and can contain old ids, missing metadata,
+// or missing conditional ports such as VPSS chn2. Templates are canonical for
+// static node port definitions; visibility remains config-driven downstream.
+function restorePortMetadata(nodes: StudioNode[]): StudioNode[] {
+  return nodes.map((n) => {
+    const tpl = NODE_TEMPLATES.find((t) => t.typeId === n.data.typeId);
+    if (!tpl) return n;
+    return {
+      ...n,
+      data: {
+        ...n.data,
+        inputs: tpl.inputs.map((p) => ({ ...p })),
+        outputs: tpl.outputs.map((p) => ({ ...p })),
+      },
+    };
+  });
+}
+
+function migrateLegacyVpssPorts(nodes: StudioNode[], edges: StudioEdge[]) {
+  const nextNodes = nodes.map((n) => {
+    if (n.data.typeId !== 'vpss_proc') return n;
+    return {
+      ...n,
+      data: {
+        ...n.data,
+        outputs: n.data.outputs.map((p) => ({
+          ...p,
+          id: VPSS_PORT_ID_MIGRATION[p.id] ?? p.id,
+          label: VPSS_PORT_ID_MIGRATION[p.id] ?? p.label,
+        })),
+      },
+    };
+  });
+  const nodeById = new Map(nextNodes.map((n) => [n.id, n]));
+  const nextEdges = edges.map((e) => {
+    const src = nodeById.get(e.source);
+    if (!src || src.data.typeId !== 'vpss_proc') return e;
+    const mapped = VPSS_PORT_ID_MIGRATION[e.sourceHandle];
+    if (!mapped) return e;
+    return { ...e, sourceHandle: mapped };
+  });
+  return { nodes: nextNodes, edges: nextEdges };
+}
+
 function cloneGraphSnapshot(nodes: StudioNode[], edges: StudioEdge[]) {
   return {
     nodes: nodes.map((n) => ({
@@ -274,15 +320,30 @@ function recomputeGraphState(
   manualContext?: { prevFiles: Record<string, string>; manualFiles: Record<string, boolean> },
   drcContext?: DrcContext
 ) {
-  const nextNodes = nodes.map((n) => ({
-    ...n,
-    data: {
-      ...n.data,
-      ionMb: estimateNodeIonMb(n).mb,
-    },
-  }));
+  // Do NOT filter node ports here — keep full set so conditional ports can be re-enabled.
+  // Filtering is done at render time in SchematicNode.tsx via resolveNodePorts.
+  const nextNodes = nodes.map((n) => {
+    return {
+      ...n,
+      data: {
+        ...n.data,
+        ionMb: estimateNodeIonMb(n).mb,
+      },
+    };
+  });
   const drc = runDrc(nextNodes, edges, drcContext);
-  const nextEdges = edges.map((e) => {
+  const nextEdges = edges.filter((e) => {
+    const src = nextNodes.find((n) => n.id === e.source);
+    const tgt = nextNodes.find((n) => n.id === e.target);
+    if (!src || !tgt) return false;
+    // Drop edges to hidden ports (e.g. VPSS chn2 disabled).
+    const srcPorts = resolveNodePorts(src);
+    const tgtPorts = resolveNodePorts(tgt);
+    if (!srcPorts.outputs.some((p) => p.id === e.sourceHandle)) return false;
+    if (!tgtPorts.inputs.some((p) => p.id === e.targetHandle)) return false;
+    const st = drc.edgeStatusMap[e.id];
+    return true;
+  }).map((e) => {
     const st = drc.edgeStatusMap[e.id];
     return {
       ...e,
@@ -827,7 +888,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
 
   hydrateProject: (bundle) => {
     const cur = get();
-    const res = recomputeGraphState(bundle.graph.nodes, bundle.graph.edges, bundle.project.name, undefined, {
+    const migrated = migrateLegacyVpssPorts(bundle.graph.nodes, bundle.graph.edges);
+    const restored = restorePortMetadata(migrated.nodes);
+    const res = recomputeGraphState(restored, migrated.edges, bundle.project.name, undefined, {
       models: bundle.models ?? [],
       remoteModels: cur.remoteModels,
       remoteModelsStatus: cur.remoteModelsStatus,

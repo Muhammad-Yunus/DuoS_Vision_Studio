@@ -272,8 +272,16 @@ export function SchematicNode({ id, data }: NodeProps) {
     nodeData.domain === 'shared' || nodeData.domain === editorMode;
   const isGhost = !isInActiveMode && nodeData.typeId !== 'mailbox_ipc';
 
+  // Use stable port positions based on total ports (visible + hidden).
+  // This ensures chn1 stays at the same position when chn2 is toggled,
+  // preventing edge position shifts when conditional ports appear/disappear.
+  const allOutputYs = getPortYPositions(nodeData.outputs.length);
   const inputYs = getPortYPositions(nodeData.inputs.length);
-  const outputYs = getPortYPositions(nodeData.outputs.length);
+  const visibleOutputs = nodeData.outputs.filter((p) => !p.when || (nodeData.config && nodeData.config[p.when]));
+  const outputYs = visibleOutputs.map((p) => {
+    const idx = nodeData.outputs.findIndex((op) => op.id === p.id);
+    return allOutputYs[idx] ?? 80;
+  });
 
   // Subtle summary label shown when Node Previews toggle is active
   const previewDetail = (() => {
@@ -463,7 +471,7 @@ export function SchematicNode({ id, data }: NodeProps) {
       })}
 
       {/* Exact grid-snapped Right Output Handles + labels */}
-      {nodeData.outputs.map((port, idx) => {
+      {visibleOutputs.map((port, idx) => {
         const busStyle = BUS_STYLE_META[port.busType];
         const portY = outputYs[idx];
         return (

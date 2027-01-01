@@ -55,7 +55,7 @@ export function resolveTransferMode(
   // VPSS -> TPU, YOLOv8, or SCRFD requires DMA pull (CVI_VPSS_GetChnFrame)
   if (
     sourceNode.data.typeId === 'vpss_proc' &&
-    (sourceHandle === 'chn0_rgb' ||
+    (sourceHandle === 'chn0' ||
       targetNode.data.typeId === 'tpu_model' ||
       targetNode.data.typeId === 'yolov8_detector' ||
       targetNode.data.typeId === 'scrfd_detector')
@@ -169,23 +169,23 @@ function getInterconnectRoleError(
   if (src.data.typeId === 'vpss_proc') {
     const dstPort = dst.data.inputs.find((p) => p.id === targetHandle);
     if (dstPort?.busType === 'BITSTREAM') {
-      if (sourceHandle !== 'chn1_nv21' || dst.data.typeId !== 'venc_enc') {
+      if (sourceHandle !== 'chn1' || dst.data.typeId !== 'venc_enc') {
         return {
           code: 'DRC_CHANNEL_MISMATCH',
-          message: `${src.data.instanceName}.${sourceHandle} can only bypass OSD straight into VENC (from chn1_nv21), not ${dst.data.instanceName}.`,
+          message: `${src.data.instanceName}.${sourceHandle} can only bypass OSD straight into VENC (from chn1), not ${dst.data.instanceName}.`,
         };
       }
     }
-    if (sourceHandle === 'chn0_rgb' && dst.data.typeId === 'osd_overlay') {
+    if (sourceHandle === 'chn0' && dst.data.typeId === 'osd_overlay') {
       return {
         code: 'DRC_CHANNEL_MISMATCH',
-        message: `${src.data.instanceName}.chn0_rgb (AI RGB tensor) cannot drive ${dst.data.instanceName} (expects NV21 video from chn1_nv21).`,
+        message: `${src.data.instanceName}.chn0 (AI RGB tensor) cannot drive ${dst.data.instanceName} (expects NV21 video from chn1).`,
       };
     }
-    if (sourceHandle === 'chn1_nv21' && AI_DETECTOR_TYPES.has(dst.data.typeId)) {
+    if (sourceHandle === 'chn1' && AI_DETECTOR_TYPES.has(dst.data.typeId)) {
       return {
         code: 'DRC_CHANNEL_MISMATCH',
-        message: `${src.data.instanceName}.chn1_nv21 (NV21 video) cannot drive ${dst.data.instanceName} (expects RGB tensor from chn0_rgb).`,
+        message: `${src.data.instanceName}.chn1 (NV21 video) cannot drive ${dst.data.instanceName} (expects RGB tensor from chn0).`,
       };
     }
   }
@@ -505,14 +505,14 @@ export function runDrc(
     // Tensor / Resolution Consistency: VPSS Chn0 -> TPU/YOLO/SCRFD
     if (
       src.data.typeId === 'vpss_proc' &&
-      edge.sourceHandle === 'chn0_rgb' &&
+      edge.sourceHandle === 'chn0' &&
       AI_DETECTOR_TYPES.has(dst.data.typeId)
     ) {
       const vpssRes = parseResPair(src.data.config.chn0Resolution ?? '640x640');
       const defaultInput = dst.data.typeId === 'scrfd_detector' ? '768x432' : '640x640';
       const tpuRes = parseResPair(dst.data.config.inputSize ?? defaultInput);
       if (vpssRes && tpuRes && (vpssRes.w !== tpuRes.w || vpssRes.h !== tpuRes.h)) {
-        const msg = `Tensor mismatch: ${src.data.instanceName}.chn0_rgb outputs ${vpssRes.label}, but ${dst.data.instanceName} expects ${tpuRes.label}. Match both resolutions and ensure the .cvimodel was compiled for ${tpuRes.label}.`;
+        const msg = `Tensor mismatch: ${src.data.instanceName}.chn0 outputs ${vpssRes.label}, but ${dst.data.instanceName} expects ${tpuRes.label}. Match both resolutions and ensure the .cvimodel was compiled for ${tpuRes.label}.`;
         issues.push({
           id: `drc-tensor-${edge.id}`,
           severity: 'error',
@@ -544,7 +544,7 @@ export function runDrc(
     const vpss = nodeById.get(vpssEdge.source);
     const nextNode = nodeById.get(vpssEdge.target);
     if (!vpss || !nextNode) continue;
-    if (vpss.data.typeId !== 'vpss_proc' || vpssEdge.sourceHandle !== 'chn1_nv21') continue;
+    if (vpss.data.typeId !== 'vpss_proc' || vpssEdge.sourceHandle !== 'chn1') continue;
 
     const targetVencEdges: Array<{ venc: StudioNode; edgeId: string }> = [];
     if (nextNode.data.typeId === 'venc_enc') {
@@ -565,7 +565,7 @@ export function runDrc(
     for (const { venc, edgeId } of targetVencEdges) {
       const vencRes = parseResPair(venc.data.config.resolution ?? '1920x1080');
       if (vencRes && (vpssChn1.w !== vencRes.w || vpssChn1.h !== vencRes.h)) {
-        const msg = `Resolution mismatch: ${vpss.data.instanceName}.chn1_nv21 outputs ${vpssChn1.label}, but ${venc.data.instanceName} is configured for ${vencRes.label}.`;
+        const msg = `Resolution mismatch: ${vpss.data.instanceName}.chn1 outputs ${vpssChn1.label}, but ${venc.data.instanceName} is configured for ${vencRes.label}.`;
         issues.push({
           id: `drc-res-${vpssEdge.id}-${venc.id}`,
           severity: 'warning',

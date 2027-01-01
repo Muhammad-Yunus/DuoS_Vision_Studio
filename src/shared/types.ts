@@ -28,6 +28,8 @@ export interface NodePort {
   busType: SignalBusType;
   transferHint?: TransferMode;
   description?: string;
+  /** When set (config key name), the port is only present if that config key is truthy. */
+  when?: string;
 }
 
 export type NodeCategoryId =
@@ -139,7 +141,7 @@ export interface NodeConfig {
   resolution?: string;
   fps?: number;
   pixelFormat?: string;
-  lanes?: number;
+  rawFormat?: 'RAW10' | 'RAW12';
   viDevId?: number;
   viChnId?: number;
   mirror?: boolean;
@@ -148,8 +150,6 @@ export interface NodeConfig {
   enable3A?: boolean;
   enable3DNR?: boolean;
   enableDehaze?: boolean;
-  enableHDR?: boolean;
-  enableLDC?: boolean;
   chn0Resolution?: string;
   chn0Format?: string;
   chn1Resolution?: string;
@@ -157,14 +157,12 @@ export interface NodeConfig {
   chn2Enabled?: boolean;
   chn2Resolution?: string;
   chn2Format?: string;
-  vpssBindMode?: 'HW_BIND' | 'DMA_PULL';
   codec?: 'H.264' | 'H.265' | 'MJPEG';
   rcMode?: 'CBR' | 'VBR' | 'AVBR';
   bitrateKbps?: number;
   gop?: number;
   rtspPort?: number;
   rtspPath?: string;
-  rtspTransport?: 'TCP' | 'UDP' | 'AUTO';
   maxClients?: number;
   streamProtocol?: 'MJPEG' | 'WebRTC' | 'BOTH';
   mjpegQuality?: number;

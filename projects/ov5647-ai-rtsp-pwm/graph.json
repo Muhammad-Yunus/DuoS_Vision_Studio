@@ -29,11 +29,7 @@
           }
         ],
         "config": {
-          "sensor": "OV5647_MIPI_2M_30FPS_10BIT",
-          "resolution": "1920x1080",
-          "fps": 30,
-          "lanes": 2,
-          "pixelFormat": "RAW_BAYER_10BIT"
+          "sensor": "OV5647_MIPI_2M_30FPS_10BIT"
         },
         "ionMb": 12
       },
@@ -80,7 +76,7 @@
         "config": {
           "resolution": "1920x1080",
           "fps": 30,
-          "pixelFormat": "RAW_BAYER_10BIT"
+          "rawFormat": "RAW10"
         },
         "ionMb": 28
       },
@@ -125,13 +121,10 @@
           }
         ],
         "config": {
-          "resolution": "1920x1080",
-          "pixelFormat": "NV21",
           "enable3A": true,
           "enable3DNR": true,
           "enableDehaze": false,
-          "enableHDR": false,
-          "enableLDC": false
+          "ispWdrMode": "NONE"
         },
         "ionMb": 32
       },
@@ -168,18 +161,26 @@
         ],
         "outputs": [
           {
-            "id": "chn0_rgb",
-            "label": "chn0_rgb",
+            "id": "chn0",
+            "label": "chn0",
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "DMA_PULL"
           },
           {
-            "id": "chn1_nv21",
-            "label": "chn1_nv21",
+            "id": "chn1",
+            "label": "chn1",
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "HW_BIND"
+          },
+          {
+            "id": "chn2",
+            "label": "chn2",
+            "direction": "output",
+            "busType": "VPSS_CHN",
+            "transferHint": "DMA_PULL",
+            "when": "chn2Enabled"
           }
         ],
         "config": {
@@ -187,7 +188,9 @@
           "chn0Format": "RGB_888_PLANAR",
           "chn1Resolution": "1920x1080",
           "chn1Format": "NV21",
-          "chn2Enabled": false
+          "chn2Enabled": false,
+          "mirror": false,
+          "flip": false
         },
         "ionMb": 39
       },
@@ -240,7 +243,7 @@
         "config": {
           "drawBoxes": true,
           "drawLabels": true,
-          "drawFps": true,
+          "drawFps": false,
           "pixelFormat": "ARGB_1555",
           "osdLayers": [
             {
@@ -248,9 +251,9 @@
               "name": "Detection Boxes",
               "type": "boxes",
               "visible": true,
-              "color": "#00FF88",
-              "thickness": 12,
-              "fontSize": 4,
+              "color": "#000000",
+              "thickness": 20,
+              "fontSize": 6,
               "boxStyle": "rect",
               "showLabel": true,
               "rules": [
@@ -259,7 +262,7 @@
                   "field": "score",
                   "op": ">=",
                   "value": "0.75",
-                  "target": "both",
+                  "target": "box_text_bg",
                   "color": "#00FF88"
                 },
                 {
@@ -267,13 +270,18 @@
                   "field": "score",
                   "op": "<",
                   "value": "0.55",
-                  "target": "both",
+                  "target": "box_text_bg",
                   "color": "#F59E0B"
                 }
-              ]
+              ],
+              "labelOffsetX": -20,
+              "labelWidthMode": "fit",
+              "labelBgColor": "#00FF88"
             }
           ],
-          "osdMode": "direct_yuv"
+          "osdMode": "direct_yuv",
+          "showBbox": true,
+          "showFpsHud": false
         },
         "ionMb": 10
       },
@@ -461,12 +469,24 @@
         "inputs": [
           {
             "id": "cmd_in",
-            "label": "In",
+            "label": "IPC In",
             "direction": "input",
             "busType": "IPC_MSG"
+          },
+          {
+            "id": "sync_in",
+            "label": "Sync In",
+            "direction": "input",
+            "busType": "RTOS_SYNC"
           }
         ],
         "outputs": [
+          {
+            "id": "sync_out",
+            "label": "Sync Out",
+            "direction": "output",
+            "busType": "RTOS_SYNC"
+          },
           {
             "id": "hw_out",
             "label": "Cmd Out",
@@ -576,8 +596,8 @@
           }
         ],
         "config": {
-          "confidence": 0.65,
-          "iouThreshold": 0.45,
+          "confidence": 0.45,
+          "iouThreshold": 0.4,
           "classes": "person, laptop, pcb, cup"
         },
         "ionMb": 0
@@ -586,7 +606,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": false,
+      "selected": true,
       "dragging": false
     },
     {
@@ -630,7 +650,13 @@
           "quantization": "INT8",
           "inputSize": "640x640",
           "modelArch": "yolov11",
-          "numClasses": 1
+          "numClasses": 1,
+          "confidence": 0.45,
+          "iouThreshold": 0.4,
+          "classes": "all",
+          "classLabels": [
+            "chick"
+          ]
         },
         "ionMb": 24
       },
@@ -638,7 +664,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": true,
+      "selected": false,
       "dragging": false
     }
   ],
@@ -689,24 +715,9 @@
       }
     },
     {
-      "id": "e-vpss-scrfd",
-      "source": "VPSS_0",
-      "sourceHandle": "chn0_rgb",
-      "target": "SCRFD_0",
-      "targetHandle": "img_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "VPSS_CHN",
-        "transferMode": "DMA_PULL",
-        "label": "DMA 640²",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
       "id": "e-vpss-osd",
       "source": "VPSS_0",
-      "sourceHandle": "chn1_nv21",
+      "sourceHandle": "chn1",
       "target": "OSD_0",
       "targetHandle": "video_in",
       "type": "manhattan",
@@ -714,21 +725,6 @@
         "busType": "VPSS_CHN",
         "transferMode": "HW_BIND",
         "label": "NV21 1080p",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-scrfd-osd",
-      "source": "SCRFD_0",
-      "sourceHandle": "boxes_out",
-      "target": "OSD_0",
-      "targetHandle": "overlay_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "BBOX_DATA",
-        "transferMode": "DMA_PULL",
-        "label": "Faces",
         "hasError": false,
         "hasWarning": false
       }
@@ -764,21 +760,6 @@
       }
     },
     {
-      "id": "e-scrfd-ipc",
-      "source": "SCRFD_0",
-      "sourceHandle": "target_out",
-      "target": "IPC_Bridge_0",
-      "targetHandle": "ipc_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "IPC_MSG",
-        "transferMode": "IPC_QUEUE",
-        "label": "Target",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
       "id": "e-ipc-task",
       "source": "IPC_Bridge_0",
       "sourceHandle": "ipc_out",
@@ -804,36 +785,6 @@
         "busType": "HW_SIGNAL",
         "transferMode": "BUS_WIRE",
         "label": "PWM_4",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-YOLO_0-boxes_out-NMS_0-tensor_in-1798691237853",
-      "source": "YOLO_0",
-      "sourceHandle": "boxes_out",
-      "target": "NMS_0",
-      "targetHandle": "tensor_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "BBOX_DATA",
-        "transferMode": "DMA_PULL",
-        "label": "DMA Pull",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-VPSS_0-chn0_rgb-YOLO_0-img_in-1798691242562",
-      "source": "VPSS_0",
-      "sourceHandle": "chn0_rgb",
-      "target": "YOLO_0",
-      "targetHandle": "img_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "VPSS_CHN",
-        "transferMode": "DMA_PULL",
-        "label": "DMA Pull",
         "hasError": false,
         "hasWarning": false
       }
@@ -886,7 +837,7 @@
     {
       "id": "e-VPSS_0-chn0_rgb-TPU_0-img_in-1798691291620",
       "source": "VPSS_0",
-      "sourceHandle": "chn0_rgb",
+      "sourceHandle": "chn0",
       "target": "TPU_0",
       "targetHandle": "img_in",
       "type": "manhattan",
@@ -900,8 +851,8 @@
     }
   ],
   "viewport": {
-    "x": 33.97,
-    "y": 136.44,
-    "zoom": 0.584
+    "x": 194.05,
+    "y": 32.88,
+    "zoom": 0.693
   }
 }

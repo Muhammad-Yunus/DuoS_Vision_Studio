@@ -1,0 +1,14 @@
+{
+  "slug": "yolo-v11-n---coco-80-class",
+  "name": "OV5647 AI + RTSP + FreeRTOS PWM",
+  "description": "Default dual-core vision pipeline: OV5647 → VI → ISP → VPSS → SCRFD Face → OSD → H.264 RTSP with Mailbox IPC to FreeRTOS PWM.",
+  "targetOs": "Buildroot SDK V2",
+  "board": "Milk-V Duo S (SG2000)",
+  "soc": "SG2000",
+  "activeMode": "big_core",
+  "boardIp": "192.168.42.1",
+  "sshUser": "root",
+  "sshPort": 22,
+  "baudRate": 115200,
+  "updatedAt": "2027-01-01T10:33:15.127Z"
+}

@@ -4,6 +4,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import { deriveBigCoreBuildRequirements } from '../shared/codegen.ts';
 import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
 import {
   readProjectBuildStatus,
@@ -53,6 +54,14 @@ export interface DuosRuntimeEnv {
 const VALID_DISTRO_RE = /^[A-Za-z0-9._-]+$/;
 const VALID_POSIX_PATH_RE = /^\/[A-Za-z0-9._+\-/]+$/;
 const TOOLCHAIN_CACHE_TTL_MS = 60_000;
+const CVI_BIG_CORE_RUNTIME_LINK_FLAGS = [
+  '-shared-libgcc',
+  '-Wl,-Bstatic',
+  '-latomic',
+  '-Wl,-Bdynamic',
+  '-lpthread',
+  '-lm',
+];
 let toolchainCache: { ts: number; data: ToolchainStatus } | null = null;
 
 function sanitizeDistro(raw: string | undefined): string {
@@ -666,7 +675,7 @@ export async function runProjectBuild(
     emitLog(entry);
   };
 
-  readProjectBundle(slug); // validates project exists & JSON is intact
+  const bundle = readProjectBundle(slug);
   const projectDir = resolveProjectDir(slug);
   const buildDir = path.join(projectDir, 'build');
   fs.mkdirSync(buildDir, { recursive: true });
@@ -741,7 +750,8 @@ export async function runProjectBuild(
       const srcFileNative = path.join(projectDir, 'src', 'big_core', 'main.c');
       const srcFile = toTargetPath(ctx, srcFileNative);
       const srcContent = fs.existsSync(srcFileNative) ? fs.readFileSync(srcFileNative, 'utf8') : '';
-      const usesTdl = /^\s*#\s*include\s+[<"]cvi_tdl\.h[>"]/m.test(srcContent);
+      const requirements = deriveBigCoreBuildRequirements(bundle.graph.nodes ?? [], srcContent);
+      const usesTdl = requirements.usesTdl;
       const outFileNative = path.join(buildDir, 'duos_vision_app.elf');
       const outFile = toTargetPath(ctx, outFileNative);
       const args = ['-O2', '-Wall', '-Wextra', '-march=rv64gc', srcFile, '-o', outFile];
@@ -804,7 +814,7 @@ export async function runProjectBuild(
             }
           }
 
-          const usesOv5647 = /\bstSnsOv5647_Obj\b/.test(srcContent);
+          const usesOv5647 = requirements.usesOv5647;
           const ov5647StaticLib = path.posix.join(cviLibDir, 'libsns_ov5647.a');
           let linkMipi = false;
           if (usesOv5647) {
@@ -821,7 +831,7 @@ export async function runProjectBuild(
             linkMipi = Boolean(mipiLibCheck.dir);
           }
 
-          const usesCviBin = /\bCVI_BIN_ImportBinData\b/.test(srcContent);
+          const usesCviBin = requirements.usesCviBin;
           let linkCviBin = false;
           let linkAf = false;
           if (usesCviBin) {
@@ -886,7 +896,7 @@ export async function runProjectBuild(
               '-lcviruntime'
             );
           }
-          args.push('-lpthread', '-lm');
+          args.push(...CVI_BIG_CORE_RUNTIME_LINK_FLAGS);
         } else {
           push('WARN', `Ignoring non-POSIX SDK directory path: "${sdkDir}"`);
         }

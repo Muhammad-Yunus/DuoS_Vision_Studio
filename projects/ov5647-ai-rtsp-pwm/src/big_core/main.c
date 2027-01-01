@@ -1,6 +1,6 @@
 /*
  * DuoS Vision Studio — Generated SG2000 Big Core Application
- * Project : ov5647-ai-rtsp-pwm
+ * Project : OV5647 AI + RTSP + FreeRTOS PWM
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
  * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (2-lane MIPI-CSI)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
@@ -64,6 +64,8 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define VI_WIDTH            1920
 #define VI_HEIGHT           1080
 #define VI_FPS              30
+#define VI_MIRROR           0
+#define VI_FLIP             0
 #define ISP_WDR_MODE        "NONE"
 #define VPSS_CHN0_W         640
 #define VPSS_CHN0_H         640
@@ -76,23 +78,13 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define MODEL_PATH          "/mnt/data/models/yolov11n_best_int8_cv181x.cvimodel"
 #define MODEL_QUANT         "INT8"
 #define MODEL_INPUT_SIZE    "640x640"
-#define CONF_THRESHOLD      0.65f
-#define IOU_THRESHOLD       0.45f
+#define CONF_THRESHOLD      0.45f
+#define IOU_THRESHOLD       0.40f
 #define NMS_MAX_DETECTIONS  50
 #define NMS_CLASS_AWARE     1
 #define TRACKER_TYPE        "ByteTrack"
 #define TRACKER_MAX_MISSED  30
 #define TRACKER_MIN_HITS    3
-#define MQTT_ENABLED        1
-#define MQTT_HOST           "127.0.0.1"
-#define MQTT_PORT           1883
-#define MQTT_TOPIC          "duos/detections"
-#define REC_ENABLED         0
-#define I2S_ENABLED         0
-/* USER CODE BEGIN DEFINES */
-/* USER CODE END DEFINES */
-
-
 #define VENC_WIDTH          1920
 #define VENC_HEIGHT         1080
 #define VENC_FPS            30
@@ -107,7 +99,7 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define OSD_FONT_SIZE       20
 #define OSD_SHOW_BBOX       1
 #define OSD_SHOW_LABELS     1
-#define OSD_SHOW_HUD        1
+#define OSD_SHOW_HUD        0
 #define OSD_MODE_DEFAULT    1
 #define DUOS_PID_FILE       "/tmp/duos_vision_app.pid"
 
@@ -724,6 +716,8 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
+    vi_chn_attr.bMirror = CVI_FALSE;
+    vi_chn_attr.bFlip = CVI_FALSE;
 
     s32Ret = CVI_VI_SetChnAttr(vi_pipe, vi_chn, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -800,8 +794,6 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = PIXEL_FORMAT_RGB_888_PLANAR;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.bMirror = CVI_FALSE;
-    chn_attr.bFlip = CVI_FALSE;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -816,8 +808,6 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.bMirror = CVI_FALSE;
-    chn_attr.bFlip = CVI_FALSE;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
@@ -1173,22 +1163,22 @@ static void osd_draw_text_yuv(
 }
 
 static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_color_t *out_txt, yuv_color_t *out_bg) {
-    yuv_color_t box_c = { 158, 113, 25 };
-    yuv_color_t txt_c = { 158, 113, 25 };
-    yuv_color_t bg_c = { 16, 128, 128 };
+    yuv_color_t box_c = { 16, 128, 128 };
+    yuv_color_t txt_c = { 16, 128, 128 };
+    yuv_color_t bg_c = { 158, 113, 25 };
     int matched = 0;
     (void)det; (void)matched;
     if (!matched && (det->score >= 0.750f)) {
         matched = 1;
         box_c.y = 158; box_c.u = 113; box_c.v = 25;
-        txt_c.y = 158; txt_c.u = 113; txt_c.v = 25;
 
+        bg_c.y = 158; bg_c.u = 113; bg_c.v = 25;
     }
     if (!matched && (det->score < 0.550f)) {
         matched = 1;
         box_c.y = 160; box_c.u = 51; box_c.v = 177;
-        txt_c.y = 160; txt_c.u = 51; txt_c.v = 177;
 
+        bg_c.y = 160; bg_c.u = 51; bg_c.v = 177;
     }
     *out_box = box_c;
     *out_txt = txt_c;
@@ -1250,17 +1240,17 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
             osd_draw_box_style(
                 y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12,
                 local_rects[i].x1, local_rects[i].y1, local_rects[i].x2, local_rects[i].y2,
-                12, 0, box_c
+                20, 0, box_c
             );
             if (show_labels && 1) {
                 char lbuf[96];
                 snprintf(lbuf, sizeof(lbuf), "%s %d%%", (local_rects[i].label[0] ? local_rects[i].label : "obj"), ((int)(local_rects[i].score * 100.0f + 0.5f)));
-                int tx = local_rects[i].x1 + 0;
-                int lbl_h = 7 * 4 + 8;
+                int tx = local_rects[i].x1 + -20;
+                int lbl_h = 7 * 6 + 12;
                 int ty = local_rects[i].y1 - lbl_h - 4 + 0;
                 if (ty < 4) ty = local_rects[i].y1 + 6;
                 int min_w = 0 ? (local_rects[i].x2 - local_rects[i].x1) : 0;
-                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, 4, txt_c, 1, lbl_bg, 4, 4, min_w);
+                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, 6, txt_c, 1, lbl_bg, 6, 6, min_w);
             }
 
         }
@@ -1767,8 +1757,6 @@ static int send_mailbox_ipc(target_msg_t msg) {
     g_rtos_util_est = 15.0f;
     return 0;
 }
-
-
 
 /* ── Lightweight Zero-Dependency RTSP/TCP (RFC 2326 + RFC 6184 H.264) ── */
 #define RTSP_MAX_CLIENTS_CAP 16
@@ -2409,14 +2397,20 @@ static void cleanup_pipeline(void) {
 }
 
 
-static const int g_class_label_count = 0;
+static const char *const g_class_labels[] = {
+    "chick"
+};
+static const int g_class_label_count = 1;
 static void resolve_class_label(int cls_id, const char *sdk_name, char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     if (sdk_name && sdk_name[0]) {
         snprintf(out, out_sz, "%s", sdk_name);
         return;
     }
-    (void)g_class_label_count;
+    if (cls_id >= 0 && cls_id < g_class_label_count && g_class_labels[cls_id][0]) {
+        snprintf(out, out_sz, "%s", g_class_labels[cls_id]);
+        return;
+    }
     snprintf(out, out_sz, "cls%d", cls_id);
 }
 static void json_escape_str(const char *src, char *dst, size_t dst_sz) {
@@ -2457,7 +2451,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\n", "ov5647-ai-rtsp-pwm", (int)getpid());
+    printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\n", "OV5647 AI + RTSP + FreeRTOS PWM", (int)getpid());
     if (init_vb_and_sys() != 0) goto out;
     if (init_vi_isp_pipeline() != 0) goto out;
     if (init_vpss_and_bind() != 0) goto out;
@@ -2635,7 +2629,7 @@ int main(int argc, char **argv) {
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
-                            if (MQTT_ENABLED) mqtt_publish_qos0(MQTT_TOPIC, djson);
+                            mqtt_publish_qos0("duos/detections", djson);
                         }
                     }
                 }

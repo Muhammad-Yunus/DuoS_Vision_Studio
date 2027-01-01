@@ -2,6 +2,19 @@
 Catatan perbaikan terverifikasi. Terbaru di atas.
 <!-- ENTRI BARU DI BAWAH BARIS INI -->
 
+### Fix #16 — Restore pekerjaan yang hilang: Commit Mirror/Flip tidak membawa perubahan yang belum di-commit
+| | |
+|---|---|
+| Tanggal | 2027-01-02 |
+| File | Banyak file di `projects/` dan `src/` (restore dari commit `9532373`) |
+| Masalah | Setelah commit `eee439a` (feat preview), user melakukan banyak perubahan (project `yolo-v11-n---coco-80-class` lengkap, update `ov5647-ai-rtsp-pwm`, UI improvements, codegen updates) yang belum di-commit. Saat commit mirror/flip fix (`76917a2`), perubahan-perubahan itu tidak ikut karena belum di-stage. Session kemudian terputus dan pekerjaan yang belum di-commit jadi sulit dilacak. |
+| Akar | (1) **Commit tidak menyertakan perubahan yang belum di-stage**: commit `76917a2` hanya berisi perubahan mirror/flip, bukan semua perubahan yang user lakukan setelah `eee439a`. (2) **Session interruption**: session terputus sebelum perubahan yang belum di-commit sempat disimpan. (3) **Tidak ada stash/commit untuk perubahan itu**: perubahan yang hilang tidak ada di branch manapun, hanya ada di commit `9532373` (yang ternyata adalah versi berbeda dari pekerjaan yang sama). |
+| Fix | (1) **Restore dari commit `9532373`**: semua perubahan yang hilang di-restore ke working directory menggunakan `git restore --source=9532373`. (2) **Project `yolo-v11-n---coco-80-class`**: restore lengkap (graph.json 990+ baris, main.c 2805+ baris, semua file project). (3) **Update `ov5647-ai-rtsp-pwm`**: restore semua perubahan (graph, main.c, freertos, mcu). (4) **UI improvements**: restore `RightInspectorPanel` (simplifikasi sensor config, pindahkan mirror/flip ke VPSS section), `SchematicNode` (stable port positions saat chn2 toggle). (5) **Codegen updates**: restore `codegen.ts`, `types.ts`, `useStudioStore.ts`. (6) **Exports yang hilang**: tambahkan `OV5647_SENSOR_CFG_DEFAULTS`, `resolveNodePorts`, `VPSS_PORT_ID_MIGRATION` ke `nodeCatalog.ts`. (7) **Build verification**: `npm run build` ✅, `node native/build.mjs` ✅. |
+| Verifikasi | ✅ TERVERIFIKASI — `npm run build` sukses (Vite build 952ms). `node native/build.mjs` sukses (DuoSVisionStudio.exe built). Semua project yang hilang (yolo-v11-n) sudah kembali. UI improvements (simplifikasi sensor config, pindahkan mirror/flip ke VPSS) sudah restored. Codegen dan store updates sudah kembali. |
+| Pelajaran | (1) **Commit lebih sering**: jangan biarkan perubahan menggantung terlalu lama di working directory. (2) **Stage semua perubahan sebelum commit**: pastikan semua file yang ingin di-commit sudah di-stage (`git add` dulu). (3) **Gunakan `git stash` untuk sementara**: kalau perlu menyimpan perubahan sementara, gunakan stash. (4) **Session interruption = risiko**: kalau session terputus, perubahan yang belum di-commit bisa hilang. (5) **Git reflog/fsck = friends**: commit yang "hilang" sebenarnya masih ada di git object store, bisa di-restore. (6) **Jangan panik**: kalau ada yang hilang, git masih menyimpan semua objek, kita bisa recover. |
+| Log Keyword | `9532373`, `76917a2`, `eee439a`, `restore`, `git restore`, `yolo-v11-n`, `OV5647_SENSOR_CFG_DEFAULTS`, `resolveNodePorts`, `VPSS_PORT_ID_MIGRATION` |
+| Deploy | ✅ LIVE di source — restored dan terverifikasi build 2027-01-02 |
+
 ### Fix #15 — Mirror/Flip di VPSS Group tidak bekerja: Akar dari struct VPSS_GRP_ATTR_S tidak punya field bMirror/bFlip
 | | |
 |---|---|

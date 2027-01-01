@@ -4,6 +4,28 @@ import { PIN_BY_ID } from './pinout.ts';
 import { generateDirectYuvOsdC, generateMqttClientC } from './osdCodegen.ts';
 import { normalizeClassLabels, normalizeEnabledClassIds } from './classLabels.ts';
 
+const AI_DETECTOR_TYPES = new Set(['tpu_model', 'yolov8_detector', 'scrfd_detector']);
+
+export interface BigCoreBuildRequirements {
+  usesOv5647: boolean;
+  usesTdl: boolean;
+  usesCviBin: boolean;
+}
+
+export function deriveBigCoreBuildRequirements(
+  nodes: StudioNode[],
+  srcContent: string
+): BigCoreBuildRequirements {
+  const graphTypes = new Set(nodes.map((n) => n.data.typeId));
+  return {
+    usesOv5647: graphTypes.has('ov5647_cam') || /\bstSnsOv5647_Obj\b/.test(srcContent),
+    usesTdl:
+      [...AI_DETECTOR_TYPES].some((typeId) => graphTypes.has(typeId)) ||
+      /^\s*#\s*include\s+[<"]cvi_tdl\.h[>"]/m.test(srcContent),
+    usesCviBin: graphTypes.has('isp_proc') || /\bCVI_BIN_ImportBinData\b/.test(srcContent),
+  };
+}
+
 function topoSort(nodes: StudioNode[], edges: StudioEdge[]): StudioNode[] {
   const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
@@ -76,12 +98,7 @@ export function generateProjectFiles(
   const viNode = sorted.find((n) => n.data.typeId === 'vi_input');
   const ispNode = sorted.find((n) => n.data.typeId === 'isp_proc');
   const vpssNode = sorted.find((n) => n.data.typeId === 'vpss_proc');
-  const tpuNode = sorted.find(
-    (n) =>
-      n.data.typeId === 'tpu_model' ||
-      n.data.typeId === 'yolov8_detector' ||
-      n.data.typeId === 'scrfd_detector'
-  );
+  const tpuNode = sorted.find((n) => AI_DETECTOR_TYPES.has(n.data.typeId));
   const isScrfd = tpuNode?.data.typeId === 'scrfd_detector';
   // TDL post-process template. YOLOv10/v11 heads (DFL end2end, [1,4+N,8400])
   // do NOT match the YOLOv8 template's expected output layout, so opening a
@@ -226,7 +243,6 @@ ${
 
   const sensorName = escapeCString(String(camNode?.data.config.sensor ?? 'OV5647'));
   const useOv5647 = !camNode || sensorName.toUpperCase().includes('OV5647');
-  const mipiLanes = Math.max(1, Math.min(4, Number(camNode?.data.config.lanes ?? 2)));
   const camRes = parseRes(
     viNode?.data.config.resolution ?? camNode?.data.config.resolution,
     1920,
@@ -234,6 +250,9 @@ ${
   );
   const viDevId = Math.max(0, Math.min(1, Number(viNode?.data.config.viDevId ?? 0)));
   const viChnId = Math.max(0, Math.min(1, Number(viNode?.data.config.viChnId ?? 0)));
+
+  const vpssMirror = vpssNode?.data.config.mirror ? 1 : 0;
+  const vpssFlip = vpssNode?.data.config.flip ? 1 : 0;
 
   const chn0Res = parseRes(
     vpssNode?.data.config.chn0Resolution,
@@ -246,9 +265,6 @@ ${
   const chn0FormatRaw = String(vpssNode?.data.config.chn0Format ?? 'RGB_888_PLANAR');
   const chn1FormatRaw = String(vpssNode?.data.config.chn1Format ?? 'NV21');
   const chn2FormatRaw = String(vpssNode?.data.config.chn2Format ?? 'NV21');
-  const vpssBindMode = String(vpssNode?.data.config.vpssBindMode ?? 'HW_BIND');
-  const vpssMirror = vpssNode?.data.config.mirror ? 1 : 0;
-  const vpssFlip = vpssNode?.data.config.flip ? 1 : 0;
 
   const mapPixelFormat = (fmt: string, fallback: string) => {
     switch (fmt.toUpperCase()) {
@@ -275,7 +291,11 @@ ${
     }
   };
 
-  const viPixFmt = mapPixelFormat(String(viNode?.data.config.pixelFormat ?? 'NV21'), 'PIXEL_FORMAT_NV21');
+  const viRawFormatRaw = String(viNode?.data.config.rawFormat ?? 'RAW12').toUpperCase();
+  const viRawIs10Bit = viRawFormatRaw === 'RAW10';
+  const viRawPixFmt = viRawIs10Bit ? 'PIXEL_FORMAT_RGB_BAYER_10BPP' : 'PIXEL_FORMAT_RGB_BAYER_12BPP';
+  const viBitWidth = viRawIs10Bit ? 'DATA_BITWIDTH_10' : 'DATA_BITWIDTH_12';
+  const viChnPixFmt = 'PIXEL_FORMAT_NV21';
   const chn0PixFmt = mapPixelFormat(chn0FormatRaw, 'PIXEL_FORMAT_RGB_888_PLANAR');
   const chn1PixFmt = mapPixelFormat(chn1FormatRaw, 'PIXEL_FORMAT_NV21');
   const chn2PixFmt = mapPixelFormat(chn2FormatRaw, 'PIXEL_FORMAT_NV21');
@@ -294,7 +314,11 @@ ${
   const osdEnabledInit = osdMode === 'direct_yuv' ? 1 : 0;
   const osdLayers = osdNode?.data.config.osdLayers;
 
-  const ispWdrMode = String(ispNode?.data.config.ispWdrMode ?? (ispNode?.data.config.enableHDR ? '2F_HDR' : 'NONE'));
+  const ispWdrMode = String(ispNode?.data.config.ispWdrMode ?? 'NONE');
+  const ispWdrModeC = ispWdrMode === '2F_HDR' ? 'WDR_MODE_2To1_FRAME' : 'WDR_MODE_NONE';
+  const ispEnable3A = ispNode?.data.config.enable3A !== false;
+  const ispEnable3DNR = ispNode?.data.config.enable3DNR !== false;
+  const ispEnableDehaze = Boolean(ispNode?.data.config.enableDehaze);
   const fps = Math.max(
     1,
     Math.min(120, Number(vencNode?.data.config.fps ?? viNode?.data.config.fps ?? camNode?.data.config.fps ?? 30))
@@ -330,7 +354,6 @@ ${
   const gop = Math.max(1, Math.min(300, Number(vencNode?.data.config.gop ?? 30)));
   const rtspPort = Math.max(1, Math.min(65535, Number(rtspNode?.data.config.rtspPort ?? 554)));
   const rtspPath = escapeCString(String(rtspNode?.data.config.rtspPath ?? '/live'));
-  const rtspTransport = escapeCString(String(rtspNode?.data.config.rtspTransport ?? 'TCP'));
   const rtspMaxClients = Math.max(1, Math.min(16, Number(rtspNode?.data.config.maxClients ?? 4)));
   const defaultModelPath = isScrfd
     ? '/mnt/data/models/scrfd_768_432_int8_1x.cvimodel'
@@ -415,7 +438,7 @@ ${
  * DuoS Vision Studio — Generated SG2000 Big Core Application
  * Project : ${safeProjectName}
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
- * Sensor  : ${sensorName} (${mipiLanes}-lane MIPI-CSI)
+ * Sensor  : ${sensorName} (MIPI-CSI, board config from /mnt/data/sensor_cfg.ini)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
  * Order   : ${pipelineOrderComment}
  * ION Est : ${ion.usedMb} MB / ${ion.totalMb} MB (${ion.percentage}%)
@@ -475,13 +498,17 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define IPC_BLOCKING        ${ipcBlocking}
 
 #define SENSOR_NAME         "${sensorName}"
-#define SENSOR_MIPI_LANES   ${mipiLanes}
 #define VI_DEV_ID           ${viDevId}
 #define VI_CHN_ID           ${viChnId}
 #define VI_WIDTH            ${camRes.w}
 #define VI_HEIGHT           ${camRes.h}
 #define VI_FPS              ${fps}
-#define ISP_WDR_MODE        "${ispWdrMode}"
+#define VI_RAW_PIX_FMT      ${viRawPixFmt}
+#define VI_RAW_BIT_WIDTH    ${viBitWidth}
+#define ISP_WDR_MODE        ${ispWdrModeC}
+#define ISP_ENABLE_3A       ${ispEnable3A ? 1 : 0}
+#define ISP_ENABLE_3DNR     ${ispEnable3DNR ? 1 : 0}
+#define ISP_ENABLE_DEHAZE   ${ispEnableDehaze ? 1 : 0}
 #define VPSS_CHN0_W         ${chn0Res.w}
 #define VPSS_CHN0_H         ${chn0Res.h}
 #define VPSS_CHN1_W         ${chn1Res.w}
@@ -489,7 +516,6 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define VPSS_CHN2_ENABLED   ${chn2Enabled ? 1 : 0}
 #define VPSS_CHN2_W         ${chn2Res.w}
 #define VPSS_CHN2_H         ${chn2Res.h}
-#define VPSS_BIND_MODE      "${vpssBindMode}"
 #define MODEL_PATH          "${modelPath}"
 #define MODEL_QUANT         "${tpuQuant}"
 #define MODEL_INPUT_SIZE    "${tpuInputSize}"
@@ -591,12 +617,10 @@ static void duos_update_line_crossing(int prev_side, int curr_side) {
 #define VENC_WIDTH          ${vencRes.w}
 #define VENC_HEIGHT         ${vencRes.h}
 #define VENC_FPS            ${fps}
-#define VENC_RC_MODE        "${rcMode}"
 #define VENC_BITRATE_KBPS   ${bitrateKbps}
 #define VENC_GOP            ${gop}
 #define RTSP_PORT           ${rtspPort}
 #define RTSP_PATH           "${rtspPath}"
-#define RTSP_TRANSPORT      "${rtspTransport}"
 #define RTSP_MAX_CLIENTS    ${rtspMaxClients}
 #define OSD_POSITION        "${osdPosition}"
 #define OSD_FONT_SIZE       ${osdFontSize}
@@ -991,7 +1015,9 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
 
-    /* Register AE/AWB 3A libraries and OV5647 sensor callbacks first so sensor context exists */
+${
+  ispEnable3A
+    ? `    /* Register AE/AWB 3A libraries and OV5647 sensor callbacks first so sensor context exists */
     memset(&ae_lib, 0, sizeof(ae_lib));
     ae_lib.s32Id = vi_pipe;
     strncpy(ae_lib.acLibName, CVI_AE_LIB_NAME, sizeof(ae_lib.acLibName) - 1);
@@ -1019,7 +1045,9 @@ static int init_vi_isp_pipeline(void) {
             return -1;
         }
         g_sns_registered = 1;
-    }
+    }`
+    : '    /* ISP 3A (AE/AWB/AF) disabled by ISP_0 node config */'
+}
 
     /* Configure OV5647 I2C bus, slave address, and MIPI lane mapping */
     memset(&bus_info, 0, sizeof(bus_info));
@@ -1137,10 +1165,10 @@ static int init_vi_isp_pipeline(void) {
     pipe_attr.bIspBypass = CVI_FALSE;
     pipe_attr.u32MaxW = VI_WIDTH;
     pipe_attr.u32MaxH = VI_HEIGHT;
-    pipe_attr.enPixFmt = PIXEL_FORMAT_RGB_BAYER_12BPP;
+    pipe_attr.enPixFmt = VI_RAW_PIX_FMT;
     pipe_attr.enCompressMode = COMPRESS_MODE_NONE;
-    pipe_attr.enBitWidth = DATA_BITWIDTH_12;
-    pipe_attr.bNrEn = CVI_TRUE;
+    pipe_attr.enBitWidth = VI_RAW_BIT_WIDTH;
+    pipe_attr.bNrEn = ISP_ENABLE_3DNR ? CVI_TRUE : CVI_FALSE;
     pipe_attr.bSharpenEn = CVI_FALSE;
     pipe_attr.stFrameRate.s32SrcFrameRate = -1;
     pipe_attr.stFrameRate.s32DstFrameRate = -1;
@@ -1161,8 +1189,9 @@ static int init_vi_isp_pipeline(void) {
     }
     g_vi_pipe_started = 1;
 
-    /* Bind registered AE/AWB 3A libraries to ISP pipe before ISP init */
-
+${
+  ispEnable3A
+    ? `    /* Bind registered AE/AWB 3A libraries to ISP pipe before ISP init */
     memset(&bind_attr, 0, sizeof(bind_attr));
     bind_attr.sensorId = 0;
     bind_attr.stAeLib = ae_lib;
@@ -1171,7 +1200,9 @@ static int init_vi_isp_pipeline(void) {
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_ISP_SetBindAttr failed: 0x%x\\n", s32Ret);
         return -1;
-    }
+    }`
+    : ''
+}
 
     s32Ret = CVI_ISP_MemInit(vi_pipe);
     if (s32Ret != CVI_SUCCESS) {
@@ -1179,7 +1210,6 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
 
-    /* ISP: WDR=${ispWdrMode}, 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, Dehaze=${ispNode?.data.config.enableDehaze ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'}, LDC=${ispNode?.data.config.enableLDC ? 'ON' : 'OFF'} */
     memset(&pub_attr, 0, sizeof(pub_attr));
     pub_attr.stWndRect.s32X = 0;
     pub_attr.stWndRect.s32Y = 0;
@@ -1199,7 +1229,7 @@ static int init_vi_isp_pipeline(void) {
         else if (b == 3) { bayer_fmt = BAYER_BGGR; bayer_name = "BAYER_BGGR"; }
     }
     pub_attr.enBayer = bayer_fmt;
-    pub_attr.enWDRMode = WDR_MODE_NONE;
+    pub_attr.enWDRMode = ISP_WDR_MODE;
     pub_attr.u8SnsMode = 0;
 
     s32Ret = CVI_ISP_SetPubAttr(vi_pipe, &pub_attr);
@@ -1217,12 +1247,30 @@ static int init_vi_isp_pipeline(void) {
 #else
     printf("[WARN] Built without HAVE_CVI_BIN; /mnt/cfg/param/cvi_sdr_bin not loaded\\n");
 #endif
-    printf("[OK] ISP + AE/AWB 3A initialized (%dx%d @ %d fps, %s)\\n", VI_WIDTH, VI_HEIGHT, VI_FPS, bayer_name);
+    {
+        ISP_MODULE_CTRL_U mod_ctrl;
+        memset(&mod_ctrl, 0, sizeof(mod_ctrl));
+        s32Ret = CVI_ISP_GetModuleControl(vi_pipe, &mod_ctrl);
+        if (s32Ret == CVI_SUCCESS) {
+            mod_ctrl.bitBypass3dnr = ISP_ENABLE_3DNR ? 0 : 1;
+            mod_ctrl.bitBypassDehaze = ISP_ENABLE_DEHAZE ? 0 : 1;
+            s32Ret = CVI_ISP_SetModuleControl(vi_pipe, &mod_ctrl);
+            if (s32Ret != CVI_SUCCESS) {
+                fprintf(stderr, "[WARN] CVI_ISP_SetModuleControl failed: 0x%x\\n", s32Ret);
+            }
+        }
+    }
+    printf("[OK] ISP initialized (%dx%d @ %d fps, %s, WDR=%s, 3A=%s, 3DNR=%s, Dehaze=%s)\\n",
+           VI_WIDTH, VI_HEIGHT, VI_FPS, bayer_name,
+           ISP_WDR_MODE == WDR_MODE_2To1_FRAME ? "2F_HDR" : "NONE",
+           ISP_ENABLE_3A ? "ON" : "OFF",
+           ISP_ENABLE_3DNR ? "ON" : "OFF",
+           ISP_ENABLE_DEHAZE ? "ON" : "OFF");
 
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;
     vi_chn_attr.stSize.u32Height = VI_HEIGHT;
-    vi_chn_attr.enPixelFormat = ${viPixFmt};
+    vi_chn_attr.enPixelFormat = ${viChnPixFmt};
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
 
@@ -1271,7 +1319,7 @@ static int init_vi_isp_pipeline(void) {
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;
     vi_chn_attr.stSize.u32Height = VI_HEIGHT;
-    vi_chn_attr.enPixelFormat = ${viPixFmt};
+    vi_chn_attr.enPixelFormat = ${viChnPixFmt};
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
 
@@ -1287,7 +1335,6 @@ static int init_vi_isp_pipeline(void) {
     }
     g_vi_chn_enabled = 1;
 
-    /* ISP: WDR=${ispWdrMode}, 3A=${ispNode?.data.config.enable3A ?? true ? 'ON' : 'OFF'}, 3DNR=${ispNode?.data.config.enable3DNR ?? true ? 'ON' : 'OFF'}, Dehaze=${ispNode?.data.config.enableDehaze ? 'ON' : 'OFF'}, HDR=${ispNode?.data.config.enableHDR ? 'ON' : 'OFF'}, LDC=${ispNode?.data.config.enableLDC ? 'ON' : 'OFF'} */
     s32Ret = CVI_ISP_Init(VI_DEV_ID);
     if (s32Ret != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] CVI_ISP_Init failed: 0x%x\\n", s32Ret);
@@ -1305,9 +1352,11 @@ static int init_vpss_and_bind(void) {
     memset(&grp_attr, 0, sizeof(grp_attr));
     grp_attr.u32MaxW = VI_WIDTH;
     grp_attr.u32MaxH = VI_HEIGHT;
-    grp_attr.enPixelFormat = ${viPixFmt};
+    grp_attr.enPixelFormat = ${viChnPixFmt};
     grp_attr.stFrameRate.s32SrcFrameRate = -1;
     grp_attr.stFrameRate.s32DstFrameRate = -1;
+    grp_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    grp_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
 
     s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1351,8 +1400,6 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = ${chn0PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -1367,9 +1414,7 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = ${chn1PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
-    chn_attr.u32Depth = ${vpssBindMode === 'DMA_PULL' || (osdNode && vencNode) ? 1 : 0};
+    chn_attr.u32Depth = ${osdNode && vencNode ? 1 : 0};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\\n", s32Ret);
@@ -1385,8 +1430,6 @@ ${
     chn_attr.enPixelFormat = ${chn2PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
-    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
