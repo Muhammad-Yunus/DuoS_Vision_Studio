@@ -188,6 +188,16 @@ function getInterconnectRoleError(
         message: `${src.data.instanceName}.chn1 (NV21 video) cannot drive ${dst.data.instanceName} (expects RGB tensor from chn0).`,
       };
     }
+    // CHN2 can only connect to storage_recorder (snapshot/recording from secondary channel)
+    if (sourceHandle === 'chn2') {
+      const allowedTargets = new Set(['storage_recorder']);
+      if (!allowedTargets.has(dst.data.typeId)) {
+        return {
+          code: 'DRC_CHANNEL_MISMATCH',
+          message: `${src.data.instanceName}.chn2 (secondary NV21 video) can only connect to Storage/Recorder (${src.data.instanceName} → ${dst.data.instanceName} not allowed).`,
+        };
+      }
+    }
   }
 
   // BITSTREAM stage disambiguation: OSD outputs uncompressed NV21/RGN frame, VENC outputs encoded H.264/H.265/MJPEG
