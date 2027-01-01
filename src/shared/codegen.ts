@@ -234,8 +234,6 @@ ${
   );
   const viDevId = Math.max(0, Math.min(1, Number(viNode?.data.config.viDevId ?? 0)));
   const viChnId = Math.max(0, Math.min(1, Number(viNode?.data.config.viChnId ?? 0)));
-  const viMirror = viNode?.data.config.mirror ? 1 : 0;
-  const viFlip = viNode?.data.config.flip ? 1 : 0;
 
   const chn0Res = parseRes(
     vpssNode?.data.config.chn0Resolution,
@@ -249,6 +247,8 @@ ${
   const chn1FormatRaw = String(vpssNode?.data.config.chn1Format ?? 'NV21');
   const chn2FormatRaw = String(vpssNode?.data.config.chn2Format ?? 'NV21');
   const vpssBindMode = String(vpssNode?.data.config.vpssBindMode ?? 'HW_BIND');
+  const vpssMirror = vpssNode?.data.config.mirror ? 1 : 0;
+  const vpssFlip = vpssNode?.data.config.flip ? 1 : 0;
 
   const mapPixelFormat = (fmt: string, fallback: string) => {
     switch (fmt.toUpperCase()) {
@@ -481,8 +481,6 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define VI_WIDTH            ${camRes.w}
 #define VI_HEIGHT           ${camRes.h}
 #define VI_FPS              ${fps}
-#define VI_MIRROR           ${viMirror}
-#define VI_FLIP             ${viFlip}
 #define ISP_WDR_MODE        "${ispWdrMode}"
 #define VPSS_CHN0_W         ${chn0Res.w}
 #define VPSS_CHN0_H         ${chn0Res.h}
@@ -1227,8 +1225,6 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = ${viPixFmt};
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
-    vi_chn_attr.bMirror = ${viMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    vi_chn_attr.bFlip = ${viFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
 
     s32Ret = CVI_VI_SetChnAttr(vi_pipe, vi_chn, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1278,8 +1274,6 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = ${viPixFmt};
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
-    vi_chn_attr.bMirror = ${viMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    vi_chn_attr.bFlip = ${viFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
 
     s32Ret = CVI_VI_SetChnAttr(VI_DEV_ID, VI_CHN_ID, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1357,6 +1351,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = ${chn0PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -1371,6 +1367,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = ${chn1PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.u32Depth = ${vpssBindMode === 'DMA_PULL' || (osdNode && vencNode) ? 1 : 0};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
@@ -1387,6 +1385,8 @@ ${
     chn_attr.enPixelFormat = ${chn2PixFmt};
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {

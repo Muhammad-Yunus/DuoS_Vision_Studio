@@ -1,6 +1,6 @@
 #!/bin/sh
 # Generated Milk-V Duo S (SG2000) Pinmux Setup Script
-# Project: OV5647 AI + RTSP + FreeRTOS PWM
+# Project: ov5647-ai-rtsp-pwm
 set -eu
 
 command -v duo-pinmux >/dev/null 2>&1 || {

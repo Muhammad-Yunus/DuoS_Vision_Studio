@@ -1,6 +1,6 @@
 /*
  * DuoS Vision Studio — Generated SG2000 Big Core Application
- * Project : OV5647 AI + RTSP + FreeRTOS PWM
+ * Project : ov5647-ai-rtsp-pwm
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
  * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (2-lane MIPI-CSI)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
@@ -64,8 +64,6 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define VI_WIDTH            1920
 #define VI_HEIGHT           1080
 #define VI_FPS              30
-#define VI_MIRROR           0
-#define VI_FLIP             0
 #define ISP_WDR_MODE        "NONE"
 #define VPSS_CHN0_W         640
 #define VPSS_CHN0_H         640
@@ -85,6 +83,16 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define TRACKER_TYPE        "ByteTrack"
 #define TRACKER_MAX_MISSED  30
 #define TRACKER_MIN_HITS    3
+#define MQTT_ENABLED        1
+#define MQTT_HOST           "127.0.0.1"
+#define MQTT_PORT           1883
+#define MQTT_TOPIC          "duos/detections"
+#define REC_ENABLED         0
+#define I2S_ENABLED         0
+/* USER CODE BEGIN DEFINES */
+/* USER CODE END DEFINES */
+
+
 #define VENC_WIDTH          1920
 #define VENC_HEIGHT         1080
 #define VENC_FPS            30
@@ -126,6 +134,7 @@ struct cmdqu_t {
 };
 
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_venc_graceful_stop = 0;
 static volatile int g_cleanup_done = 0;
 static int g_mailbox_fd = -1;
 static int g_mipi_dev_active = -1;
@@ -198,6 +207,18 @@ static void handle_sigint(int sig) {
     _exit(128 + sig);
 }
 
+static void handle_sigusr1(int sig) {
+    /* Safe VENC-only graceful stop: sets a flag so main() joins ONLY encoder/RTSP
+     * threads, destroys ONLY VENC Chn 0, and calls _exit(0) — skipping VI/ISP/SYS/VB
+     * teardown entirely so the SG2000 driver can never hit the double-release
+     * vi_stop_streaming hang (Fix #4). Without this, SIGKILLing a streaming app
+     * leaves kernel cvi_venc stuck (base_mod_jobs_init: already inited) until reboot.
+     * On older binaries without this handler, POSIX default SIGUSR1 terminates cleanly. */
+    (void)sig;
+    g_venc_graceful_stop = 1;
+    g_running = 0;
+}
+
 static void install_signal_handlers(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -208,6 +229,14 @@ static void install_signal_handlers(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+
+    struct sigaction sa_usr1;
+    memset(&sa_usr1, 0, sizeof(sa_usr1));
+    sa_usr1.sa_handler = handle_sigusr1;
+    sigemptyset(&sa_usr1.sa_mask);
+    sa_usr1.sa_flags = 0;
+    sigaction(SIGUSR1, &sa_usr1, NULL);
+
     signal(SIGPIPE, SIG_IGN);
 }
 
@@ -217,18 +246,21 @@ static void acquire_single_instance_lock(void) {
         int old_pid = 0;
         if (fscanf(fp, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
             if (kill((pid_t)old_pid, 0) == 0) {
-                printf("[INFO] Stopping previous instance (pid=%d) for clean camera takeover...\n", old_pid);
-                /* KILL-only: never SIGTERM. SIGTERM triggers the previous instance's
-                 * media teardown (cleanup_pipeline) and the kernel releases the
-                 * SG2000 driver AGAIN on close() -> double-release -> the old
-                 * process busy-waits vi_stop_streaming inside the kernel and holds
-                 * the media state (the 467->882->1272 stuck loop). A plain SIGKILL
-                 * skips user-space teardown; the kernel's close() releases VI/VPSS
-                 * cleanly (verified in dmesg). */
-                kill((pid_t)old_pid, SIGKILL);
-                for (int i = 0; i < 50; i++) {
+                printf("[INFO] Stopping previous instance (pid=%d) via SIGUSR1 (VENC-only release)...\n", old_pid);
+                /* Try SIGUSR1 first so the previous instance releases VENC Chn 0 cleanly
+                 * without touching VI/ISP/SYS teardown; fall back to SIGKILL if stuck. */
+                kill((pid_t)old_pid, SIGUSR1);
+                for (int i = 0; i < 25; i++) {
                     if (kill((pid_t)old_pid, 0) != 0) break;
                     usleep(100000);
+                }
+                if (kill((pid_t)old_pid, 0) == 0) {
+                    printf("[WARN] Previous instance (pid=%d) did not exit after SIGUSR1; sending SIGKILL...\n", old_pid);
+                    kill((pid_t)old_pid, SIGKILL);
+                    for (int i = 0; i < 50; i++) {
+                        if (kill((pid_t)old_pid, 0) != 0) break;
+                        usleep(100000);
+                    }
                 }
                 unlink(DUOS_PID_FILE);
             }
@@ -692,8 +724,6 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
-    vi_chn_attr.bMirror = CVI_FALSE;
-    vi_chn_attr.bFlip = CVI_FALSE;
 
     s32Ret = CVI_VI_SetChnAttr(vi_pipe, vi_chn, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -770,6 +800,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = PIXEL_FORMAT_RGB_888_PLANAR;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
+    chn_attr.bMirror = CVI_FALSE;
+    chn_attr.bFlip = CVI_FALSE;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
@@ -784,6 +816,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
+    chn_attr.bMirror = CVI_FALSE;
+    chn_attr.bFlip = CVI_FALSE;
     chn_attr.u32Depth = 1;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
@@ -879,7 +913,6 @@ static void osd_fill_rect_fast(
     if (y1 < 0) y1 = 0;
     if (x2 >= w) x2 = w - 1;
     if (y2 >= h) y2 = h - 1;
-    x1 &= ~1; y1 &= ~1;
     if (x2 < x1 || y2 < y1) return;
     uint8_t uv0 = is_nv12 ? c.u : c.v;
     uint8_t uv1 = is_nv12 ? c.v : c.u;
@@ -891,9 +924,13 @@ static void osd_fill_rect_fast(
     }
     if (uv_buf && uv_stride > 0) {
         int uv_h = h / 2;
-        for (int cy = y1 / 2; cy <= y2 / 2 && cy < uv_h; cy++) {
+        int ux1 = x1 & ~1;
+        int uy1 = y1 / 2;
+        int uy2 = y2 / 2;
+        if (uy2 >= uv_h) uy2 = uv_h - 1;
+        for (int cy = uy1; cy <= uy2; cy++) {
             uint8_t *row = uv_buf + (size_t)cy * uv_stride;
-            for (int x = x1; x <= x2; x += 2) {
+            for (int x = ux1; x <= x2; x += 2) {
                 row[x] = uv0;
                 if (x + 1 < w) row[x + 1] = uv1;
             }
@@ -980,30 +1017,32 @@ static void osd_draw_box_style(
     }
 
     if (style == 1) {
-        /* HUD Corner Brackets */
+        /* HUD Corner Brackets (exact inward t-px strokes) */
         int bw = x2 - x1;
         int bh = y2 - y1;
         int arm = (bw < bh ? bw : bh) / 4;
         if (arm < 16) arm = 16;
-        if (arm > 64) arm = 64;
+        if (arm > 120) arm = 120;
+        int te = t - 1;
         /* Top-left */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + arm, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + t, y1 + arm, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + arm - 1, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + te, y1 + arm - 1, c);
         /* Top-right */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm, y1, x2, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y1, x2, y1 + arm, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm + 1, y1, x2, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y1, x2, y1 + arm - 1, c);
         /* Bottom-left */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - t, x1 + arm, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - arm, x1 + t, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - te, x1 + arm - 1, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - arm + 1, x1 + te, y2, c);
         /* Bottom-right */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm, y2 - t, x2, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y2 - arm, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - arm + 1, y2 - te, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y2 - arm + 1, x2, y2, c);
     } else {
-        /* Solid Rectangle Border */
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x2, y1 + t, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - t, x2, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + t, y2, c);
-        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - t, y1, x2, y2, c);
+        /* Solid Rectangle Border (exact inward t-px strokes) */
+        int te = t - 1;
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x2, y1 + te, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y2 - te, x2, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x1, y1, x1 + te, y2, c);
+        osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x2 - te, y1, x2, y2, c);
     }
 }
 
@@ -1017,6 +1056,16 @@ static void osd_glyph_5x7(char ch, uint8_t out[7]) {
     static const uint8_t g_dash[7]  = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
     static const uint8_t g_slash[7] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
     static const uint8_t g_under[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
+    static const uint8_t g_lpar[7]  = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
+    static const uint8_t g_rpar[7]  = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
+    static const uint8_t g_lbrk[7]  = {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E};
+    static const uint8_t g_rbrk[7]  = {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E};
+    static const uint8_t g_comma[7] = {0x00,0x00,0x00,0x00,0x04,0x04,0x08};
+    static const uint8_t g_hash[7]  = {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A};
+    static const uint8_t g_eq[7]    = {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
+    static const uint8_t g_plus[7]  = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
+    static const uint8_t g_pipe[7]  = {0x04,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t g_star[7]  = {0x00,0x0A,0x04,0x1F,0x04,0x0A,0x00};
     static const uint8_t g_digits[10][7] = {
         {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, /* 0 */
         {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, /* 1 */
@@ -1066,26 +1115,45 @@ static void osd_glyph_5x7(char ch, uint8_t out[7]) {
     else if (ch == '-') src = g_dash;
     else if (ch == '/') src = g_slash;
     else if (ch == '_') src = g_under;
+    else if (ch == '(') src = g_lpar;
+    else if (ch == ')') src = g_rpar;
+    else if (ch == '[') src = g_lbrk;
+    else if (ch == ']') src = g_rbrk;
+    else if (ch == ',') src = g_comma;
+    else if (ch == '#') src = g_hash;
+    else if (ch == '=') src = g_eq;
+    else if (ch == '+') src = g_plus;
+    else if (ch == '|') src = g_pipe;
+    else if (ch == '*') src = g_star;
     memcpy(out, src, 7);
 }
 
 static void osd_draw_text_yuv(
     uint8_t *y_buf, uint32_t y_stride,
     uint8_t *uv_buf, uint32_t uv_stride,
-    int w, int h, int is_nv12, int x, int y, const char *str, int scale, yuv_color_t c
+    int w, int h, int is_nv12, int x, int y, const char *str, int scale, yuv_color_t c,
+    int draw_bg, yuv_color_t bg, int pad_x, int pad_y, int min_w
 ) {
     if (!str || !str[0]) return;
     if (scale < 1) scale = 1;
-    if (scale > 4) scale = 4;
+    if (scale > 10) scale = 10;
+    if (pad_x < 0) pad_x = 0;
+    if (pad_y < 0) pad_y = 0;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     int len = (int)strlen(str);
-    int bg_w = len * 6 * scale + scale * 2;
-    int bg_h = 7 * scale + scale * 2;
-    yuv_color_t bg = { 16, 128, 128 };
-    osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x, y, x + bg_w, y + bg_h, bg);
-    int cx = x + scale;
-    int cy = y + scale;
+    if (draw_bg) {
+        int text_w = len * 6 * scale - scale;
+        if (text_w < 0) text_w = 0;
+        int bg_w = text_w + pad_x * 2;
+        if (min_w > bg_w) bg_w = min_w;
+        int bg_h = 7 * scale + pad_y * 2;
+        if (bg_w > 0 && bg_h > 0) {
+            osd_fill_rect_fast(y_buf, y_stride, uv_buf, uv_stride, w, h, is_nv12, x, y, x + bg_w - 1, y + bg_h - 1, bg);
+        }
+    }
+    int cx = x + pad_x;
+    int cy = y + pad_y;
     for (int i = 0; i < len; i++) {
         uint8_t rows[7];
         osd_glyph_5x7(str[i], rows);
@@ -1104,23 +1172,27 @@ static void osd_draw_text_yuv(
     }
 }
 
-static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_color_t *out_txt) {
+static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_color_t *out_txt, yuv_color_t *out_bg) {
     yuv_color_t box_c = { 158, 113, 25 };
     yuv_color_t txt_c = { 158, 113, 25 };
+    yuv_color_t bg_c = { 16, 128, 128 };
     int matched = 0;
     (void)det; (void)matched;
     if (!matched && (det->score >= 0.750f)) {
         matched = 1;
         box_c.y = 158; box_c.u = 113; box_c.v = 25;
         txt_c.y = 158; txt_c.u = 113; txt_c.v = 25;
+
     }
     if (!matched && (det->score < 0.550f)) {
         matched = 1;
         box_c.y = 160; box_c.u = 51; box_c.v = 177;
         txt_c.y = 160; txt_c.u = 51; txt_c.v = 177;
+
     }
     *out_box = box_c;
     *out_txt = txt_c;
+    *out_bg = bg_c;
 }
 
 static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
@@ -1173,20 +1245,22 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
 
     if (show_bbox) {
         for (int i = 0; i < count; i++) {
-            yuv_color_t box_c, txt_c;
-            osd_eval_rules(&local_rects[i], &box_c, &txt_c);
+            yuv_color_t box_c, txt_c, lbl_bg;
+            osd_eval_rules(&local_rects[i], &box_c, &txt_c, &lbl_bg);
             osd_draw_box_style(
                 y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12,
                 local_rects[i].x1, local_rects[i].y1, local_rects[i].x2, local_rects[i].y2,
                 12, 0, box_c
             );
             if (show_labels && 1) {
-                char lbuf[48];
-                snprintf(lbuf, sizeof(lbuf), "%s %d%%", local_rects[i].label[0] ? local_rects[i].label : "obj",
-                         (int)(local_rects[i].score * 100.0f));
-                int ty = local_rects[i].y1 - (7 * 4 + 10);
+                char lbuf[96];
+                snprintf(lbuf, sizeof(lbuf), "%s %d%%", (local_rects[i].label[0] ? local_rects[i].label : "obj"), ((int)(local_rects[i].score * 100.0f + 0.5f)));
+                int tx = local_rects[i].x1 + 0;
+                int lbl_h = 7 * 4 + 8;
+                int ty = local_rects[i].y1 - lbl_h - 4 + 0;
                 if (ty < 4) ty = local_rects[i].y1 + 6;
-                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, local_rects[i].x1, ty, lbuf, 4, txt_c);
+                int min_w = 0 ? (local_rects[i].x2 - local_rects[i].x1) : 0;
+                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, 4, txt_c, 1, lbl_bg, 4, 4, min_w);
             }
 
         }
@@ -1194,11 +1268,19 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
 
 
 
-    if (show_hud) {
+    if (show_hud && 1) {
         char hbuf[64];
         snprintf(hbuf, sizeof(hbuf), "FPS:%d DET:%d INF:%dms", (int)g_measured_fps, count, (int)g_last_infer_ms);
         yuv_color_t hc = { 235, 128, 128 };
-        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, 16, 16, hbuf, 2, hc);
+        yuv_color_t hbg = { 16, 128, 128 };
+        int hlen = (int)strlen(hbuf);
+        int hw = hlen * 6 * 2 - 2 + 4;
+        int hh = 7 * 2 + 4;
+        (void)hw; (void)hh;
+        int hx = 16; int hy = 16;
+        if (hx < 0) hx = 0;
+        if (hy < 0) hy = 0;
+        osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, hx, hy, hbuf, 2, hc, 1, hbg, 2, 2, 0);
     }
 
     if (!g_osd_nv21_ok_logged) {
@@ -1637,7 +1719,8 @@ static int init_venc_and_osd(void) {
          * channel created but stopped (the kernel close() stops, not destroys, it).
          * Destroy then retry. No-op on a fresh boot. */
         printf("[WARN] CVI_VENC_CreateChn failed 0x%x - clearing stale VENC chn and retrying...\n", s32Ret);
-        CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_StopRecvFrame(0);
+        (void)CVI_VENC_ResetChn(0);
         (void)CVI_VENC_DestroyChn(0);
         usleep(200000);
         s32Ret = CVI_VENC_CreateChn(0, &venc_attr);
@@ -1651,6 +1734,7 @@ static int init_venc_and_osd(void) {
 
     printf("[OK] Direct YUV OSD mode: VPSS Chn 1 -> CPU box draw -> CVI_VENC_SendFrame\n");
 
+    printf("[INFO] Starting VENC Chn 0 recv frames...\n");
     VENC_RECV_PIC_PARAM_S recv_param = { .s32RecvPicNum = -1 };
     s32Ret = CVI_VENC_StartRecvFrame(0, &recv_param);
     if (s32Ret != CVI_SUCCESS) {
@@ -1683,6 +1767,8 @@ static int send_mailbox_ipc(target_msg_t msg) {
     g_rtos_util_est = 15.0f;
     return 0;
 }
+
+
 
 /* ── Lightweight Zero-Dependency RTSP/TCP (RFC 2326 + RFC 6184 H.264) ── */
 #define RTSP_MAX_CLIENTS_CAP 16
@@ -2322,6 +2408,35 @@ static void cleanup_pipeline(void) {
     printf("[OK] SG2000 media pipeline cleanly terminated.\n");
 }
 
+
+static const int g_class_label_count = 0;
+static void resolve_class_label(int cls_id, const char *sdk_name, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (sdk_name && sdk_name[0]) {
+        snprintf(out, out_sz, "%s", sdk_name);
+        return;
+    }
+    (void)g_class_label_count;
+    snprintf(out, out_sz, "cls%d", cls_id);
+}
+static void json_escape_str(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    for (size_t i = 0; src[i] && j + 2 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_sz) break;
+            dst[j++] = '\\';
+            dst[j++] = c;
+        } else if ((unsigned char)c >= 0x20) {
+            dst[j++] = c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     int exit_code = EXIT_FAILURE;
@@ -2342,7 +2457,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\n", "OV5647 AI + RTSP + FreeRTOS PWM", (int)getpid());
+    printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\n", "ov5647-ai-rtsp-pwm", (int)getpid());
     if (init_vb_and_sys() != 0) goto out;
     if (init_vi_isp_pipeline() != 0) goto out;
     if (init_vpss_and_bind() != 0) goto out;
@@ -2364,7 +2479,8 @@ int main(int argc, char **argv) {
         CVI_TDL_SetDetectionAlgoParam(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, alg_param);
         CVI_S32 tdl_ret = CVI_TDL_OpenModel(g_tdl_handle, CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, MODEL_PATH);
         if (tdl_ret != CVI_SUCCESS) {
-            fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x)\n", MODEL_PATH, tdl_ret);
+            fprintf(stderr, "[ERROR] Failed to load TPU model %s (0x%x, arch=CVI_TDL_SUPPORTED_MODEL_YOLOV11_DETECTION, cls=1)\n", MODEL_PATH, tdl_ret);
+            fprintf(stderr, "[HINT] Check Model Arch/Num Classes, fused preprocess, or 6-branch raw head. Board syslog: grep TDLSDK /var/log/messages | tail -n 10\n");
             goto out;
         }
         /* Fused-preprocess model: the 1/255 normalize is baked into the TPU graph,
@@ -2479,29 +2595,28 @@ int main(int argc, char **argv) {
             if (ai_ret == CVI_SUCCESS) {
                 int draw_n = (int)obj_meta.size;
                 if (draw_n > 16) draw_n = 16;
-                g_last_det_count = (int)obj_meta.size;
+                int kept_n = 0;
                 osd_rect_t rects[OSD_MAX_RECTS];
                 memset(rects, 0, sizeof(rects));
-                for (int i = 0; i < draw_n && i < OSD_MAX_RECTS; i++) {
-                    rects[i].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
-                    rects[i].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
-                    rects[i].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
-                    rects[i].score = obj_meta.info[i].bbox.score;
-                    rects[i].class_id = obj_meta.info[i].classes;
-                    if (obj_meta.info[i].name[0]) {
-                        strncpy(rects[i].label, obj_meta.info[i].name, sizeof(rects[i].label) - 1);
-                    } else {
-                        snprintf(rects[i].label, sizeof(rects[i].label), "cls%d", obj_meta.info[i].classes);
-                    }
+                for (int i = 0; i < draw_n && kept_n < OSD_MAX_RECTS; i++) {
+                    rects[kept_n].x1 = (int)(obj_meta.info[i].bbox.x1 * (float)VPSS_CHN1_W / fw);
+                    rects[kept_n].y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
+                    rects[kept_n].x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
+                    rects[kept_n].y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
+                    rects[kept_n].score = obj_meta.info[i].bbox.score;
+                    rects[kept_n].class_id = obj_meta.info[i].classes;
+                    resolve_class_label(obj_meta.info[i].classes, obj_meta.info[i].name, rects[kept_n].label, sizeof(rects[kept_n].label));
+                    kept_n++;
                 }
-                osd_draw_boxes(rects, draw_n);
+                g_last_det_count = kept_n;
+                osd_draw_boxes(rects, kept_n);
                 if (g_mqtt_connected) {
                     int64_t since_pub = (int64_t)(t_ai1.tv_sec - last_det_pub.tv_sec) * 1000LL +
                                         (int64_t)(t_ai1.tv_nsec - last_det_pub.tv_nsec) / 1000000LL;
                     if (since_pub >= 66) {
                         last_det_pub = t_ai1;
                         char djson[1536];
+                        int pub_n = 0;
                         int pos = snprintf(djson, sizeof(djson), "{\"w\":%d,\"h\":%d,\"infer_ms\":%.1f,\"boxes\":[",
                                            VPSS_CHN1_W, VPSS_CHN1_H, infer_ms);
                         for (int i = 0; i < draw_n && pos < (int)sizeof(djson) - 128; i++) {
@@ -2509,14 +2624,18 @@ int main(int argc, char **argv) {
                             int y1 = (int)(obj_meta.info[i].bbox.y1 * (float)VPSS_CHN1_H / fh);
                             int x2 = (int)(obj_meta.info[i].bbox.x2 * (float)VPSS_CHN1_W / fw);
                             int y2 = (int)(obj_meta.info[i].bbox.y2 * (float)VPSS_CHN1_H / fh);
-                            const char *lbl = obj_meta.info[i].name[0] ? obj_meta.info[i].name : "obj";
+                            char raw_lbl[64];
+                            char esc_lbl[128];
+                            resolve_class_label(obj_meta.info[i].classes, obj_meta.info[i].name, raw_lbl, sizeof(raw_lbl));
+                            json_escape_str(raw_lbl, esc_lbl, sizeof(esc_lbl));
                             pos += snprintf(djson + pos, sizeof(djson) - (size_t)pos,
                                             "%s{\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d,\"score\":%.3f,\"cls\":%d,\"label\":\"%s\"}",
-                                            i > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, lbl);
+                                            pub_n > 0 ? "," : "", x1, y1, x2, y2, obj_meta.info[i].bbox.score, obj_meta.info[i].classes, esc_lbl);
+                            pub_n++;
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
-                            mqtt_publish_qos0("duos/detections", djson);
+                            if (MQTT_ENABLED) mqtt_publish_qos0(MQTT_TOPIC, djson);
                         }
                     }
                 }
@@ -2565,6 +2684,29 @@ int main(int argc, char **argv) {
 
 out:
     g_running = 0;
+    if (g_venc_graceful_stop) {
+        /* VENC-only release: never call cleanup_pipeline() or CVI_ISP_Exit/VI/SYS/VB
+         * teardown here so the SG2000 driver cannot hit the double-release hang. */
+        if (venc_feed_started) pthread_join(venc_feed_tid, NULL);
+        if (venc_started) pthread_join(venc_tid, NULL);
+        if (rtsp_started) pthread_join(rtsp_tid, NULL);
+        if (g_vpss_bound_venc) {
+            MMF_CHN_S vs = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 1 };
+            MMF_CHN_S vd = { .enModId = CVI_ID_VENC, .s32DevId = 0, .s32ChnId = 0 };
+            (void)CVI_SYS_UnBind(&vs, &vd);
+            g_vpss_bound_venc = 0;
+        }
+        if (g_venc_created) {
+            printf("[INFO] SIGUSR1: releasing VENC Chn 0 only (skipping VI/ISP/SYS teardown)...\n");
+            (void)CVI_VENC_StopRecvFrame(0);
+            (void)CVI_VENC_ResetChn(0);
+            (void)CVI_VENC_DestroyChn(0);
+            g_venc_created = 0;
+            printf("[OK] VENC Chn 0 released; exiting cleanly.\n");
+        }
+        unlink(DUOS_PID_FILE);
+        _exit(0);
+    }
     if (venc_feed_started) pthread_join(venc_feed_tid, NULL);
     if (venc_started) pthread_join(venc_tid, NULL);
     if (rtsp_started) pthread_join(rtsp_tid, NULL);
