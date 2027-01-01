@@ -1355,8 +1355,6 @@ static int init_vpss_and_bind(void) {
     grp_attr.enPixelFormat = ${viChnPixFmt};
     grp_attr.stFrameRate.s32SrcFrameRate = -1;
     grp_attr.stFrameRate.s32DstFrameRate = -1;
-    grp_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
-    grp_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
 
     s32Ret = CVI_VPSS_CreateGrp(0, &grp_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -1401,6 +1399,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn0 setup failed: 0x%x\\n", s32Ret);
@@ -1415,6 +1415,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = ${osdNode && vencNode ? 1 : 0};
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\\n", s32Ret);
@@ -1431,6 +1433,8 @@ ${
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
+    chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
+    chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn2 setup failed: 0x%x\\n", s32Ret);

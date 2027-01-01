@@ -134,7 +134,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": true
     },
     {
       "id": "VPSS_0",
@@ -176,14 +176,6 @@
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "HW_BIND"
-          },
-          {
-            "id": "chn2",
-            "label": "chn2",
-            "direction": "output",
-            "busType": "VPSS_CHN",
-            "transferHint": "DMA_PULL",
-            "when": "chn2Enabled"
           }
         ],
         "config": {
@@ -202,7 +194,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": true
+      "selected": false
     },
     {
       "id": "VENC_0",
@@ -370,8 +362,8 @@
     }
   ],
   "viewport": {
-    "x": -37.7,
-    "y": 125.13,
-    "zoom": 0.785
+    "x": 20.8,
+    "y": 104.78,
+    "zoom": 0.683
   }
 }

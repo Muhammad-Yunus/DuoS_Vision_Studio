@@ -1,6 +1,6 @@
 #!/bin/sh
 # Generated Milk-V Duo S (SG2000) Pinmux Setup Script
-# Project: camera-rtsp
+# Project: H.264 RTSP IP Camera
 set -eu
 
 command -v duo-pinmux >/dev/null 2>&1 || {
