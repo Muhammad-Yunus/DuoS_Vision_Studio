@@ -197,7 +197,11 @@ ${
   const nmsNode = sorted.find((n) => n.data.typeId === 'nms_postproc');
   const trackerNode = sorted.find((n) => n.data.typeId === 'object_tracker');
   const osdNode = sorted.find((n) => n.data.typeId === 'osd_overlay');
-  const vencNode = sorted.find((n) => n.data.typeId === 'venc_enc');
+  const vencNodes = sorted.filter((n) => n.data.typeId === 'venc_enc');
+  const vencNode0 = vencNodes.find((n) => n.data.instanceName === 'VENC_0');
+  const vencNode1 = vencNodes.find((n) => n.data.instanceName === 'VENC_1');
+  const vencNode2 = vencNodes.find((n) => n.data.instanceName === 'VENC_2');
+  const vencNode = vencNode0; // Backward compatibility
   const rtspNode = sorted.find((n) => n.data.typeId === 'rtsp_server');
   const ipcNode = sorted.find((n) => n.data.typeId === 'mailbox_ipc');
   const taskNode = sorted.find((n) => n.data.typeId === 'freertos_task');
@@ -461,6 +465,7 @@ ${
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <time.h>
@@ -537,6 +542,7 @@ ${
 #define REC_DIR             "${escapeCString(String(storageNode.data.config.recordDir ?? '/mnt/data/recordings'))}"
 #define REC_TRIGGER         "${escapeCString(String(storageNode.data.config.recordTrigger ?? 'ON_DETECTION'))}"
 #define REC_INTERVAL_SEC    ${Math.max(1, Number(storageNode.data.config.recordIntervalSec ?? 5))}
+#define REC_DURATION_SEC    ${Math.max(1, Math.min(3600, Number(storageNode.data.config.recordDurationSec ?? 30)))}
 #define REC_MAX_FILES       ${Math.max(1, Number(storageNode.data.config.maxFiles ?? 200))}`
     : '#define REC_ENABLED         0'
 }
@@ -828,7 +834,7 @@ static int init_vb_and_sys(void) {
 
     vb_cfg.astCommPool[1].u32BlkSize = COMMON_GetPicBufferSize(
         VPSS_CHN0_W, VPSS_CHN0_H, PIXEL_FORMAT_RGB_888_PLANAR, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
-    vb_cfg.astCommPool[1].u32BlkCnt = 4;
+    vb_cfg.astCommPool[1].u32BlkCnt = 6;
 
     vb_cfg.astCommPool[2].u32BlkSize = COMMON_GetPicBufferSize(
         VPSS_CHN1_W, VPSS_CHN1_H, PIXEL_FORMAT_NV21, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
@@ -1435,9 +1441,31 @@ ${
     chn_attr.u32Depth = 1;
     chn_attr.bMirror = ${vpssMirror ? 'CVI_TRUE' : 'CVI_FALSE'};
     chn_attr.bFlip = ${vpssFlip ? 'CVI_TRUE' : 'CVI_FALSE'};
-    if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS ||
-        (s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
-        fprintf(stderr, "[ERROR] VPSS Chn2 setup failed: 0x%x\\n", s32Ret);
+    if ((s32Ret = CVI_VPSS_SetChnAttr(0, 2, &chn_attr)) != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] VPSS Chn2 SetChnAttr failed: 0x%x\\n", s32Ret);
+        return -1;
+    }
+    {
+        VB_POOL_CONFIG_S vb_pool_cfg;
+        memset(&vb_pool_cfg, 0, sizeof(vb_pool_cfg));
+        vb_pool_cfg.u32BlkSize = COMMON_GetPicBufferSize(
+            VPSS_CHN2_W, VPSS_CHN2_H, chn_attr.enPixelFormat, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
+        vb_pool_cfg.u32BlkCnt = 6;
+        vb_pool_cfg.enRemapMode = VB_REMAP_MODE_CACHED;
+        VB_POOL vpss2_vb_pool = CVI_VB_CreatePool(&vb_pool_cfg);
+        if (vpss2_vb_pool == VB_INVALID_POOLID) {
+            fprintf(stderr, "[ERROR] CVI_VB_CreatePool for VPSS Chn2 failed\\n");
+            return -1;
+        }
+        if ((s32Ret = CVI_VPSS_AttachVbPool(0, 2, vpss2_vb_pool)) != CVI_SUCCESS) {
+            fprintf(stderr, "[ERROR] CVI_VPSS_AttachVbPool(0, 2, %d) failed: 0x%x\\n", (int)vpss2_vb_pool, s32Ret);
+            return -1;
+        }
+        printf("[OK] VPSS Chn 2 attached to dedicated VB pool %d (%u blocks x %u bytes)\\n",
+               (int)vpss2_vb_pool, vb_pool_cfg.u32BlkCnt, vb_pool_cfg.u32BlkSize);
+    }
+    if ((s32Ret = CVI_VPSS_EnableChn(0, 2)) != CVI_SUCCESS) {
+        fprintf(stderr, "[ERROR] VPSS Chn2 EnableChn failed: 0x%x\\n", s32Ret);
         return -1;
     }
     g_vpss_chn_enabled[2] = 1;
@@ -1451,6 +1479,70 @@ ${
     }
     g_vpss_started = 1;
     printf("[OK] VPSS Grp 0 started\\n");
+${
+  chn2Enabled && vencNode1
+    ? `
+    /* Setup VENC Chn 1 for JPEG snapshot encoding (VENC_1) — after VPSS started */
+    {
+        VENC_CHN_ATTR_S venc_chn_attr;
+        memset(&venc_chn_attr, 0, sizeof(venc_chn_attr));
+${vencNode1.data.config.codec === 'H.264' ? `        venc_chn_attr.stVencAttr.enType = PT_H264;
+        venc_chn_attr.stVencAttr.u32MaxPicWidth = VPSS_CHN2_W;
+        venc_chn_attr.stVencAttr.u32MaxPicHeight = VPSS_CHN2_H;
+        venc_chn_attr.stVencAttr.u32PicWidth = VPSS_CHN2_W;
+        venc_chn_attr.stVencAttr.u32PicHeight = VPSS_CHN2_H;
+        venc_chn_attr.stVencAttr.u32BufSize = (((CVI_U32)VPSS_CHN2_W * (CVI_U32)VPSS_CHN2_H * 3U / 4U) + 4095U) & ~4095U;
+        venc_chn_attr.stVencAttr.u32Profile = 0;
+        venc_chn_attr.stVencAttr.bByFrame = CVI_TRUE;
+        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+        venc_chn_attr.stRcAttr.stH264Cbr.u32Gop = ${Math.max(1, Math.min(300, Number(vencNode1.data.config.gop ?? 30)))};
+        venc_chn_attr.stRcAttr.stH264Cbr.u32StatTime = 2;
+        venc_chn_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 26)))};
+        venc_chn_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 26)))};
+        venc_chn_attr.stRcAttr.stH264Cbr.u32BitRate = ${Math.max(128, Math.min(16384, Number(vencNode1.data.config.bitrateKbps ?? 1024)))};
+        venc_chn_attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
+        venc_chn_attr.stGopAttr.stNormalP.s32IPQpDelta = 3;
+` : `        venc_chn_attr.stVencAttr.enType = ${vencNode1.data.config.codec === 'MJPEG' ? 'PT_MJPEG' : 'PT_JPEG'};
+        venc_chn_attr.stVencAttr.u32MaxPicWidth = VPSS_CHN2_W;
+        venc_chn_attr.stVencAttr.u32MaxPicHeight = VPSS_CHN2_H;
+        venc_chn_attr.stVencAttr.u32PicWidth = VPSS_CHN2_W;
+        venc_chn_attr.stVencAttr.u32PicHeight = VPSS_CHN2_H;
+        venc_chn_attr.stVencAttr.u32BufSize = (((CVI_U32)VPSS_CHN2_W * (CVI_U32)VPSS_CHN2_H * 2U) + 4095U) & ~4095U;
+        venc_chn_attr.stVencAttr.u32Profile = 0;
+        venc_chn_attr.stVencAttr.bByFrame = CVI_TRUE;
+        venc_chn_attr.stVencAttr.stAttrJpege.bSupportDCF = CVI_FALSE;
+        venc_chn_attr.stVencAttr.stAttrJpege.stMPFCfg.u8LargeThumbNailNum = 0;
+        venc_chn_attr.stVencAttr.stAttrJpege.enReceiveMode = VENC_PIC_RECEIVE_SINGLE;
+        ${vencNode1.data.config.codec === 'MJPEG' ? `        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGFIXQP;
+        venc_chn_attr.stRcAttr.stMjpegFixQp.u32Qfactor = ${vencNode1.data.config.jpegQuality ?? 80};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.u32SrcFrameRate = ${vencNode1.data.config.fps ?? 30};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.fr32DstFrameRate = ${vencNode1.data.config.fps ?? 30};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.bVariFpsEn = CVI_FALSE;` : `        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
+        venc_chn_attr.stRcAttr.stMjpegCbr.u32StatTime = 2;
+        venc_chn_attr.stRcAttr.stMjpegCbr.u32SrcFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
+        venc_chn_attr.stRcAttr.stMjpegCbr.fr32DstFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
+        venc_chn_attr.stRcAttr.stMjpegCbr.u32BitRate = ${Math.max(128, Math.min(16384, Number(vencNode1.data.config.bitrateKbps ?? 1024)))};`}
+`}
+        if ((s32Ret = CVI_VENC_CreateChn(1, &venc_chn_attr)) != CVI_SUCCESS) {
+            fprintf(stderr, "[WARN] CVI_VENC_CreateChn(1) failed: 0x%x (Recorder disabled)\\n", s32Ret);
+        } else {
+${vencNode1.data.config.codec !== 'H.264' && vencNode1.data.config.codec !== 'MJPEG' ? `            VENC_JPEG_PARAM_S jpg_param;
+            memset(&jpg_param, 0, sizeof(jpg_param));
+            jpg_param.u32Qfactor = ${vencNode1.data.config.jpegQuality ?? 80};
+            if ((s32Ret = CVI_VENC_SetJpegParam(1, &jpg_param)) != CVI_SUCCESS) {
+                fprintf(stderr, "[WARN] CVI_VENC_SetJpegParam(1) failed: 0x%x\\n", s32Ret);
+            }` : ''}
+
+            VENC_RECV_PIC_PARAM_S jpg_recv = { .s32RecvPicNum = -1 };
+            if ((s32Ret = CVI_VENC_StartRecvFrame(1, &jpg_recv)) != CVI_SUCCESS) {
+                fprintf(stderr, "[WARN] CVI_VENC_StartRecvFrame(1) failed: 0x%x\\n", s32Ret);
+            } else {
+                printf("[OK] VENC Chn 1 (${vencNode1.data.config.codec}) started in non-bind manual mode (VPSS Chn2 -> SendFrame -> GetStream)\\n");
+            }
+        }
+    }`
+    : ''
+}
 
     MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S dst_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
@@ -2208,6 +2300,773 @@ ${
     : ''
 }
 
+${
+  storageNode
+    ? `/* ── Recording Thread: Captures frames from VENC output (no fallback) ── */
+/* MP4_MUXER_BEGIN */
+/* Pure-C MP4 (ISO BMFF) muxer for H.264 Annex-B or raw NAL packs (no external deps) */
+typedef struct {
+    FILE *fp;
+    char path[256];
+    int width;
+    int height;
+    uint32_t timescale;
+    uint32_t nominal_fps;
+    uint8_t sps[128];
+    uint8_t pps[128];
+    uint32_t sps_len;
+    uint32_t pps_len;
+    uint32_t *chunk_offsets;
+    uint32_t *sample_sizes;
+    uint64_t *sample_ts_us;
+    uint32_t sample_count;
+    uint32_t sample_cap;
+    uint32_t *stss_list;
+    uint32_t stss_count;
+    uint32_t stss_cap;
+    uint8_t *au_buf;
+    size_t au_len;
+    size_t au_cap;
+    uint8_t *scratch;
+    size_t scratch_cap;
+    long mdat_hdr_pos;
+    int failed;
+} mp4_writer_t;
+
+typedef void (*mp4_nal_cb)(const uint8_t *nal, size_t nlen, void *ctx);
+
+static void mp4_wr_u8(FILE *fp, uint32_t v) { fputc((int)(v & 0xFF), fp); }
+static void mp4_wr_u16(FILE *fp, uint32_t v) { mp4_wr_u8(fp, v >> 8); mp4_wr_u8(fp, v); }
+static void mp4_wr_u32(FILE *fp, uint32_t v) { mp4_wr_u8(fp, v >> 24); mp4_wr_u8(fp, v >> 16); mp4_wr_u8(fp, v >> 8); mp4_wr_u8(fp, v); }
+static void mp4_wr_be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+
+static long mp4_box_begin(FILE *fp, const char *type) {
+    long pos = ftell(fp);
+    mp4_wr_u32(fp, 0);
+    fwrite(type, 1, 4, fp);
+    return pos;
+}
+
+static void mp4_box_end(FILE *fp, long pos) {
+    long end = ftell(fp);
+    if (end < pos) return;
+    fseek(fp, pos, SEEK_SET);
+    mp4_wr_u32(fp, (uint32_t)(end - pos));
+    fseek(fp, end, SEEK_SET);
+}
+
+static void mp4_release_bufs(mp4_writer_t *w) {
+    free(w->chunk_offsets); w->chunk_offsets = NULL;
+    free(w->sample_sizes); w->sample_sizes = NULL;
+    free(w->sample_ts_us); w->sample_ts_us = NULL;
+    free(w->stss_list); w->stss_list = NULL;
+    free(w->au_buf); w->au_buf = NULL;
+    free(w->scratch); w->scratch = NULL;
+    w->sample_cap = w->stss_cap = 0;
+    w->au_cap = w->scratch_cap = w->au_len = 0;
+}
+
+static void mp4_abort(mp4_writer_t *w) {
+    if (w->fp) { fclose(w->fp); w->fp = NULL; }
+    if (w->path[0]) remove(w->path);
+    mp4_release_bufs(w);
+}
+
+static int mp4_open(mp4_writer_t *w, const char *path, int width, int height, uint32_t timescale, uint32_t nominal_fps) {
+    memset(w, 0, sizeof(*w));
+    snprintf(w->path, sizeof(w->path), "%s", path);
+    w->width = width;
+    w->height = height;
+    w->timescale = timescale ? timescale : 90000U;
+    w->nominal_fps = nominal_fps ? nominal_fps : 26U;
+    w->scratch_cap = 4U * 1024U * 1024U;
+    w->scratch = (uint8_t *)malloc(w->scratch_cap);
+    w->au_cap = 256U * 1024U;
+    w->au_buf = (uint8_t *)malloc(w->au_cap);
+    w->sample_cap = 1024U;
+    w->chunk_offsets = (uint32_t *)malloc(w->sample_cap * sizeof(uint32_t));
+    w->sample_sizes = (uint32_t *)malloc(w->sample_cap * sizeof(uint32_t));
+    w->sample_ts_us = (uint64_t *)malloc(w->sample_cap * sizeof(uint64_t));
+    w->stss_cap = 64U;
+    w->stss_list = (uint32_t *)malloc(w->stss_cap * sizeof(uint32_t));
+    if (!w->scratch || !w->au_buf || !w->chunk_offsets || !w->sample_sizes || !w->sample_ts_us || !w->stss_list) {
+        mp4_release_bufs(w);
+        return 0;
+    }
+    w->fp = fopen(path, "w+b");
+    if (!w->fp) {
+        mp4_release_bufs(w);
+        return 0;
+    }
+    long ftyp = mp4_box_begin(w->fp, "ftyp");
+    fwrite("isom", 1, 4, w->fp);
+    mp4_wr_u32(w->fp, 0x200);
+    fwrite("isomiso2avc1mp41", 1, 16, w->fp);
+    mp4_box_end(w->fp, ftyp);
+    w->mdat_hdr_pos = ftell(w->fp);
+    mp4_wr_u32(w->fp, 0);
+    fwrite("mdat", 1, 4, w->fp);
+    return 1;
+}
+
+static void mp4_walk_nalus(mp4_writer_t *w, const uint8_t **ptrs, const size_t *lens, int count, mp4_nal_cb cb, void *ctx) {
+    if (!w || !w->scratch || !cb || count <= 0) return;
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        if (ptrs[i] && lens[i] > 0) {
+            if (lens[i] > w->scratch_cap - total) return;
+            memcpy(w->scratch + total, ptrs[i], lens[i]);
+            total += lens[i];
+        }
+    }
+    if (total == 0) return;
+
+    int has_start_code = 0;
+    for (size_t i = 0; i + 2 < total; i++) {
+        if (w->scratch[i] == 0 && w->scratch[i + 1] == 0 && w->scratch[i + 2] == 1) {
+            has_start_code = 1;
+            break;
+        }
+    }
+
+    if (!has_start_code) {
+        for (int i = 0; i < count; i++) {
+            if (ptrs[i] && lens[i] > 0) cb(ptrs[i], lens[i], ctx);
+        }
+        return;
+    }
+
+    size_t pos = 0;
+    size_t nal_start = (size_t)-1;
+    while (pos + 2 < total) {
+        if (w->scratch[pos] == 0 && w->scratch[pos + 1] == 0 && w->scratch[pos + 2] == 1) {
+            size_t sc_pos = pos;
+            if (nal_start != (size_t)-1) {
+                size_t end = sc_pos;
+                while (end > nal_start && w->scratch[end - 1] == 0) end--;
+                if (end > nal_start) cb(w->scratch + nal_start, end - nal_start, ctx);
+            }
+            size_t next = sc_pos + 3;
+            while (next < total && w->scratch[next] == 0) next++;
+            nal_start = next;
+            pos = next;
+        } else {
+            pos++;
+        }
+    }
+    if (nal_start != (size_t)-1 && nal_start < total) {
+        size_t end = total;
+        while (end > nal_start && w->scratch[end - 1] == 0) end--;
+        if (end > nal_start) cb(w->scratch + nal_start, end - nal_start, ctx);
+    }
+}
+
+static void mp4_cb_save_param(const uint8_t *nal, size_t nlen, void *ctx) {
+    mp4_writer_t *w = (mp4_writer_t *)ctx;
+    if (!nal || nlen == 0) return;
+    uint32_t type = nal[0] & 0x1F;
+    if (type == 7 && nlen <= sizeof(w->sps)) {
+        memcpy(w->sps, nal, nlen);
+        w->sps_len = (uint32_t)nlen;
+    } else if (type == 8 && nlen <= sizeof(w->pps)) {
+        memcpy(w->pps, nal, nlen);
+        w->pps_len = (uint32_t)nlen;
+    }
+}
+
+static void mp4_extract_sps_pps(mp4_writer_t *w, const uint8_t **ptrs, const size_t *lens, int count) {
+    mp4_walk_nalus(w, ptrs, lens, count, mp4_cb_save_param, w);
+}
+
+static void mp4_cb_find_idr(const uint8_t *nal, size_t nlen, void *ctx) {
+    int *found = (int *)ctx;
+    if (*found || !nal || nlen == 0) return;
+    if ((nal[0] & 0x1F) == 5) *found = 1;
+}
+
+static int mp4_ptrs_have_idr(mp4_writer_t *w, const uint8_t **ptrs, const size_t *lens, int count) {
+    int found = 0;
+    mp4_walk_nalus(w, ptrs, lens, count, mp4_cb_find_idr, &found);
+    return found;
+}
+
+typedef struct { mp4_writer_t *w; int is_key; int has_vcl; } mp4_au_ctx;
+
+static void mp4_cb_collect_au(const uint8_t *nal, size_t nlen, void *ctx) {
+    mp4_au_ctx *c = (mp4_au_ctx *)ctx;
+    mp4_writer_t *w = c->w;
+    if (w->failed || !nal || nlen == 0) return;
+    uint32_t type = nal[0] & 0x1F;
+    if (type != 1 && type != 5 && type != 6) return;
+    if (w->au_len + 4 + nlen > w->au_cap) {
+        size_t new_cap = w->au_cap ? w->au_cap : 262144U;
+        while (new_cap < w->au_len + 4 + nlen) new_cap *= 2U;
+        uint8_t *nb = (uint8_t *)realloc(w->au_buf, new_cap);
+        if (!nb) { w->failed = 1; return; }
+        w->au_buf = nb;
+        w->au_cap = new_cap;
+    }
+    mp4_wr_be32(w->au_buf + w->au_len, (uint32_t)nlen);
+    memcpy(w->au_buf + w->au_len + 4, nal, nlen);
+    w->au_len += 4 + nlen;
+    if (type == 5) c->is_key = 1;
+    if (type == 1 || type == 5) c->has_vcl = 1;
+}
+
+static int mp4_grow_samples(mp4_writer_t *w) {
+    if (w->sample_count < w->sample_cap) return 1;
+    uint32_t new_cap = w->sample_cap ? w->sample_cap * 2U : 1024U;
+    uint32_t *no = (uint32_t *)realloc(w->chunk_offsets, new_cap * sizeof(uint32_t));
+    uint32_t *ns = (uint32_t *)realloc(w->sample_sizes, new_cap * sizeof(uint32_t));
+    uint64_t *nt = (uint64_t *)realloc(w->sample_ts_us, new_cap * sizeof(uint64_t));
+    if (no) w->chunk_offsets = no;
+    if (ns) w->sample_sizes = ns;
+    if (nt) w->sample_ts_us = nt;
+    if (!no || !ns || !nt) { w->failed = 1; return 0; }
+    w->sample_cap = new_cap;
+    return 1;
+}
+
+static int mp4_write_access_unit(mp4_writer_t *w, const uint8_t **ptrs, const size_t *lens, int count, uint64_t ts_us) {
+    if (w->failed || !w->fp) return 0;
+    mp4_au_ctx au;
+    au.w = w; au.is_key = 0; au.has_vcl = 0;
+    w->au_len = 0;
+    mp4_walk_nalus(w, ptrs, lens, count, mp4_cb_collect_au, &au);
+    if (w->failed || !au.has_vcl || w->au_len == 0) { w->au_len = 0; return 0; }
+    if (!mp4_grow_samples(w)) { w->au_len = 0; return 0; }
+    if (au.is_key && w->stss_count >= w->stss_cap) {
+        uint32_t ncap = w->stss_cap ? w->stss_cap * 2U : 64U;
+        uint32_t *nl = (uint32_t *)realloc(w->stss_list, ncap * sizeof(uint32_t));
+        if (!nl) { w->failed = 1; w->au_len = 0; return 0; }
+        w->stss_list = nl;
+        w->stss_cap = ncap;
+    }
+    long fpos = ftell(w->fp);
+    if (fpos < 0 || (uint64_t)fpos + (uint64_t)w->au_len >= 0xFFF00000ULL) { w->failed = 1; w->au_len = 0; return 0; }
+    size_t to_write = w->au_len;
+    size_t written = fwrite(w->au_buf, 1, to_write, w->fp);
+    w->au_len = 0;
+    if (written != to_write) { w->failed = 1; return 0; }
+    w->chunk_offsets[w->sample_count] = (uint32_t)fpos;
+    w->sample_sizes[w->sample_count] = (uint32_t)to_write;
+    w->sample_ts_us[w->sample_count] = ts_us;
+    w->sample_count++;
+    if (au.is_key) w->stss_list[w->stss_count++] = w->sample_count;
+    return 1;
+}
+
+static void mp4_write_matrix(FILE *fp) {
+    mp4_wr_u32(fp, 0x00010000U); mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0x00010000U); mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0x40000000U);
+}
+
+static uint32_t mp4_delta_at(mp4_writer_t *w, uint32_t k) {
+    uint32_t n = w->sample_count;
+    uint64_t dus = 0;
+    if (n == 0) return w->timescale / w->nominal_fps;
+    if (k + 1U < n && w->sample_ts_us[k + 1U] > w->sample_ts_us[k]) {
+        dus = w->sample_ts_us[k + 1U] - w->sample_ts_us[k];
+    } else if (n >= 2U && w->sample_ts_us[n - 1U] > w->sample_ts_us[0]) {
+        dus = (w->sample_ts_us[n - 1U] - w->sample_ts_us[0]) / (uint64_t)(n - 1U);
+    }
+    if (dus == 0) dus = 1000000ULL / (uint64_t)w->nominal_fps;
+    uint32_t d = (uint32_t)((dus * (uint64_t)w->timescale) / 1000000ULL);
+    return d ? d : 1U;
+}
+
+static int mp4_finalize(mp4_writer_t *w) {
+    if (!w->fp) { mp4_release_bufs(w); return 0; }
+    if (w->sample_count == 0 || w->sps_len < 4 || w->pps_len == 0) {
+        mp4_abort(w);
+        return 0;
+    }
+    fflush(w->fp);
+    long mdat_end = ftell(w->fp);
+    fseek(w->fp, w->mdat_hdr_pos, SEEK_SET);
+    mp4_wr_u32(w->fp, (uint32_t)(mdat_end - w->mdat_hdr_pos));
+    fseek(w->fp, mdat_end, SEEK_SET);
+
+    uint64_t span_us = (w->sample_ts_us[w->sample_count - 1U] >= w->sample_ts_us[0])
+        ? (w->sample_ts_us[w->sample_count - 1U] - w->sample_ts_us[0]) : 0ULL;
+    uint64_t total_us = span_us;
+    if (w->sample_count >= 2U) total_us += span_us / (uint64_t)(w->sample_count - 1U);
+    else total_us += 1000000ULL / (uint64_t)w->nominal_fps;
+    uint32_t duration_units = (uint32_t)((total_us * (uint64_t)w->timescale) / 1000000ULL);
+    if (duration_units == 0) duration_units = 1;
+
+    FILE *fp = w->fp;
+    long moov = mp4_box_begin(fp, "moov");
+
+    long mvhd = mp4_box_begin(fp, "mvhd");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, w->timescale);
+    mp4_wr_u32(fp, duration_units);
+    mp4_wr_u32(fp, 0x00010000U);
+    mp4_wr_u16(fp, 0x0100U);
+    mp4_wr_u16(fp, 0);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0);
+    mp4_write_matrix(fp);
+    for (int i = 0; i < 6; i++) mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 2);
+    mp4_box_end(fp, mvhd);
+
+    long trak = mp4_box_begin(fp, "trak");
+    long tkhd = mp4_box_begin(fp, "tkhd");
+    mp4_wr_u32(fp, 0x00000003U);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 1);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, duration_units);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0);
+    mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0);
+    mp4_write_matrix(fp);
+    mp4_wr_u32(fp, ((uint32_t)w->width) << 16);
+    mp4_wr_u32(fp, ((uint32_t)w->height) << 16);
+    mp4_box_end(fp, tkhd);
+
+    long mdia = mp4_box_begin(fp, "mdia");
+    long mdhd = mp4_box_begin(fp, "mdhd");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, w->timescale);
+    mp4_wr_u32(fp, duration_units);
+    mp4_wr_u16(fp, 0x55C4U);
+    mp4_wr_u16(fp, 0);
+    mp4_box_end(fp, mdhd);
+
+    long hdlr = mp4_box_begin(fp, "hdlr");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    fwrite("vide", 1, 4, fp);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0);
+    fwrite("VideoHandler", 1, sizeof("VideoHandler"), fp);
+    mp4_box_end(fp, hdlr);
+
+    long minf = mp4_box_begin(fp, "minf");
+    long vmhd = mp4_box_begin(fp, "vmhd");
+    mp4_wr_u32(fp, 0x00000001U);
+    mp4_wr_u16(fp, 0);
+    mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0);
+    mp4_box_end(fp, vmhd);
+
+    long dinf = mp4_box_begin(fp, "dinf");
+    long dref = mp4_box_begin(fp, "dref");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 1);
+    long urlb = mp4_box_begin(fp, "url ");
+    mp4_wr_u32(fp, 0x00000001U);
+    mp4_box_end(fp, urlb);
+    mp4_box_end(fp, dref);
+    mp4_box_end(fp, dinf);
+
+    long stbl = mp4_box_begin(fp, "stbl");
+    long stsd = mp4_box_begin(fp, "stsd");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 1);
+    long avc1 = mp4_box_begin(fp, "avc1");
+    for (int i = 0; i < 6; i++) mp4_wr_u8(fp, 0);
+    mp4_wr_u16(fp, 1);
+    mp4_wr_u16(fp, 0); mp4_wr_u16(fp, 0);
+    mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0); mp4_wr_u32(fp, 0);
+    mp4_wr_u16(fp, (uint32_t)(w->width & 0xFFFF));
+    mp4_wr_u16(fp, (uint32_t)(w->height & 0xFFFF));
+    mp4_wr_u32(fp, 0x00480000U);
+    mp4_wr_u32(fp, 0x00480000U);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u16(fp, 1);
+    for (int i = 0; i < 32; i++) mp4_wr_u8(fp, 0);
+    mp4_wr_u16(fp, 0x0018U);
+    mp4_wr_u16(fp, 0xFFFFU);
+    long avcc = mp4_box_begin(fp, "avcC");
+    mp4_wr_u8(fp, 1);
+    mp4_wr_u8(fp, w->sps[1]);
+    mp4_wr_u8(fp, w->sps[2]);
+    mp4_wr_u8(fp, w->sps[3]);
+    mp4_wr_u8(fp, 0xFF);
+    mp4_wr_u8(fp, 0xE1);
+    mp4_wr_u16(fp, w->sps_len);
+    fwrite(w->sps, 1, w->sps_len, fp);
+    mp4_wr_u8(fp, 1);
+    mp4_wr_u16(fp, w->pps_len);
+    fwrite(w->pps, 1, w->pps_len, fp);
+    mp4_box_end(fp, avcc);
+    mp4_box_end(fp, avc1);
+    mp4_box_end(fp, stsd);
+
+    long stts = mp4_box_begin(fp, "stts");
+    mp4_wr_u32(fp, 0);
+    long stts_cnt_pos = ftell(fp);
+    mp4_wr_u32(fp, 0);
+    uint32_t run_entries = 0;
+    for (uint32_t i = 0; i < w->sample_count;) {
+        uint32_t d = mp4_delta_at(w, i);
+        uint32_t run = 1;
+        while (i + run < w->sample_count && mp4_delta_at(w, i + run) == d) run++;
+        mp4_wr_u32(fp, run);
+        mp4_wr_u32(fp, d);
+        run_entries++;
+        i += run;
+    }
+    long stts_end = ftell(fp);
+    fseek(fp, stts_cnt_pos, SEEK_SET);
+    mp4_wr_u32(fp, run_entries);
+    fseek(fp, stts_end, SEEK_SET);
+    mp4_box_end(fp, stts);
+
+    long stsc = mp4_box_begin(fp, "stsc");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 1);
+    mp4_wr_u32(fp, 1);
+    mp4_wr_u32(fp, 1);
+    mp4_wr_u32(fp, 1);
+    mp4_box_end(fp, stsc);
+
+    long stsz = mp4_box_begin(fp, "stsz");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, w->sample_count);
+    for (uint32_t i = 0; i < w->sample_count; i++) mp4_wr_u32(fp, w->sample_sizes[i]);
+    mp4_box_end(fp, stsz);
+
+    long stco = mp4_box_begin(fp, "stco");
+    mp4_wr_u32(fp, 0);
+    mp4_wr_u32(fp, w->sample_count);
+    for (uint32_t i = 0; i < w->sample_count; i++) mp4_wr_u32(fp, w->chunk_offsets[i]);
+    mp4_box_end(fp, stco);
+
+    long stss = mp4_box_begin(fp, "stss");
+    mp4_wr_u32(fp, 0);
+    if (w->stss_count > 0) {
+        mp4_wr_u32(fp, w->stss_count);
+        for (uint32_t i = 0; i < w->stss_count; i++) mp4_wr_u32(fp, w->stss_list[i]);
+    } else {
+        mp4_wr_u32(fp, 1);
+        mp4_wr_u32(fp, 1);
+    }
+    mp4_box_end(fp, stss);
+
+    mp4_box_end(fp, stbl);
+    mp4_box_end(fp, minf);
+    mp4_box_end(fp, mdia);
+    mp4_box_end(fp, trak);
+    mp4_box_end(fp, moov);
+
+    fflush(fp);
+    fclose(fp);
+    w->fp = NULL;
+    mp4_release_bufs(w);
+    return 1;
+}
+/* MP4_MUXER_END */
+
+static void *recording_thread(void *arg) {
+    (void)arg;
+    printf("[INFO] Recording thread started (mode=%s, trigger=%s, dir=%s)\\n",
+           REC_MODE, REC_TRIGGER, REC_DIR);
+    printf("[INFO] VENC_1 codec=%s, duration=%d s, interval=%d s, max_files=%u\\n",
+           "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}",
+           REC_DURATION_SEC, REC_INTERVAL_SEC, REC_MAX_FILES);
+
+    int recording_mode = -1; /* 0=SNAPSHOT (.jpg), 2=VIDEO (.mp4 H.264 single clip) */
+    int venc_channel = 1;
+    const int venc1_is_jpeg = ${(vencNode1 && (vencNode1.data.config.codec === 'MJPEG' || vencNode1.data.config.codec === 'JPEG')) ? '1' : '0'};
+    const int venc1_is_h264 = ${(vencNode1 && vencNode1.data.config.codec === 'H.264') ? '1' : '0'};
+    if (strcmp(REC_MODE, "SNAPSHOT") == 0 && venc1_is_jpeg) {
+        recording_mode = 0;
+    } else if (strcmp(REC_MODE, "VIDEO") == 0 && venc1_is_h264) {
+        recording_mode = 2;
+    }
+
+    if (recording_mode == -1) {
+        if (strcmp(REC_MODE, "VIDEO") == 0) {
+            fprintf(stderr, "[ERROR] VIDEO (.mp4) requires VENC_1 with Codec = H.264 (current VENC_1 codec: %s). Set VENC_1 Codec to H.264, then Regenerate, Build firmware, Flash.\\n",
+                    "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
+        } else if (strcmp(REC_MODE, "SNAPSHOT") == 0) {
+            fprintf(stderr, "[ERROR] SNAPSHOT (.jpg) requires VENC_1 with Codec = MJPEG (current VENC_1 codec: %s). Set VENC_1 Codec to MJPEG, then Regenerate, Build firmware, Flash.\\n",
+                    "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
+        } else {
+            fprintf(stderr, "[ERROR] Unsupported REC_MODE '%s' (supported: SNAPSHOT, VIDEO). Set Recorder Mode to SNAPSHOT or VIDEO, then Regenerate, Build firmware, Flash.\\n", REC_MODE);
+        }
+        fflush(stderr);
+        return NULL;
+    }
+
+    mkdir(REC_DIR, 0755);
+
+    uint32_t file_counter = 0;
+    time_t last_trigger_time = 0;
+    uint32_t frame_count = 0;
+    int warmup_done = 0;
+    uint32_t warmup_count = 0;
+    time_t last_gf_log = 0;
+    time_t last_sf_log = 0;
+    time_t last_gs_log = 0;
+
+    mp4_writer_t mp4w;
+    memset(&mp4w, 0, sizeof(mp4w));
+    int mp4_opened = 0;
+    int mp4_started = 0;
+    uint64_t mp4_start_us = 0;
+    char mp4_path[256] = {0};
+    const uint8_t *pack_ptrs[128];
+    size_t pack_lens[128];
+
+    while (g_running) {
+        time_t now = time(NULL);
+
+        /* 1. Decide whether this frame should be encoded & saved (MP4 VIDEO is continuous) */
+        int should_capture = 1;
+        if (recording_mode == 0 && warmup_done) {
+            should_capture = 0;
+            if (strcmp(REC_TRIGGER, "CONTINUOUS") == 0) {
+                should_capture = 1;
+            } else if (strcmp(REC_TRIGGER, "INTERVAL") == 0) {
+                if (now - last_trigger_time >= REC_INTERVAL_SEC) {
+                    should_capture = 1;
+                    last_trigger_time = now;
+                }
+            } else if (strcmp(REC_TRIGGER, "ON_DETECTION") == 0) {
+                should_capture = 1;
+            }
+        }
+
+        if (!should_capture) {
+            VIDEO_FRAME_INFO_S drain_frame;
+            memset(&drain_frame, 0, sizeof(drain_frame));
+            if (CVI_VPSS_GetChnFrame(0, 2, &drain_frame, 0) == CVI_SUCCESS) {
+                CVI_VPSS_ReleaseChnFrame(0, 2, &drain_frame);
+            }
+            usleep(50000);
+            continue;
+        }
+
+        /* 2. Pull fresh NV21 frame from VPSS Chn 2 (non-bind manual pipeline) */
+        VIDEO_FRAME_INFO_S vpss_frame;
+        memset(&vpss_frame, 0, sizeof(vpss_frame));
+        CVI_S32 fret = CVI_VPSS_GetChnFrame(0, 2, &vpss_frame, 500);
+        if (fret != CVI_SUCCESS) {
+            if (now != last_gf_log) {
+                last_gf_log = now;
+                fprintf(stderr, "[REC] CVI_VPSS_GetChnFrame(0,2) failed: ret=0x%x\\n", fret);
+            }
+            usleep(20000);
+            continue;
+        }
+
+        /* 3. Submit frame to VENC Chn 1 (non-bind reads directly from frame phys addr) */
+        CVI_S32 sret = CVI_VENC_SendFrame(venc_channel, &vpss_frame, 1000);
+        if (sret != CVI_SUCCESS) {
+            CVI_VPSS_ReleaseChnFrame(0, 2, &vpss_frame);
+            if (now != last_sf_log) {
+                last_sf_log = now;
+                fprintf(stderr, "[REC] CVI_VENC_SendFrame(%d) failed: ret=0x%x fmt=%d %ux%u stride=%u phy=0x%llx\\n",
+                        venc_channel, sret,
+                        (int)vpss_frame.stVFrame.enPixelFormat,
+                        vpss_frame.stVFrame.u32Width, vpss_frame.stVFrame.u32Height,
+                        vpss_frame.stVFrame.u32Stride[0],
+                        (unsigned long long)vpss_frame.stVFrame.u64PhyAddr[0]);
+            }
+            usleep(50000);
+            continue;
+        }
+
+        /* 4. Poll GetStream until encoded. Hold vpss_frame until encode is done, release exactly once. */
+        VENC_STREAM_S enc_stream;
+        memset(&enc_stream, 0, sizeof(enc_stream));
+        int got = 0;
+
+        if (recording_mode == 2) {
+            for (int qi = 0; qi < 200 && g_running; qi++) {
+                VENC_CHN_STATUS_S stStat;
+                memset(&stStat, 0, sizeof(stStat));
+                CVI_S32 qret = CVI_VENC_QueryStatus(venc_channel, &stStat);
+                if (qret == CVI_SUCCESS && stStat.u32CurPacks > 0) {
+                    enc_stream.pstPack = (VENC_PACK_S *)calloc(stStat.u32CurPacks, sizeof(VENC_PACK_S));
+                    if (enc_stream.pstPack) {
+                        enc_stream.u32PackCount = stStat.u32CurPacks;
+                        if (CVI_VENC_GetStream(venc_channel, &enc_stream, 200) == CVI_SUCCESS) {
+                            got = 1;
+                        }
+                    }
+                    break;
+                }
+                usleep(5000);
+            }
+            if (!got && now != last_gs_log) {
+                last_gs_log = now;
+                fprintf(stderr, "[REC] H.264 GetStream(%d) timed out after SendFrame\\n", venc_channel);
+            }
+        } else {
+            enc_stream.pstPack = (VENC_PACK_S *)calloc(1, sizeof(VENC_PACK_S));
+            if (enc_stream.pstPack) {
+                CVI_S32 gret = -1;
+                for (int wait_i = 0; wait_i < 200 && g_running; wait_i++) {
+                    enc_stream.u32PackCount = 1;
+                    gret = CVI_VENC_GetStream(venc_channel, &enc_stream, 0);
+                    if (gret == CVI_SUCCESS) {
+                        got = 1;
+                        break;
+                    }
+                    usleep(5000);
+                }
+                if (!got && now != last_gs_log) {
+                    last_gs_log = now;
+                    fprintf(stderr, "[REC] VENC GetStream(%d) timed out after SendFrame (last ret=0x%x)\\n", venc_channel, gret);
+                }
+            }
+        }
+
+        if (!got) {
+            if (enc_stream.pstPack) free(enc_stream.pstPack);
+            CVI_VPSS_ReleaseChnFrame(0, 2, &vpss_frame);
+            usleep(10000);
+            continue;
+        }
+
+        uint32_t pc = enc_stream.u32PackCount < 128 ? enc_stream.u32PackCount : 128;
+        for (uint32_t k = 0; k < pc; k++) {
+            if (enc_stream.pstPack[k].u32Len > enc_stream.pstPack[k].u32Offset) {
+                pack_ptrs[k] = enc_stream.pstPack[k].pu8Addr + enc_stream.pstPack[k].u32Offset;
+                pack_lens[k] = (size_t)(enc_stream.pstPack[k].u32Len - enc_stream.pstPack[k].u32Offset);
+            } else {
+                pack_ptrs[k] = NULL;
+                pack_lens[k] = 0;
+            }
+        }
+
+        if (!warmup_done) {
+            if (recording_mode == 2) {
+                if (!mp4_opened) {
+                    time_t wts = time(NULL);
+                    struct tm *wtm = localtime(&wts);
+                    snprintf(mp4_path, sizeof(mp4_path), "%s/vid_%04d%02d%02d_%02d%02d%02d.mp4",
+                             REC_DIR, wtm->tm_year + 1900, wtm->tm_mon + 1, wtm->tm_mday,
+                             wtm->tm_hour, wtm->tm_min, wtm->tm_sec);
+                    if (mp4_open(&mp4w, mp4_path, VPSS_CHN2_W, VPSS_CHN2_H, 90000, ${Math.max(1, Math.min(120, Number(vencNode1 && vencNode1.data.config.fps ? vencNode1.data.config.fps : 26)))})) {
+                        mp4_opened = 1;
+                        fprintf(stderr, "[REC] Opened MP4 video target: %s\\n", mp4_path);
+                    } else {
+                        fprintf(stderr, "[ERROR] Failed to open MP4 file: %s\\n", mp4_path);
+                        mp4_opened = -1;
+                    }
+                    fflush(stderr);
+                }
+                if (mp4_opened == 1) {
+                    mp4_extract_sps_pps(&mp4w, pack_ptrs, pack_lens, (int)pc);
+                }
+            }
+            CVI_VENC_ReleaseStream(venc_channel, &enc_stream);
+            free(enc_stream.pstPack);
+            CVI_VPSS_ReleaseChnFrame(0, 2, &vpss_frame);
+            warmup_count++;
+            if (warmup_count >= 10) {
+                warmup_done = 1;
+                fprintf(stderr, "[REC] Warmup done (%u encoded frames discarded), starting capture\\n", warmup_count);
+            }
+            continue;
+        }
+
+        if (recording_mode == 0) {
+            char filename[256];
+            time_t now_ts = time(NULL);
+            struct tm *tm_info = localtime(&now_ts);
+            snprintf(filename, sizeof(filename), "%s/snap_%04d%02d%02d_%02d%02d%02d_%03u.jpg",
+                     REC_DIR,
+                     tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday,
+                     tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec,
+                     file_counter++);
+
+            FILE *fp = fopen(filename, "wb");
+            if (fp) {
+                size_t total_jpg = 0;
+                for (uint32_t i = 0; i < enc_stream.u32PackCount; i++) {
+                    if (enc_stream.pstPack[i].u32Len > enc_stream.pstPack[i].u32Offset) {
+                        const uint8_t *p = enc_stream.pstPack[i].pu8Addr + enc_stream.pstPack[i].u32Offset;
+                        size_t l = enc_stream.pstPack[i].u32Len - enc_stream.pstPack[i].u32Offset;
+                        fwrite(p, 1, l, fp);
+                        total_jpg += l;
+                    }
+                }
+                fclose(fp);
+                frame_count++;
+                printf("[REC] Saved JPEG snapshot: %s (%zu bytes)\\n", filename, total_jpg);
+                fflush(stdout);
+            }
+        } else if (recording_mode == 2) {
+            struct timespec mono_ts;
+            clock_gettime(CLOCK_MONOTONIC, &mono_ts);
+            uint64_t ts_us = (uint64_t)mono_ts.tv_sec * 1000000ULL + (uint64_t)(mono_ts.tv_nsec / 1000L);
+
+            if (mp4_opened == 1) {
+                mp4_extract_sps_pps(&mp4w, pack_ptrs, pack_lens, (int)pc);
+                if (!mp4_started) {
+                    if (mp4_ptrs_have_idr(&mp4w, pack_ptrs, pack_lens, (int)pc)) {
+                        mp4_started = 1;
+                        mp4_start_us = ts_us;
+                        mp4_write_access_unit(&mp4w, pack_ptrs, pack_lens, (int)pc, ts_us);
+                        fprintf(stderr, "[REC] Started MP4 H.264 recording (first IDR after warmup): %s\\n", mp4_path);
+                        fflush(stderr);
+                    }
+                } else {
+                    mp4_write_access_unit(&mp4w, pack_ptrs, pack_lens, (int)pc, ts_us);
+                    frame_count++;
+                }
+            }
+        }
+
+        CVI_VENC_ReleaseStream(venc_channel, &enc_stream);
+        free(enc_stream.pstPack);
+        CVI_VPSS_ReleaseChnFrame(0, 2, &vpss_frame);
+
+        if (recording_mode == 0 && file_counter >= REC_MAX_FILES) {
+            printf("[REC] Max files limit reached (%u), stopping recording\\n", REC_MAX_FILES);
+            fflush(stdout);
+            break;
+        }
+        if (recording_mode == 2) {
+            struct timespec end_ts;
+            clock_gettime(CLOCK_MONOTONIC, &end_ts);
+            uint64_t now_us = (uint64_t)end_ts.tv_sec * 1000000ULL + (uint64_t)(end_ts.tv_nsec / 1000L);
+            if (mp4w.failed) {
+                fprintf(stderr, "[ERROR] MP4 write error (disk full or I/O failure), aborting recording\\n");
+                fflush(stderr);
+                break;
+            }
+            if (mp4_started && (now_us - mp4_start_us) >= (uint64_t)REC_DURATION_SEC * 1000000ULL) {
+                fprintf(stderr, "[REC] MP4 duration reached (%d s), closing file and stopping recording\\n", REC_DURATION_SEC);
+                fflush(stderr);
+                break;
+            }
+        }
+    }
+
+    if (mp4_opened == 1) {
+        if (!mp4w.failed && mp4w.sample_count > 0) {
+            uint32_t saved_samples = mp4w.sample_count;
+            if (mp4_finalize(&mp4w)) {
+                fprintf(stderr, "[REC] Saved complete MP4 video: %s (%u frames) - recorder thread exits (file kept)\\n", mp4_path, saved_samples);
+            } else {
+                fprintf(stderr, "[ERROR] MP4 finalize failed (file removed): %s\\n", mp4_path);
+            }
+        } else {
+            mp4_abort(&mp4w);
+        }
+        fflush(stderr);
+    }
+
+    printf("[INFO] Recording thread stopped (captured %u frames)\\n", frame_count);
+    fflush(stdout);
+    return NULL;
+}`
+    : ''
+}
+
 static void *isp_run_thread(void *arg) {
     (void)arg;
     CVI_S32 s32Ret = CVI_ISP_Run(0);
@@ -2329,6 +3188,7 @@ int main(int argc, char **argv) {
 ${vencNode ? '    pthread_t venc_tid = 0;\n    int venc_started = 0;' : ''}
 ${vencNode && osdNode ? '    pthread_t venc_feed_tid = 0;\n    int venc_feed_started = 0;' : ''}
 ${vencNode && rtspNode ? '    pthread_t rtsp_tid = 0;\n    int rtsp_started = 0;' : ''}
+${storageNode ? '    pthread_t rec_tid = 0;\n    int rec_started = 0;' : ''}
 
     install_signal_handlers();
     acquire_single_instance_lock();
@@ -2350,6 +3210,28 @@ ${vencNode && rtspNode ? '    pthread_t rtsp_tid = 0;\n    int rtsp_started = 0;
     } else {
         g_mailbox_ok = 1;
     }
+
+${
+  storageNode
+    ? `    /* Preflight validation: ensure REC_MODE matches VENC_1 codec before spawning recorder */
+    if (strcmp(REC_MODE, "VIDEO") == 0 && !${(vencNode1 && vencNode1.data.config.codec === 'H.264') ? '1' : '0'}) {
+        fprintf(stderr, "[ERROR] REC_MODE=VIDEO requires VENC_1 codec=H.264, but VENC_1 codec is %s. Set VENC_1 Codec to H.264, then Regenerate, Build firmware, Flash.\\n", "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
+        goto out;
+    } else if (strcmp(REC_MODE, "SNAPSHOT") == 0 && !${(vencNode1 && (vencNode1.data.config.codec === 'MJPEG' || vencNode1.data.config.codec === 'JPEG')) ? '1' : '0'}) {
+        fprintf(stderr, "[ERROR] REC_MODE=SNAPSHOT requires VENC_1 codec=MJPEG or JPEG, but VENC_1 codec is %s. Set VENC_1 Codec to MJPEG, then Regenerate, Build firmware, Flash.\\n", "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
+        goto out;
+    }
+
+    /* Create recording directory if it doesn't exist */
+    printf("[INFO] Ensuring recording directory exists: %s\\n", REC_DIR);
+    if (mkdir(REC_DIR, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "[ERROR] Failed to create recording directory %s: %s\\n", REC_DIR, strerror(errno));
+        /* Continue without recording if directory creation fails */
+    } else {
+        printf("[OK] Recording directory ready: %s\\n", REC_DIR);
+    }`
+    : ''
+}
 
 ${
   tpuNode
@@ -2416,6 +3298,16 @@ ${
         goto out;
     }
     venc_feed_started = 1;`
+    : ''
+}
+
+${
+  storageNode
+    ? `    if (pthread_create(&rec_tid, NULL, recording_thread, NULL) != 0) {
+        fprintf(stderr, "[ERROR] Failed to start recording thread\\n");
+        goto out;
+    }
+    rec_started = 1;`
     : ''
 }
 
@@ -2737,6 +3629,7 @@ ${
 ${vencNode && osdNode ? '    if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}
 ${vencNode ? '    if (venc_started) pthread_join(venc_tid, NULL);' : ''}
 ${vencNode && rtspNode ? '    if (rtsp_started) pthread_join(rtsp_tid, NULL);' : ''}
+${storageNode ? '    if (rec_started) pthread_join(rec_tid, NULL);' : ''}
     if (mqtt_started) pthread_join(mqtt_tid, NULL);
     if (isp_started) {
         CVI_ISP_Exit(VI_DEV_ID);

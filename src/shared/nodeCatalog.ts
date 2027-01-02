@@ -309,7 +309,7 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
   },
   {
     typeId: 'venc_enc',
-    title: 'VENC (H.264/H.265/JPEG)',
+    title: 'VENC (H.264/H.265/JPEG/MJPEG)',
     prefix: 'VENC',
     category: 'video_pipeline',
     domain: 'big_core',
@@ -403,10 +403,11 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
     ],
     outputs: [],
     defaultConfig: {
-      recordMode: 'BOTH',
+      recordMode: 'SNAPSHOT',
       recordDir: '/mnt/data/recordings',
       recordTrigger: 'ON_DETECTION',
       recordIntervalSec: 5,
+      recordDurationSec: 30,
       maxFiles: 200,
     },
   },

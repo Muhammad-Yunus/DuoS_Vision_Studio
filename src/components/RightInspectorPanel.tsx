@@ -2434,32 +2434,59 @@ function NodePropertiesTab() {
               className={INPUT_CLS}
             />
           </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Interval (sec)">
-              <input
-                type="number"
-                min={1}
-                max={3600}
-                value={Number(cfg.recordIntervalSec ?? 10)}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, { recordIntervalSec: Math.max(1, Number(e.target.value) || 10) })
-                }
-                className={INPUT_CLS}
-              />
-            </Field>
-            <Field label="Max Files">
-              <input
-                type="number"
-                min={1}
-                max={10000}
-                value={Number(cfg.maxFiles ?? 200)}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, { maxFiles: Math.max(1, Number(e.target.value) || 200) })
-                }
-                className={INPUT_CLS}
-              />
-            </Field>
-          </div>
+          {String(cfg.recordMode ?? 'SNAPSHOT') === 'VIDEO' ? (
+            <>
+              <Field label="Duration (sec)">
+                <input
+                  type="number"
+                  min={1}
+                  max={3600}
+                  value={Number(cfg.recordDurationSec ?? 30)}
+                  onChange={(e) =>
+                    updateNodeConfig(node.id, {
+                      recordDurationSec: Math.max(1, Math.min(3600, Number(e.target.value) || 30)),
+                    })
+                  }
+                  className={INPUT_CLS}
+                />
+              </Field>
+              <p className="text-[10px] text-slate-500">
+                Records one complete <code className="font-mono">.mp4</code> (H.264) video on the board for the set duration, then stops. File is never overwritten or auto-deleted. Requires <code className="font-mono">VENC_1</code> Codec = H.264.
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                <Field label="Interval (sec)">
+                  <input
+                    type="number"
+                    min={1}
+                    max={3600}
+                    value={Number(cfg.recordIntervalSec ?? 10)}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, { recordIntervalSec: Math.max(1, Number(e.target.value) || 10) })
+                    }
+                    className={INPUT_CLS}
+                  />
+                </Field>
+                <Field label="Max Files">
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={Number(cfg.maxFiles ?? 200)}
+                    onChange={(e) =>
+                      updateNodeConfig(node.id, { maxFiles: Math.max(1, Number(e.target.value) || 200) })
+                    }
+                    className={INPUT_CLS}
+                  />
+                </Field>
+              </div>
+              <p className="text-[10px] text-slate-500">
+                Saves <code className="font-mono">.jpg</code> snapshots and stops after reaching Max Files. Requires <code className="font-mono">VENC_1</code> Codec = MJPEG.
+              </p>
+            </>
+          )}
         </>
       )}
 

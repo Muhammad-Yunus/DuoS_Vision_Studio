@@ -169,7 +169,9 @@ function getInterconnectRoleError(
   if (src.data.typeId === 'vpss_proc') {
     const dstPort = dst.data.inputs.find((p) => p.id === targetHandle);
     if (dstPort?.busType === 'BITSTREAM') {
-      if (sourceHandle !== 'chn1' || dst.data.typeId !== 'venc_enc') {
+      if (sourceHandle === 'chn2' && (dst.data.typeId === 'storage_recorder' || dst.data.typeId === 'venc_enc')) {
+        // CHN2 feeds Storage/Recorder or VENC (for JPEG/MJPEG encoding)
+      } else if (sourceHandle !== 'chn1' || dst.data.typeId !== 'venc_enc') {
         return {
           code: 'DRC_CHANNEL_MISMATCH',
           message: `${src.data.instanceName}.${sourceHandle} can only bypass OSD straight into VENC (from chn1), not ${dst.data.instanceName}.`,
@@ -188,13 +190,13 @@ function getInterconnectRoleError(
         message: `${src.data.instanceName}.chn1 (NV21 video) cannot drive ${dst.data.instanceName} (expects RGB tensor from chn0).`,
       };
     }
-    // CHN2 can only connect to storage_recorder (snapshot/recording from secondary channel)
+    // CHN2 can connect to storage_recorder (snapshot/recording) or venc_enc (for JPEG/MJPEG encoding)
     if (sourceHandle === 'chn2') {
-      const allowedTargets = new Set(['storage_recorder']);
+      const allowedTargets = new Set(['storage_recorder', 'venc_enc']);
       if (!allowedTargets.has(dst.data.typeId)) {
         return {
           code: 'DRC_CHANNEL_MISMATCH',
-          message: `${src.data.instanceName}.chn2 (secondary NV21 video) can only connect to Storage/Recorder (${src.data.instanceName} → ${dst.data.instanceName} not allowed).`,
+          message: `${src.data.instanceName}.chn2 (secondary NV21 video) can only connect to Storage/Recorder or VENC (${src.data.instanceName} → ${dst.data.instanceName} not allowed).`,
         };
       }
     }

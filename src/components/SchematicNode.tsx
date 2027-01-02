@@ -1,5 +1,5 @@
-import React from 'react';
-import { Handle, NodeProps, Position } from '@xyflow/react';
+import React, { useEffect } from 'react';
+import { Handle, NodeProps, Position, useUpdateNodeInternals } from '@xyflow/react';
 import { SchematicSymbolId, StudioNodeData } from '../shared/types.ts';
 import { BUS_STYLE_META } from '../shared/nodeCatalog.ts';
 import { useStudioStore } from '../store/useStudioStore.ts';
@@ -261,6 +261,7 @@ function getPortYPositions(count: number): number[] {
 
 export function SchematicNode({ id, data }: NodeProps) {
   const nodeData = data as StudioNodeData;
+  const updateNodeInternals = useUpdateNodeInternals();
   const editorMode = useStudioStore((s) => s.editorMode);
   const showNodePreviews = useStudioStore((s) => s.showNodePreviews);
   const drcIssues = useStudioStore((s) => s.drcIssues);
@@ -282,6 +283,14 @@ export function SchematicNode({ id, data }: NodeProps) {
     const idx = nodeData.outputs.findIndex((op) => op.id === p.id);
     return allOutputYs[idx] ?? 80;
   });
+  const portSignature = [
+    ...nodeData.inputs.map((p) => `${p.id}:${p.direction}:${p.busType}`),
+    ...nodeData.outputs.map((p) => `${p.id}:${p.direction}:${p.busType}:${p.when ?? ''}:${Boolean(p.when && nodeData.config?.[p.when])}`),
+  ].join('|');
+
+  useEffect(() => {
+    updateNodeInternals([id]);
+  }, [id, portSignature, updateNodeInternals]);
 
   // Subtle summary label shown when Node Previews toggle is active
   const previewDetail = (() => {

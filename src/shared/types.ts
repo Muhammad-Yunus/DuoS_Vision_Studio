@@ -171,6 +171,7 @@ export interface NodeConfig {
   recordDir?: string;
   recordTrigger?: 'CONTINUOUS' | 'ON_DETECTION' | 'INTERVAL';
   recordIntervalSec?: number;
+  recordDurationSec?: number;
   maxFiles?: number;
   showBbox?: boolean;
   showFpsHud?: boolean;

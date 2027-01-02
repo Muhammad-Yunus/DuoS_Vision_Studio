@@ -2,7 +2,7 @@
  * DuoS Vision Studio — Generated SG2000 Big Core Application
  * Project : OV5647 AI + RTSP + FreeRTOS PWM
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
- * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (2-lane MIPI-CSI)
+ * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (MIPI-CSI, board config from /mnt/data/sensor_cfg.ini)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
  * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> TPU_0 (TPU Model (.cvimodel)) -> NMS_0 (Postprocess / NMS) -> OSD_0 (OSD / Draw Overlay) -> IPC_Bridge_0 (Mailbox IPC Bridge) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> Task_LC_0 (FreeRTOS Task) -> RTSP_0 (RTSP Server) -> PWM_0 (PWM Output)
  * ION Est : 181 MB / 256 MB (71%)
@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <time.h>
@@ -58,23 +59,24 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define IPC_BLOCKING        0
 
 #define SENSOR_NAME         "OV5647_MIPI_2M_30FPS_10BIT"
-#define SENSOR_MIPI_LANES   2
 #define VI_DEV_ID           0
 #define VI_CHN_ID           0
 #define VI_WIDTH            1920
 #define VI_HEIGHT           1080
 #define VI_FPS              30
-#define VI_MIRROR           0
-#define VI_FLIP             0
-#define ISP_WDR_MODE        "NONE"
-#define VPSS_CHN0_W         640
+#define VI_RAW_PIX_FMT      PIXEL_FORMAT_RGB_BAYER_10BPP
+#define VI_RAW_BIT_WIDTH    DATA_BITWIDTH_10
+#define ISP_WDR_MODE        WDR_MODE_NONE
+#define ISP_ENABLE_3A       1
+  #define ISP_ENABLE_3DNR     1
+  #define ISP_ENABLE_DEHAZE   0
+  #define VPSS_CHN0_W         640
 #define VPSS_CHN0_H         640
 #define VPSS_CHN1_W         1920
 #define VPSS_CHN1_H         1080
 #define VPSS_CHN2_ENABLED   0
 #define VPSS_CHN2_W         640
 #define VPSS_CHN2_H         360
-#define VPSS_BIND_MODE      "HW_BIND"
 #define MODEL_PATH          "/mnt/data/models/yolov11n_best_int8_cv181x.cvimodel"
 #define MODEL_QUANT         "INT8"
 #define MODEL_INPUT_SIZE    "640x640"
@@ -85,15 +87,23 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define TRACKER_TYPE        "ByteTrack"
 #define TRACKER_MAX_MISSED  30
 #define TRACKER_MIN_HITS    3
+#define MQTT_ENABLED        1
+#define MQTT_HOST           "127.0.0.1"
+#define MQTT_PORT           1883
+#define MQTT_TOPIC          "duos/detections"
+#define REC_ENABLED         0
+#define I2S_ENABLED         0
+/* USER CODE BEGIN DEFINES */
+/* USER CODE END DEFINES */
+
+
 #define VENC_WIDTH          1920
 #define VENC_HEIGHT         1080
 #define VENC_FPS            30
-#define VENC_RC_MODE        "CBR"
 #define VENC_BITRATE_KBPS   2048
 #define VENC_GOP            30
 #define RTSP_PORT           554
 #define RTSP_PATH           "/live"
-#define RTSP_TRANSPORT      "TCP"
 #define RTSP_MAX_CLIENTS    4
 #define OSD_POSITION        "TOP_LEFT"
 #define OSD_FONT_SIZE       20
@@ -628,10 +638,10 @@ static int init_vi_isp_pipeline(void) {
     pipe_attr.bIspBypass = CVI_FALSE;
     pipe_attr.u32MaxW = VI_WIDTH;
     pipe_attr.u32MaxH = VI_HEIGHT;
-    pipe_attr.enPixFmt = PIXEL_FORMAT_RGB_BAYER_12BPP;
+    pipe_attr.enPixFmt = VI_RAW_PIX_FMT;
     pipe_attr.enCompressMode = COMPRESS_MODE_NONE;
-    pipe_attr.enBitWidth = DATA_BITWIDTH_12;
-    pipe_attr.bNrEn = CVI_TRUE;
+    pipe_attr.enBitWidth = VI_RAW_BIT_WIDTH;
+    pipe_attr.bNrEn = ISP_ENABLE_3DNR ? CVI_TRUE : CVI_FALSE;
     pipe_attr.bSharpenEn = CVI_FALSE;
     pipe_attr.stFrameRate.s32SrcFrameRate = -1;
     pipe_attr.stFrameRate.s32DstFrameRate = -1;
@@ -653,7 +663,6 @@ static int init_vi_isp_pipeline(void) {
     g_vi_pipe_started = 1;
 
     /* Bind registered AE/AWB 3A libraries to ISP pipe before ISP init */
-
     memset(&bind_attr, 0, sizeof(bind_attr));
     bind_attr.sensorId = 0;
     bind_attr.stAeLib = ae_lib;
@@ -670,7 +679,6 @@ static int init_vi_isp_pipeline(void) {
         return -1;
     }
 
-    /* ISP: WDR=NONE, 3A=ON, 3DNR=ON, Dehaze=OFF, HDR=OFF, LDC=OFF */
     memset(&pub_attr, 0, sizeof(pub_attr));
     pub_attr.stWndRect.s32X = 0;
     pub_attr.stWndRect.s32Y = 0;
@@ -690,7 +698,7 @@ static int init_vi_isp_pipeline(void) {
         else if (b == 3) { bayer_fmt = BAYER_BGGR; bayer_name = "BAYER_BGGR"; }
     }
     pub_attr.enBayer = bayer_fmt;
-    pub_attr.enWDRMode = WDR_MODE_NONE;
+    pub_attr.enWDRMode = ISP_WDR_MODE;
     pub_attr.u8SnsMode = 0;
 
     s32Ret = CVI_ISP_SetPubAttr(vi_pipe, &pub_attr);
@@ -708,7 +716,25 @@ static int init_vi_isp_pipeline(void) {
 #else
     printf("[WARN] Built without HAVE_CVI_BIN; /mnt/cfg/param/cvi_sdr_bin not loaded\n");
 #endif
-    printf("[OK] ISP + AE/AWB 3A initialized (%dx%d @ %d fps, %s)\n", VI_WIDTH, VI_HEIGHT, VI_FPS, bayer_name);
+    {
+        ISP_MODULE_CTRL_U mod_ctrl;
+        memset(&mod_ctrl, 0, sizeof(mod_ctrl));
+        s32Ret = CVI_ISP_GetModuleControl(vi_pipe, &mod_ctrl);
+        if (s32Ret == CVI_SUCCESS) {
+            mod_ctrl.bitBypass3dnr = ISP_ENABLE_3DNR ? 0 : 1;
+            mod_ctrl.bitBypassDehaze = ISP_ENABLE_DEHAZE ? 0 : 1;
+            s32Ret = CVI_ISP_SetModuleControl(vi_pipe, &mod_ctrl);
+            if (s32Ret != CVI_SUCCESS) {
+                fprintf(stderr, "[WARN] CVI_ISP_SetModuleControl failed: 0x%x\n", s32Ret);
+            }
+        }
+    }
+    printf("[OK] ISP initialized (%dx%d @ %d fps, %s, WDR=%s, 3A=%s, 3DNR=%s, Dehaze=%s)\n",
+           VI_WIDTH, VI_HEIGHT, VI_FPS, bayer_name,
+           ISP_WDR_MODE == WDR_MODE_2To1_FRAME ? "2F_HDR" : "NONE",
+           ISP_ENABLE_3A ? "ON" : "OFF",
+           ISP_ENABLE_3DNR ? "ON" : "OFF",
+           ISP_ENABLE_DEHAZE ? "ON" : "OFF");
 
     memset(&vi_chn_attr, 0, sizeof(vi_chn_attr));
     vi_chn_attr.stSize.u32Width = VI_WIDTH;
@@ -716,8 +742,6 @@ static int init_vi_isp_pipeline(void) {
     vi_chn_attr.enPixelFormat = PIXEL_FORMAT_NV21;
     vi_chn_attr.stFrameRate.s32SrcFrameRate = VI_FPS;
     vi_chn_attr.stFrameRate.s32DstFrameRate = VI_FPS;
-    vi_chn_attr.bMirror = CVI_FALSE;
-    vi_chn_attr.bFlip = CVI_FALSE;
 
     s32Ret = CVI_VI_SetChnAttr(vi_pipe, vi_chn, &vi_chn_attr);
     if (s32Ret != CVI_SUCCESS) {
@@ -795,6 +819,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
+    chn_attr.bMirror = CVI_FALSE;
+    chn_attr.bFlip = CVI_FALSE;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 0, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 0)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn0 setup failed: 0x%x\n", s32Ret);
@@ -809,6 +835,8 @@ static int init_vpss_and_bind(void) {
     chn_attr.stFrameRate.s32SrcFrameRate = -1;
     chn_attr.stFrameRate.s32DstFrameRate = -1;
     chn_attr.u32Depth = 1;
+    chn_attr.bMirror = CVI_FALSE;
+    chn_attr.bFlip = CVI_FALSE;
     if ((s32Ret = CVI_VPSS_SetChnAttr(0, 1, &chn_attr)) != CVI_SUCCESS ||
         (s32Ret = CVI_VPSS_EnableChn(0, 1)) != CVI_SUCCESS) {
         fprintf(stderr, "[ERROR] VPSS Chn1 setup failed: 0x%x\n", s32Ret);
@@ -1758,6 +1786,8 @@ static int send_mailbox_ipc(target_msg_t msg) {
     return 0;
 }
 
+
+
 /* ── Lightweight Zero-Dependency RTSP/TCP (RFC 2326 + RFC 6184 H.264) ── */
 #define RTSP_MAX_CLIENTS_CAP 16
 #define RTSP_MTU_PAYLOAD     1350
@@ -2294,6 +2324,8 @@ static void *venc_stream_thread(void *arg) {
     return NULL;
 }
 
+
+
 static void *isp_run_thread(void *arg) {
     (void)arg;
     CVI_S32 s32Ret = CVI_ISP_Run(0);
@@ -2445,6 +2477,7 @@ int main(int argc, char **argv) {
     pthread_t rtsp_tid = 0;
     int rtsp_started = 0;
 
+
     install_signal_handlers();
     acquire_single_instance_lock();
     atexit(cleanup_pipeline);
@@ -2465,6 +2498,8 @@ int main(int argc, char **argv) {
     } else {
         g_mailbox_ok = 1;
     }
+
+
 
     printf("[INFO] Initializing TDL and loading model %s...\n", MODEL_PATH);
     if (CVI_TDL_CreateHandle(&g_tdl_handle) == CVI_SUCCESS) {
@@ -2517,6 +2552,8 @@ int main(int argc, char **argv) {
         goto out;
     }
     venc_feed_started = 1;
+
+
 
     while (g_running) {
         VIDEO_FRAME_INFO_S frame;
@@ -2629,7 +2666,7 @@ int main(int argc, char **argv) {
                         }
                         if (pos < (int)sizeof(djson) - 4) {
                             snprintf(djson + pos, sizeof(djson) - (size_t)pos, "]}");
-                            mqtt_publish_qos0("duos/detections", djson);
+                            if (MQTT_ENABLED) mqtt_publish_qos0(MQTT_TOPIC, djson);
                         }
                     }
                 }
@@ -2704,6 +2741,7 @@ out:
     if (venc_feed_started) pthread_join(venc_feed_tid, NULL);
     if (venc_started) pthread_join(venc_tid, NULL);
     if (rtsp_started) pthread_join(rtsp_tid, NULL);
+
     if (mqtt_started) pthread_join(mqtt_tid, NULL);
     if (isp_started) {
         CVI_ISP_Exit(VI_DEV_ID);

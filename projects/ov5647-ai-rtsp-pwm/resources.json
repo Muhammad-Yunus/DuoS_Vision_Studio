@@ -23,7 +23,7 @@
       "instanceName": "ISP_0",
       "typeId": "isp_proc",
       "mb": 32,
-      "detail": "3A/ISP working pool + 3DNR"
+      "detail": "3A/ISP working pool"
     },
     {
       "nodeId": "VPSS_0",
