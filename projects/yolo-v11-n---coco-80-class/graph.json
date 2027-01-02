@@ -42,8 +42,8 @@
       "id": "VI_0",
       "type": "schematic",
       "position": {
-        "x": 304,
-        "y": 48
+        "x": 48,
+        "y": 224
       },
       "data": {
         "typeId": "vi_input",
@@ -83,14 +83,16 @@
       "measured": {
         "width": 192,
         "height": 128
-      }
+      },
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "ISP_0",
       "type": "schematic",
       "position": {
-        "x": 560,
-        "y": 48
+        "x": 48,
+        "y": 384
       },
       "data": {
         "typeId": "isp_proc",
@@ -132,14 +134,15 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "VPSS_0",
       "type": "schematic",
       "position": {
-        "x": 816,
-        "y": 48
+        "x": 352,
+        "y": 240
       },
       "data": {
         "typeId": "vpss_proc",
@@ -162,25 +165,26 @@
         ],
         "outputs": [
           {
-            "id": "chn0_rgb",
-            "label": "chn0_rgb",
+            "id": "chn0",
+            "label": "chn0",
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "DMA_PULL"
           },
           {
-            "id": "chn1_nv21",
-            "label": "chn1_nv21",
+            "id": "chn1",
+            "label": "chn1",
             "direction": "output",
             "busType": "VPSS_CHN",
             "transferHint": "HW_BIND"
           },
           {
-            "id": "chn2_nv21",
-            "label": "chn2_nv21",
+            "id": "chn2",
+            "label": "chn2",
             "direction": "output",
             "busType": "VPSS_CHN",
-            "transferHint": "DMA_PULL"
+            "transferHint": "DMA_PULL",
+            "when": "chn2Enabled"
           }
         ],
         "config": {
@@ -198,14 +202,15 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "OSD_0",
       "type": "schematic",
       "position": {
-        "x": 816,
-        "y": 240
+        "x": 1216,
+        "y": 256
       },
       "data": {
         "typeId": "osd_overlay",
@@ -295,14 +300,15 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "VENC_0",
       "type": "schematic",
       "position": {
-        "x": 560,
-        "y": 432
+        "x": 1456,
+        "y": 256
       },
       "data": {
         "typeId": "venc_enc",
@@ -344,14 +350,16 @@
       "measured": {
         "width": 192,
         "height": 128
-      }
+      },
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "RTSP_0",
       "type": "schematic",
       "position": {
-        "x": 816,
-        "y": 432
+        "x": 1696,
+        "y": 256
       },
       "data": {
         "typeId": "rtsp_server",
@@ -383,193 +391,16 @@
       "measured": {
         "width": 192,
         "height": 128
-      }
-    },
-    {
-      "id": "IPC_Bridge_0",
-      "type": "schematic",
-      "position": {
-        "x": 304,
-        "y": 624
       },
-      "data": {
-        "typeId": "mailbox_ipc",
-        "instanceName": "IPC_Bridge_0",
-        "title": "Mailbox IPC Bridge",
-        "category": "multicore_ipc",
-        "domain": "shared",
-        "headerBg": "#FEF3C7",
-        "headerText": "#92400E",
-        "borderColor": "#F59E0B",
-        "bodyTint": "#FFFDF5",
-        "symbol": "ipc",
-        "inputs": [
-          {
-            "id": "ipc_in",
-            "label": "Msg In",
-            "direction": "input",
-            "busType": "IPC_MSG"
-          }
-        ],
-        "outputs": [
-          {
-            "id": "ipc_out",
-            "label": "Mailbox Out",
-            "direction": "output",
-            "busType": "IPC_MSG",
-            "transferHint": "IPC_QUEUE"
-          }
-        ],
-        "config": {
-          "cmdId": 1,
-          "channelName": "CMDQU_DETECTION_TARGET",
-          "structName": "target_msg_t",
-          "structFields": [
-            {
-              "name": "target_id",
-              "type": "uint16_t",
-              "comment": "Tracked class ID"
-            },
-            {
-              "name": "x_center",
-              "type": "uint16_t",
-              "comment": "Normalized X (0..1000)"
-            },
-            {
-              "name": "y_center",
-              "type": "uint16_t",
-              "comment": "Normalized Y (0..1000)"
-            },
-            {
-              "name": "confidence",
-              "type": "uint8_t",
-              "comment": "Score percentage"
-            }
-          ]
-        },
-        "ionMb": 0
-      },
-      "measured": {
-        "width": 192,
-        "height": 128
-      }
-    },
-    {
-      "id": "Task_LC_0",
-      "type": "schematic",
-      "position": {
-        "x": 560,
-        "y": 624
-      },
-      "data": {
-        "typeId": "freertos_task",
-        "instanceName": "Task_LC_0",
-        "title": "FreeRTOS Task",
-        "category": "multicore_ipc",
-        "domain": "little_core",
-        "headerBg": "#DCFCE7",
-        "headerText": "#14532D",
-        "borderColor": "#16A34A",
-        "bodyTint": "#F7FEF9",
-        "symbol": "freertos",
-        "inputs": [
-          {
-            "id": "cmd_in",
-            "label": "IPC In",
-            "direction": "input",
-            "busType": "IPC_MSG"
-          },
-          {
-            "id": "sync_in",
-            "label": "Sync In",
-            "direction": "input",
-            "busType": "RTOS_SYNC"
-          }
-        ],
-        "outputs": [
-          {
-            "id": "sync_out",
-            "label": "Sync Out",
-            "direction": "output",
-            "busType": "RTOS_SYNC"
-          },
-          {
-            "id": "hw_out",
-            "label": "Cmd Out",
-            "direction": "output",
-            "busType": "HW_SIGNAL",
-            "transferHint": "BUS_WIRE"
-          },
-          {
-            "id": "irq_out",
-            "label": "IRQ Out",
-            "direction": "output",
-            "busType": "IRQ",
-            "transferHint": "BUS_WIRE"
-          }
-        ],
-        "config": {
-          "priority": 3,
-          "stackSize": 4096,
-          "periodMs": 20,
-          "queueDepth": 8,
-          "customCode": "/* Runs inside vTask loop; rx_msg reflects Big Core mailbox_ipc struct fields. */\nif (has_ipc_msg) {\n    /* Example: map normalized coordinate to PWM duty (5%..10%) */\n    uint32_t duty_permille = 50U + ((uint32_t)rx_msg.fields.confidence * 50U) / 255U;\n    (void)duty_permille;\n}\n"
-        },
-        "ionMb": 0
-      },
-      "measured": {
-        "width": 192,
-        "height": 128
-      },
-      "selected": false
-    },
-    {
-      "id": "PWM_0",
-      "type": "schematic",
-      "position": {
-        "x": 816,
-        "y": 624
-      },
-      "data": {
-        "typeId": "pwm_out",
-        "instanceName": "PWM_0",
-        "title": "PWM Output",
-        "category": "peripherals",
-        "domain": "shared",
-        "headerBg": "#DCFCE7",
-        "headerText": "#14532D",
-        "borderColor": "#16A34A",
-        "bodyTint": "#F7FEF9",
-        "symbol": "pwm",
-        "inputs": [
-          {
-            "id": "pwm_in",
-            "label": "In",
-            "direction": "input",
-            "busType": "HW_SIGNAL"
-          }
-        ],
-        "outputs": [],
-        "config": {
-          "pinId": "J3-7",
-          "pinFunc": "PWM_4",
-          "pwmFreqHz": 50,
-          "pwmDutyPct": 7.5
-        },
-        "ionMb": 0
-      },
-      "measured": {
-        "width": 192,
-        "height": 128
-      },
-      "selected": false
+      "selected": true,
+      "dragging": false
     },
     {
       "id": "TPU_0",
       "type": "schematic",
       "position": {
-        "x": 320,
-        "y": 224
+        "x": 656,
+        "y": 160
       },
       "data": {
         "typeId": "tpu_model",
@@ -696,14 +527,15 @@
         "width": 192,
         "height": 128
       },
-      "selected": false
+      "selected": false,
+      "dragging": false
     },
     {
       "id": "NMS_0",
       "type": "schematic",
       "position": {
-        "x": 560,
-        "y": 224
+        "x": 944,
+        "y": 160
       },
       "data": {
         "typeId": "nms_postproc",
@@ -751,7 +583,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": true,
+      "selected": false,
       "dragging": false
     }
   ],
@@ -802,24 +634,9 @@
       }
     },
     {
-      "id": "e-vpss-scrfd",
-      "source": "VPSS_0",
-      "sourceHandle": "chn0_rgb",
-      "target": "SCRFD_0",
-      "targetHandle": "img_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "VPSS_CHN",
-        "transferMode": "DMA_PULL",
-        "label": "DMA 768×432",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
       "id": "e-vpss-osd",
       "source": "VPSS_0",
-      "sourceHandle": "chn1_nv21",
+      "sourceHandle": "chn1",
       "target": "OSD_0",
       "targetHandle": "video_in",
       "type": "manhattan",
@@ -827,21 +644,6 @@
         "busType": "VPSS_CHN",
         "transferMode": "HW_BIND",
         "label": "NV21 1080p",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-scrfd-osd",
-      "source": "SCRFD_0",
-      "sourceHandle": "boxes_out",
-      "target": "OSD_0",
-      "targetHandle": "overlay_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "BBOX_DATA",
-        "transferMode": "DMA_PULL",
-        "label": "Faces",
         "hasError": false,
         "hasWarning": false
       }
@@ -877,51 +679,6 @@
       }
     },
     {
-      "id": "e-scrfd-ipc",
-      "source": "SCRFD_0",
-      "sourceHandle": "target_out",
-      "target": "IPC_Bridge_0",
-      "targetHandle": "ipc_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "IPC_MSG",
-        "transferMode": "IPC_QUEUE",
-        "label": "Target",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-ipc-task",
-      "source": "IPC_Bridge_0",
-      "sourceHandle": "ipc_out",
-      "target": "Task_LC_0",
-      "targetHandle": "cmd_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "IPC_MSG",
-        "transferMode": "IPC_QUEUE",
-        "label": "CMDQU",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-task-pwm",
-      "source": "Task_LC_0",
-      "sourceHandle": "hw_out",
-      "target": "PWM_0",
-      "targetHandle": "pwm_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "HW_SIGNAL",
-        "transferMode": "BUS_WIRE",
-        "label": "PWM_4",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
       "id": "e-TPU_0-tensor_out-NMS_0-tensor_in-1798798065776",
       "source": "TPU_0",
       "sourceHandle": "tensor_out",
@@ -939,7 +696,7 @@
     {
       "id": "e-VPSS_0-chn0_rgb-TPU_0-img_in-1798798069625",
       "source": "VPSS_0",
-      "sourceHandle": "chn0_rgb",
+      "sourceHandle": "chn0",
       "target": "TPU_0",
       "targetHandle": "img_in",
       "type": "manhattan",
@@ -965,26 +722,11 @@
         "hasError": false,
         "hasWarning": false
       }
-    },
-    {
-      "id": "e-NMS_0-target_out-IPC_Bridge_0-ipc_in-1798798077097",
-      "source": "NMS_0",
-      "sourceHandle": "target_out",
-      "target": "IPC_Bridge_0",
-      "targetHandle": "ipc_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "IPC_MSG",
-        "transferMode": "IPC_QUEUE",
-        "label": "CMDQU",
-        "hasError": false,
-        "hasWarning": false
-      }
     }
   ],
   "viewport": {
-    "x": 148.2,
-    "y": -13.9,
-    "zoom": 1.05
+    "x": 96.43,
+    "y": 90.12,
+    "zoom": 0.545
   }
 }

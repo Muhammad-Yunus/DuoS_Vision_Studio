@@ -1,13 +1,3 @@
 {
-  "allocations": {
-    "J3-7": [
-      {
-        "pinId": "J3-7",
-        "nodeId": "PWM_0",
-        "instanceName": "PWM_0",
-        "func": "PWM_4",
-        "category": "gpio"
-      }
-    ]
-  }
+  "allocations": {}
 }

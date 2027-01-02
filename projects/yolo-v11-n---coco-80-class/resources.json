@@ -9,7 +9,7 @@
       "instanceName": "Cam_1",
       "typeId": "ov5647_cam",
       "mb": 12,
-      "detail": "MIPI ring buffer (1920x1080)"
+      "detail": "MIPI ring buffer (1080p)"
     },
     {
       "nodeId": "VI_0",

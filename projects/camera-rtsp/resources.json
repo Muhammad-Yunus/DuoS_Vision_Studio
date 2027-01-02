@@ -1,7 +1,7 @@
 {
-  "usedMb": 165,
+  "usedMb": 147,
   "totalMb": 256,
-  "percentage": 64,
+  "percentage": 57,
   "status": "ok",
   "breakdown": [
     {
@@ -29,7 +29,7 @@
       "nodeId": "VPSS_0",
       "instanceName": "VPSS_0",
       "typeId": "vpss_proc",
-      "mb": 49,
+      "mb": 39,
       "detail": "Chn0 RGB (6MB) + Chn1 NV21 (33MB)"
     },
     {
@@ -37,13 +37,6 @@
       "instanceName": "VENC_0",
       "typeId": "venc_enc",
       "mb": 28,
-      "detail": "H.264 bitstream & ref frames"
-    },
-    {
-      "nodeId": "VENC_1",
-      "instanceName": "VENC_1",
-      "typeId": "venc_enc",
-      "mb": 8,
       "detail": "H.264 bitstream & ref frames"
     },
     {

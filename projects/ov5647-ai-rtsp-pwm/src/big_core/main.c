@@ -4,7 +4,7 @@
  * Target  : Milk-V Duo S (Sophgo SG2000, RISC-V C906 @ 1GHz Linux)
  * Sensor  : OV5647_MIPI_2M_30FPS_10BIT (MIPI-CSI, board config from /mnt/data/sensor_cfg.ini)
  * SDK     : Milk-V Duo Buildroot SDK V2 (CVI Media SDK + Sophgo TDL SDK)
- * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> TPU_0 (TPU Model (.cvimodel)) -> NMS_0 (Postprocess / NMS) -> OSD_0 (OSD / Draw Overlay) -> IPC_Bridge_0 (Mailbox IPC Bridge) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> Task_LC_0 (FreeRTOS Task) -> RTSP_0 (RTSP Server) -> PWM_0 (PWM Output)
+ * Order   : Cam_1 (OV5647 Camera) -> VI_0 (VI (Video Input)) -> ISP_0 (ISP (Image Signal Proc)) -> VPSS_0 (VPSS (Video Processing)) -> TPU_0 (TPU Model (.cvimodel)) -> NMS_0 (Postprocess / NMS) -> OSD_0 (OSD / Draw Overlay) -> VENC_0 (VENC (H.264/H.265/JPEG)) -> RTSP_0 (RTSP Server)
  * ION Est : 181 MB / 256 MB (71%)
  *
  * Mailbox IPC note:
@@ -307,7 +307,7 @@ static int init_vb_and_sys(void) {
 
     vb_cfg.astCommPool[1].u32BlkSize = COMMON_GetPicBufferSize(
         VPSS_CHN0_W, VPSS_CHN0_H, PIXEL_FORMAT_RGB_888_PLANAR, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
-    vb_cfg.astCommPool[1].u32BlkCnt = 4;
+    vb_cfg.astCommPool[1].u32BlkCnt = 6;
 
     vb_cfg.astCommPool[2].u32BlkSize = COMMON_GetPicBufferSize(
         VPSS_CHN1_W, VPSS_CHN1_H, PIXEL_FORMAT_NV21, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
@@ -853,6 +853,7 @@ static int init_vpss_and_bind(void) {
     g_vpss_started = 1;
     printf("[OK] VPSS Grp 0 started\n");
 
+
     MMF_CHN_S src_chn = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S dst_chn = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
     s32Ret = CVI_SYS_Bind(&src_chn, &dst_chn);
@@ -1196,7 +1197,7 @@ static void osd_eval_rules(const osd_rect_t *det, yuv_color_t *out_box, yuv_colo
     yuv_color_t bg_c = { 158, 113, 25 };
     int matched = 0;
     (void)det; (void)matched;
-    if (!matched && (det->score >= 0.750f)) {
+    if (!matched && (det->score >= 0.550f)) {
         matched = 1;
         box_c.y = 158; box_c.u = 113; box_c.v = 25;
 
@@ -1273,12 +1274,12 @@ static void osd_apply_boxes_nv21(VIDEO_FRAME_INFO_S *vf) {
             if (show_labels && 1) {
                 char lbuf[96];
                 snprintf(lbuf, sizeof(lbuf), "%s %d%%", (local_rects[i].label[0] ? local_rects[i].label : "obj"), ((int)(local_rects[i].score * 100.0f + 0.5f)));
-                int tx = local_rects[i].x1 + -20;
-                int lbl_h = 7 * 6 + 12;
-                int ty = local_rects[i].y1 - lbl_h - 4 + 0;
+                int tx = local_rects[i].x1 + 0;
+                int lbl_h = 7 * 8 + 30;
+                int ty = local_rects[i].y1 - lbl_h - 4 + 10;
                 if (ty < 4) ty = local_rects[i].y1 + 6;
                 int min_w = 0 ? (local_rects[i].x2 - local_rects[i].x1) : 0;
-                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, 6, txt_c, 1, lbl_bg, 6, 6, min_w);
+                osd_draw_text_yuv(y_buf, stride_y, uv_buf, stride_uv, w, h, is_nv12, tx, ty, lbuf, 8, txt_c, 1, lbl_bg, 20, 15, min_w);
             }
 
         }

@@ -193,13 +193,13 @@
           "chn0Format": "RGB_888_PLANAR",
           "chn1Resolution": "1920x1080",
           "chn1Format": "NV21",
-          "chn2Enabled": true,
+          "chn2Enabled": false,
           "chn2Format": "NV21",
           "mirror": false,
           "flip": false,
           "chn2Resolution": "640x480"
         },
-        "ionMb": 49
+        "ionMb": 39
       },
       "measured": {
         "width": 192,
@@ -213,7 +213,7 @@
       "type": "schematic",
       "position": {
         "x": 624,
-        "y": 144
+        "y": 224
       },
       "data": {
         "typeId": "venc_enc",
@@ -261,64 +261,11 @@
       "dragging": false
     },
     {
-      "id": "VENC_1",
-      "type": "schematic",
-      "position": {
-        "x": 624,
-        "y": 352
-      },
-      "data": {
-        "typeId": "venc_enc",
-        "instanceName": "VENC_1",
-        "title": "VENC (JPEG Snapshot)",
-        "category": "video_pipeline",
-        "domain": "big_core",
-        "headerBg": "#FFEDD5",
-        "headerText": "#7C2D12",
-        "borderColor": "#EA580C",
-        "bodyTint": "#FFFBF5",
-        "symbol": "venc",
-        "inputs": [
-          {
-            "id": "venc_in",
-            "label": "In",
-            "direction": "input",
-            "busType": "BITSTREAM"
-          }
-        ],
-        "outputs": [
-          {
-            "id": "h264_out",
-            "label": "H.264 Out",
-            "direction": "output",
-            "busType": "BITSTREAM",
-            "transferHint": "HW_BIND"
-          }
-        ],
-        "config": {
-          "codec": "H.264",
-          "resolution": "640x480",
-          "fps": 30,
-          "bitrateKbps": 4096,
-          "gop": 1,
-          "rcMode": "CBR",
-          "jpegQuality": 80
-        },
-        "ionMb": 8
-      },
-      "measured": {
-        "width": 192,
-        "height": 128
-      },
-      "selected": true,
-      "dragging": false
-    },
-    {
       "id": "RTSP_0",
       "type": "schematic",
       "position": {
         "x": 864,
-        "y": 144
+        "y": 224
       },
       "data": {
         "typeId": "rtsp_server",
@@ -351,57 +298,7 @@
         "width": 192,
         "height": 128
       },
-      "selected": false,
-      "dragging": false
-    },
-    {
-      "id": "REC_0",
-      "type": "schematic",
-      "position": {
-        "x": 864,
-        "y": 352
-      },
-      "data": {
-        "typeId": "storage_recorder",
-        "instanceName": "REC_0",
-        "title": "Snapshot / Recorder",
-        "category": "video_pipeline",
-        "domain": "big_core",
-        "headerBg": "#FFEDD5",
-        "headerText": "#7C2D12",
-        "borderColor": "#EA580C",
-        "bodyTint": "#FFFBF5",
-        "symbol": "storage",
-        "inputs": [
-          {
-            "id": "stream_in",
-            "label": "Stream In",
-            "direction": "input",
-            "busType": "BITSTREAM"
-          },
-          {
-            "id": "trigger_in",
-            "label": "Trigger",
-            "direction": "input",
-            "busType": "EVENT_DATA"
-          }
-        ],
-        "outputs": [],
-        "config": {
-          "recordMode": "VIDEO",
-          "recordDir": "/mnt/data/recordings",
-          "recordTrigger": "INTERVAL",
-          "recordIntervalSec": 5,
-          "maxFiles": 1,
-          "recordDurationSec": 5
-        },
-        "ionMb": 0
-      },
-      "measured": {
-        "width": 192,
-        "height": 128
-      },
-      "selected": false,
+      "selected": true,
       "dragging": false
     }
   ],
@@ -472,35 +369,6 @@
       "type": "manhattan",
       "data": {
         "busType": "VPSS_CHN",
-        "transferMode": "HW_BIND",
-        "hasError": false,
-        "hasWarning": false
-      }
-    },
-    {
-      "id": "e-VPSS_0-chn2-VENC_1-venc_in",
-      "source": "VPSS_0",
-      "sourceHandle": "chn2",
-      "target": "VENC_1",
-      "targetHandle": "venc_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "VPSS_CHN",
-        "transferMode": "HW_BIND",
-        "hasError": false,
-        "hasWarning": false
-      },
-      "selected": false
-    },
-    {
-      "id": "e-VENC_1-h264_out-REC_0-stream_in",
-      "source": "VENC_1",
-      "sourceHandle": "h264_out",
-      "target": "REC_0",
-      "targetHandle": "stream_in",
-      "type": "manhattan",
-      "data": {
-        "busType": "BITSTREAM",
         "transferMode": "HW_BIND",
         "hasError": false,
         "hasWarning": false

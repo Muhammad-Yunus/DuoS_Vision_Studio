@@ -1,0 +1,14 @@
+{
+  "slug": "h-264-rtsp-ip-camera-recorder",
+  "name": "H.264 RTSP IP Camera Recorder",
+  "description": "",
+  "targetOs": "Buildroot SDK V2",
+  "board": "Milk-V Duo S (SG2000)",
+  "soc": "SG2000",
+  "activeMode": "big_core",
+  "boardIp": "192.168.42.1",
+  "sshUser": "root",
+  "sshPort": 22,
+  "baudRate": 115200,
+  "updatedAt": "2027-01-02T17:41:39.920Z"
+}

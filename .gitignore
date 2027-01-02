@@ -26,3 +26,6 @@ projects/*/models/
 
 # Local-only Studio project (not shared)
 projects/face-detection/
+
+# Agent instructions (global)
+AGENTS.md

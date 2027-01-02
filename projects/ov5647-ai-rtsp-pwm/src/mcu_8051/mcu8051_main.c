@@ -34,10 +34,10 @@ __sfr __at(0x98) SCON;
 __sfr __at(0x99) SBUF;
 
 typedef struct {
-        uint16_t target_id; /* Tracked class ID */
-        uint16_t x_center; /* Normalized X (0..1000) */
-        uint16_t y_center; /* Normalized Y (0..1000) */
-        uint8_t confidence; /* Score percentage */
+        uint8_t class_id; /* Detected class ID */
+        uint8_t x_norm; /* Normalized X (0..255) */
+        uint8_t y_norm; /* Normalized Y (0..255) */
+        uint8_t conf_pct; /* Confidence (0..100) */
 } ipc_rx_data_t;
 
 volatile uint8_t ipc_rx_flag = 0;

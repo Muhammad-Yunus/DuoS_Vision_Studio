@@ -2,7 +2,7 @@
  * DuoS Vision Studio — Generated Little Core FreeRTOS Application
  * Target      : Milk-V Duo S (SG2000, RISC-V C906 @ 700MHz FreeRTOS)
  * Toolchain   : riscv64-unknown-elf-gcc
- * Tasks       : 1 | Mutexes: 0 | Semaphores: 0 | Queues: 0 | Timers: 0 | ISRs: 0
+ * Tasks       : 0 | Mutexes: 0 | Semaphores: 0 | Queues: 0 | Timers: 0 | ISRs: 0
  * Peripherals : None
  */
 
@@ -33,10 +33,10 @@
 /* Matches Big Core mailbox_ipc structFields layout */
 typedef union {
     struct __attribute__((packed)) {
-        uint16_t target_id; /* Tracked class ID */
-        uint16_t x_center; /* Normalized X (0..1000) */
-        uint16_t y_center; /* Normalized Y (0..1000) */
-        uint8_t confidence; /* Score percentage */
+        uint8_t class_id; /* Detected class ID */
+        uint8_t x_norm; /* Normalized X (0..255) */
+        uint8_t y_norm; /* Normalized Y (0..255) */
+        uint8_t conf_pct; /* Confidence (0..100) */
     } fields;
     uint32_t raw;
 } target_msg_t;
@@ -61,21 +61,6 @@ void mailbox_rx_isr(uint8_t cmd_id, uint32_t param) {
 
 
 
-static void vTask_task_lc_0(void *pvParameters) {
-    (void)pvParameters;
-    target_msg_t rx_msg;
-    TickType_t last_wake = xTaskGetTickCount();
-    printf("[RTOS] %s started (prio=%d, period=%dms)\n", "Task_LC_0", 3, 20);
-
-    for (;;) {
-        bool has_ipc_msg = (xQueueReceive(g_ipc_queue, &rx_msg, 0) == pdTRUE);
-        (void)has_ipc_msg;
-        /* Add task logic here or edit in the Task inspector */
-        /* USER CODE BEGIN LOOP_TASK_LC_0 */
-        /* USER CODE END LOOP_TASK_LC_0 */
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(20));
-    }
-}
 
 int freertos_user_app_init(void) {
     g_ipc_queue = xQueueCreate(QUEUE_DEPTH, sizeof(target_msg_t));
@@ -89,6 +74,6 @@ int freertos_user_app_init(void) {
 
     /* USER CODE BEGIN INIT */
     /* USER CODE END INIT */
-    if (xTaskCreate(vTask_task_lc_0, "Task_LC_0", 1024, NULL, 3, NULL) != pdPASS) return -1;
+
     return 0;
 }
