@@ -530,7 +530,7 @@ export function DevicePreviewPanel() {
                 className="w-2.5 h-2.5 rounded-full inline-block shrink-0 bg-[#16A34A] border border-white"
                 style={{ boxShadow: '0 0 0 1px #16A34A' }}
               />
-              <span>Active (Labeled)</span>
+              <span>Active</span>
             </span>
             <span className="inline-flex items-center gap-1 whitespace-nowrap font-semibold text-red-700">
               <span

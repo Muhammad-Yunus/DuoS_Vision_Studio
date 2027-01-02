@@ -4,6 +4,7 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import zlib from 'zlib';
 import { deriveBigCoreBuildRequirements } from '../shared/codegen.ts';
 import { BuildResult, ConsoleEntry, EditorMode } from '../shared/types.ts';
 import {
@@ -2655,7 +2656,7 @@ export async function listBoardFiles(
     '    printf "F\\t%s\\t%s\\t%s\\t\\t%s\\n" "$sz" "$perm" "$mtime" "$base"',
     '  fi',
     'done',
-  ].join('; ');
+  ].join('\n');
 
   try {
     const { stdout } = await execFileAsync(
@@ -2770,7 +2771,7 @@ export async function downloadBoardFile(
     `F=${quotedPath}`,
     'if [ ! -f "$F" ]; then echo "__DUOS_ERR__:NOT_FILE" >&2; exit 3; fi',
     'exec cat -- "$F"',
-  ].join('; ');
+  ].join('\n');
 
   try {
     const { stdout } = await execFileAsync(
@@ -2831,7 +2832,7 @@ export async function deleteBoardFile(
     'if [ ! -e "$F" ] && [ ! -L "$F" ]; then echo "__DUOS_ERR__:MISSING" >&2; exit 5; fi',
     'rm -f -- "$F"',
     'sync',
-  ].join('; ');
+  ].join('\n');
 
   try {
     await execFileAsync(
@@ -2850,6 +2851,208 @@ export async function deleteBoardFile(
       error = `File not found on board: ${safePath}`;
     }
     return { ok: false, deletedPath: safePath, error };
+  }
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Buffer(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function sanitizeZipEntryName(raw: string): string {
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = cleaned.split('/').filter((p) => p && p !== '.' && p !== '..');
+  return parts.join('/');
+}
+
+function parseTarEntries(tarBuf: Buffer): Array<{ name: string; isDir: boolean; data: Buffer }> {
+  const entries: Array<{ name: string; isDir: boolean; data: Buffer }> = [];
+  let offset = 0;
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const fullName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+    const size = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    const typeFlag = String.fromCharCode(header[156] || 48);
+
+    const safeSize = Number.isFinite(size) && size >= 0 ? size : 0;
+    const data = tarBuf.subarray(offset, Math.min(tarBuf.length, offset + safeSize));
+    offset += Math.ceil(safeSize / 512) * 512;
+
+    if (typeFlag === '5' || typeFlag === '0' || typeFlag === '\0') {
+      const cleanName = sanitizeZipEntryName(fullName);
+      if (!cleanName) continue;
+      if (typeFlag === '5') {
+        entries.push({ name: cleanName.endsWith('/') ? cleanName : `${cleanName}/`, isDir: true, data: Buffer.alloc(0) });
+      } else {
+        entries.push({ name: cleanName, isDir: false, data: Buffer.from(data) });
+      }
+    }
+  }
+  return entries;
+}
+
+function buildZipBuffer(entries: Array<{ name: string; isDir: boolean; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let localOffset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const uncompressed = entry.isDir ? Buffer.alloc(0) : entry.data;
+    const compressed = entry.isDir ? Buffer.alloc(0) : zlib.deflateRawSync(uncompressed);
+    const method = entry.isDir ? 0 : 8;
+    const crc = entry.isDir ? 0 : crc32Buffer(uncompressed);
+
+    const localHdr = Buffer.alloc(30);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4); // version needed
+    localHdr.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    localHdr.writeUInt16LE(method, 8);
+    localHdr.writeUInt16LE(0, 10); // mod time
+    localHdr.writeUInt16LE(0x5421, 12); // mod date
+    localHdr.writeUInt32LE(crc, 14);
+    localHdr.writeUInt32LE(compressed.length, 18);
+    localHdr.writeUInt32LE(uncompressed.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    localHdr.writeUInt16LE(0, 28);
+
+    localParts.push(localHdr, nameBuf, compressed);
+
+    const centralHdr = Buffer.alloc(46);
+    centralHdr.writeUInt32LE(0x02014b50, 0);
+    centralHdr.writeUInt16LE(20, 4); // version made by
+    centralHdr.writeUInt16LE(20, 6); // version needed
+    centralHdr.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    centralHdr.writeUInt16LE(method, 10);
+    centralHdr.writeUInt16LE(0, 12);
+    centralHdr.writeUInt16LE(0x5421, 14);
+    centralHdr.writeUInt32LE(crc, 16);
+    centralHdr.writeUInt32LE(compressed.length, 20);
+    centralHdr.writeUInt32LE(uncompressed.length, 24);
+    centralHdr.writeUInt16LE(nameBuf.length, 28);
+    centralHdr.writeUInt16LE(0, 30);
+    centralHdr.writeUInt16LE(0, 32);
+    centralHdr.writeUInt16LE(0, 34);
+    centralHdr.writeUInt16LE(0, 36);
+    centralHdr.writeUInt32LE(entry.isDir ? 0x10 : 0, 38);
+    centralHdr.writeUInt32LE(localOffset, 42);
+
+    centralParts.push(centralHdr, nameBuf);
+    localOffset += localHdr.length + nameBuf.length + compressed.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+export async function downloadBoardFolderZip(
+  rawBoardIp: string,
+  rawFolderPath: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  fileName: string;
+  data?: Buffer;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, fileName: 'folder.zip', error: target.error };
+  }
+
+  const parsed = normalizeRemoteAbsPath(rawFolderPath);
+  if (!parsed.ok) {
+    return { ok: false, fileName: 'folder.zip', error: parsed.error };
+  }
+  const safePath = parsed.path;
+  if (safePath === '/') {
+    return { ok: false, fileName: 'folder.zip', error: 'Refusing to archive root directory /.' };
+  }
+
+  const parentDir = path.posix.dirname(safePath);
+  const folderName = path.posix.basename(safePath);
+  const safeZipBase = folderName.replace(/["\r\n\\/]/g, '_') || 'folder';
+  const quotedPath = shellSingleQuote(safePath);
+  const quotedParent = shellSingleQuote(parentDir);
+  const quotedBase = shellSingleQuote(folderName);
+
+  const remoteCmd = [
+    `D=${quotedPath}`,
+    'if [ ! -d "$D" ]; then echo "__DUOS_ERR__:NOT_DIR" >&2; exit 3; fi',
+    'if ! command -v tar >/dev/null 2>&1; then echo "__DUOS_ERR__:NO_TAR" >&2; exit 4; fi',
+    `exec tar -cf - -C ${quotedParent} -- ${quotedBase}`,
+  ].join('\n');
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [...buildSshBaseArgs(target.port), `${sshUser}@${target.ip}`, remoteCmd],
+      {
+        timeout: 60_000,
+        maxBuffer: 128 * 1024 * 1024,
+        encoding: 'buffer',
+      }
+    );
+    const tarBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+    const entries = parseTarEntries(tarBuf);
+    const zipBuf = buildZipBuffer(entries);
+    return {
+      ok: true,
+      fileName: `${safeZipBase}.zip`,
+      data: zipBuf,
+    };
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    const stderrText = Buffer.isBuffer(e.stderr)
+      ? e.stderr.toString('utf8')
+      : String(e.stderr || '');
+    let error = (stderrText || e.message || 'Failed to archive folder from board').trim();
+    if (stderrText.includes('__DUOS_ERR__:NOT_DIR')) {
+      error = `Target is not a directory: ${safePath}`;
+    } else if (stderrText.includes('__DUOS_ERR__:NO_TAR')) {
+      error = 'tar utility is not available on the board.';
+    }
+    return { ok: false, fileName: `${safeZipBase}.zip`, error };
   }
 }
 

@@ -12,13 +12,14 @@ import {
 import '@xyflow/react/dist/style.css';
 import {
   AddRegular,
+  ArrowRedoRegular,
+  ArrowUndoRegular,
   CheckmarkCircleFilled,
   CheckmarkCircleRegular,
   DismissCircleRegular,
   ErrorCircleFilled,
   EyeRegular,
   FullScreenMaximizeRegular,
-  MapRegular,
   SubtractRegular,
   WarningFilled,
   WarningRegular,
@@ -51,7 +52,10 @@ export function NodeGraphCanvas() {
   const selectNode = useStudioStore((s) => s.selectNode);
   const addNodeFromTemplate = useStudioStore((s) => s.addNodeFromTemplate);
   const toggleNodePreviews = useStudioStore((s) => s.toggleNodePreviews);
-  const toggleMinimap = useStudioStore((s) => s.toggleMinimap);
+  const undo = useStudioStore((s) => s.undo);
+  const redo = useStudioStore((s) => s.redo);
+  const canUndo = useStudioStore((s) => s.historyPast.length > 0);
+  const canRedo = useStudioStore((s) => s.historyFuture.length > 0);
   const buildStatus = useStudioStore((s) => s.buildStatus);
   const dirty = useStudioStore((s) => s.dirty);
   const setConsoleTab = useStudioStore((s) => s.setConsoleTab);
@@ -234,6 +238,28 @@ export function NodeGraphCanvas() {
                     : 'Built'}
             </span>
           </div>
+          <div className="flex items-center bg-white/95 border border-slate-300 rounded-md shadow-[0_1px_2px_rgba(15,23,42,0.05)] divide-x divide-slate-200 overflow-hidden shrink-0">
+            <button
+              type="button"
+              onClick={undo}
+              disabled={!canUndo}
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+              className="h-[30px] w-[30px] flex items-center justify-center text-slate-700 hover:bg-[#F0FDF4] hover:text-[#107C41] disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+            >
+              <ArrowUndoRegular className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={redo}
+              disabled={!canRedo}
+              title="Redo (Ctrl+Y)"
+              aria-label="Redo"
+              className="h-[30px] w-[30px] flex items-center justify-center text-slate-700 hover:bg-[#F0FDF4] hover:text-[#107C41] disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+            >
+              <ArrowRedoRegular className="w-3.5 h-3.5" />
+            </button>
+          </div>
           <button
             type="button"
             onClick={toggleNodePreviews}
@@ -331,18 +357,6 @@ export function NodeGraphCanvas() {
           className="w-7 h-7 flex items-center justify-center text-slate-600 hover:bg-[#F0FDF4] hover:text-[#107C41]"
         >
           <SubtractRegular className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={toggleMinimap}
-          title="Toggle Mini-map"
-          className={`w-7 h-7 flex items-center justify-center ${
-            showMinimap
-              ? 'bg-[#DCFCE7] text-[#107C41]'
-              : 'text-slate-600 hover:bg-[#F0FDF4] hover:text-[#107C41]'
-          }`}
-        >
-          <MapRegular className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"

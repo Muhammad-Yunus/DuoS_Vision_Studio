@@ -33,32 +33,55 @@ export default function App() {
   const setLiveDetections = useStudioStore((s) => s.setLiveDetections);
   const setBackendError = useStudioStore((s) => s.setBackendError);
 
-  // Hydrate default project from backend SQLite/folder store with explicit error reporting
+  // Hydrate last opened project (or first available project) from backend SQLite/folder store
   useEffect(() => {
     let active = true;
-    fetch('/api/projects/ov5647-ai-rtsp-pwm')
-      .then(async (res) => {
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-          throw new Error(body.error || `Failed to load project (HTTP ${res.status})`);
-        }
+    const loadInitialProject = async () => {
+      let lastSlug = '';
+      try {
+        lastSlug = window.localStorage.getItem('duos:lastProjectSlug') || '';
+      } catch {
+        lastSlug = '';
+      }
+
+      const tryFetchSlug = async (slug: string) => {
+        const res = await fetch(`/api/projects/${encodeURIComponent(slug)}`);
+        if (!res.ok) return null;
         return res.json();
-      })
-      .then((bundle) => {
-        if (active && bundle?.project) {
-          hydrateProject(bundle);
-          void checkBoardStatus({
-            boardIp: bundle.project.boardIp,
-            sshUser: bundle.project.sshUser,
-            sshPort: bundle.project.sshPort,
-          });
+      };
+
+      let bundle = lastSlug ? await tryFetchSlug(lastSlug).catch(() => null) : null;
+      if (!bundle?.project) {
+        bundle = await tryFetchSlug('ov5647-ai-rtsp-pwm').catch(() => null);
+      }
+      if (!bundle?.project) {
+        const listRes = await fetch('/api/projects');
+        if (!listRes.ok) {
+          throw new Error(`Failed to list projects (HTTP ${listRes.status})`);
         }
-      })
-      .catch((err: Error) => {
-        if (!active) return;
-        setBackendError(err.message);
-        pushConsoleLog(makeClientLog('ERROR', `Backend project hydration failed: ${err.message}`));
+        const listData = (await listRes.json()) as { projects?: Array<{ slug: string }> };
+        const firstSlug = listData.projects?.[0]?.slug;
+        if (firstSlug) {
+          bundle = await tryFetchSlug(firstSlug);
+        }
+      }
+      if (!active) return;
+      if (!bundle?.project) {
+        throw new Error('No projects found on server.');
+      }
+      hydrateProject(bundle);
+      void checkBoardStatus({
+        boardIp: bundle.project.boardIp,
+        sshUser: bundle.project.sshUser,
+        sshPort: bundle.project.sshPort,
       });
+    };
+
+    void loadInitialProject().catch((err: Error) => {
+      if (!active) return;
+      setBackendError(err.message);
+      pushConsoleLog(makeClientLog('ERROR', `Backend project hydration failed: ${err.message}`));
+    });
     return () => {
       active = false;
     };

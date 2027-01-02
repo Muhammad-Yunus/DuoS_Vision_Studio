@@ -742,6 +742,171 @@ static volatile float g_rtos_util_est = 0.0f;
 static volatile int g_last_det_count = 0;
 ${tpuNode ? 'static cvitdl_handle_t g_tdl_handle = NULL;' : ''}
 
+/* --------------------------------------------------------------------------
+ * EV_TRACE per-frame monotonic profiling (zero overhead when disabled)
+ * Activated only when EV_TRACE=1 or TPU_ENABLE_PMU=1 in environment.
+ * Emits a single-frame snapshot (EV_TRACE_FRAME, default 30) buffered in RAM
+ * and flushed to stdout at the end of that frame.
+ * -------------------------------------------------------------------------- */
+static int g_ev_trace_enabled = 0;
+static int g_ev_trace_target_frame = 30;
+static int g_ev_trace_emitted = 0;
+static int g_ev_trace_emit_tpu_wall = 0;
+
+static pthread_mutex_t g_ev_trace_mu = PTHREAD_MUTEX_INITIALIZER;
+static double g_ev_last_vpss1_ms = 0.0;
+static double g_ev_last_osd_ms = 0.0;
+static double g_ev_last_venc_send_ms = 0.0;
+static double g_ev_last_venc_get_ms = 0.0;
+static double g_ev_last_rtsp_ms = 0.0;
+static double g_ev_last_ipc_ms = 0.0;
+static int g_ev_has_vpss1 = 0;
+static int g_ev_has_osd = 0;
+static int g_ev_has_venc_send = 0;
+static int g_ev_has_venc_get = 0;
+static int g_ev_has_rtsp = 0;
+static int g_ev_has_ipc = 0;
+
+static inline double ev_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static inline double ev_clamp0(double v) {
+    return (v < 0.0) ? 0.0 : v;
+}
+
+static void ev_trace_init(void) {
+    const char *ev = getenv("EV_TRACE");
+    const char *pmu = getenv("TPU_ENABLE_PMU");
+    int ev_on = (ev && strcmp(ev, "1") == 0);
+    int pmu_on = (pmu && strcmp(pmu, "1") == 0);
+    g_ev_trace_enabled = (ev_on || pmu_on) ? 1 : 0;
+    /* Emit wall-clock tpu_tiu only when TPU_ENABLE_PMU is off so hardware PMU bars stay intact */
+    g_ev_trace_emit_tpu_wall = (ev_on && !pmu_on) ? 1 : 0;
+    const char *frm = getenv("EV_TRACE_FRAME");
+    if (frm && frm[0] != '\0') {
+        int parsed = atoi(frm);
+        if (parsed >= 1) g_ev_trace_target_frame = parsed;
+    }
+    g_ev_trace_emitted = 0;
+}
+
+static inline void ev_trace_span(int frame, const char *track, const char *label,
+                                 double start_rel_ms, double dur_ms) {
+    printf("[EV_TRACE] {\\"frame\\":%d,\\"track\\":\\"%s\\",\\"label\\":\\"%s\\",\\"start_ms\\":%.2f,\\"dur_ms\\":%.2f}\\n",
+           frame, track, label, ev_clamp0(start_rel_ms), ev_clamp0(dur_ms));
+}
+
+static inline void ev_trace_summary(int frame, double frame_ms, double cpu_ms) {
+    printf("[EV_TRACE] {\\"frame\\":%d,\\"frame_ms\\":%.2f,\\"cpu_ms\\":%.2f}\\n",
+           frame, ev_clamp0(frame_ms), ev_clamp0(cpu_ms));
+    fflush(stdout);
+}
+
+static inline void ev_trace_counter_tpu(double t_ms, float tpu_util_pct) {
+    double util = (double)tpu_util_pct;
+    if (util < 0.0) util = 0.0;
+    if (util > 100.0) util = 100.0;
+    printf("[EV_TRACE] {\\"t_ms\\":%.2f,\\"tpu_util_pct\\":%.1f}\\n",
+           ev_clamp0(t_ms), util);
+}
+
+typedef struct {
+    int active;
+    int frame;
+    double t0_ms;
+    double vpss0_s, vpss0_e;
+    double pre_s, pre_e;
+    double tpu_s, tpu_e;
+    double post_s, post_e;
+    double ipc_s, ipc_e;
+    int has_vpss0, has_pre, has_tpu, has_post, has_ipc;
+} ev_trace_snap_t;
+
+static void ev_trace_flush_snapshot(const ev_trace_snap_t *s, double frame_end_ms, float tpu_util_pct) {
+    if (!s || !s->active) return;
+    double vpss1_ms = 0.0, osd_ms = 0.0, venc_send_ms = 0.0, venc_get_ms = 0.0, rtsp_ms = 0.0, ipc_async_ms = 0.0;
+    int has_vpss1 = 0, has_osd = 0, has_venc_send = 0, has_venc_get = 0, has_rtsp = 0, has_ipc_async = 0;
+
+    pthread_mutex_lock(&g_ev_trace_mu);
+    vpss1_ms = g_ev_last_vpss1_ms; has_vpss1 = g_ev_has_vpss1;
+    osd_ms = g_ev_last_osd_ms; has_osd = g_ev_has_osd;
+    venc_send_ms = g_ev_last_venc_send_ms; has_venc_send = g_ev_has_venc_send;
+    venc_get_ms = g_ev_last_venc_get_ms; has_venc_get = g_ev_has_venc_get;
+    rtsp_ms = g_ev_last_rtsp_ms; has_rtsp = g_ev_has_rtsp;
+    ipc_async_ms = g_ev_last_ipc_ms; has_ipc_async = g_ev_has_ipc;
+    pthread_mutex_unlock(&g_ev_trace_mu);
+
+    double cpu_ms = 0.0;
+    double cursor = 0.0;
+
+    if (s->has_vpss0) {
+        double d = ev_clamp0(s->vpss0_e - s->vpss0_s);
+        ev_trace_span(s->frame, "mmf", "VPSS GetChnFrame (Chn0)", s->vpss0_s - s->t0_ms, d);
+        cursor = ev_clamp0(s->vpss0_e - s->t0_ms);
+    }
+    if (has_vpss1 && vpss1_ms > 0.0) {
+        ev_trace_span(s->frame, "mmf", "VPSS GetChnFrame (Chn1)", 0.0, vpss1_ms);
+    }
+    if (s->has_pre) {
+        double d = ev_clamp0(s->pre_e - s->pre_s);
+        ev_trace_span(s->frame, "cpu_pre", "Input Prep / DMA Pull", s->pre_s - s->t0_ms, d);
+        cpu_ms += d;
+        cursor = ev_clamp0(s->pre_e - s->t0_ms);
+    }
+    if (s->has_tpu) {
+        double tpu_rel = ev_clamp0(s->tpu_s - s->t0_ms);
+        double tpu_d = ev_clamp0(s->tpu_e - s->tpu_s);
+        if (g_ev_trace_emit_tpu_wall) {
+            ev_trace_span(s->frame, "tpu_tiu", "TPU Forward (wall)", tpu_rel, tpu_d);
+        }
+        ev_trace_counter_tpu(tpu_rel + tpu_d * 0.5, tpu_util_pct);
+        cursor = tpu_rel + tpu_d;
+    }
+    if (s->has_post) {
+        double d = ev_clamp0(s->post_e - s->post_s);
+        if (s->has_ipc) {
+            double ipc_d = ev_clamp0(s->ipc_e - s->ipc_s);
+            if (d > ipc_d) d -= ipc_d;
+        }
+        ev_trace_span(s->frame, "cpu_post", "Postprocess / NMS", s->post_s - s->t0_ms, d);
+        cpu_ms += d;
+        cursor = ev_clamp0(s->post_s - s->t0_ms) + d;
+    }
+    if (has_osd && osd_ms > 0.0) {
+        ev_trace_span(s->frame, "cpu_post", "OSD / Draw Overlay", cursor, osd_ms);
+        cpu_ms += osd_ms;
+        cursor += osd_ms;
+    }
+    double venc_d = (has_venc_send ? venc_send_ms : 0.0) + (has_venc_get ? venc_get_ms : 0.0);
+    if (venc_d > 0.0) {
+        ev_trace_span(s->frame, "cpu_post", "VENC Encode", cursor, venc_d);
+        cpu_ms += venc_d;
+        cursor += venc_d;
+    }
+    if (has_rtsp && rtsp_ms > 0.0) {
+        ev_trace_span(s->frame, "cpu_post", "RTSP Push", cursor, rtsp_ms);
+        cpu_ms += rtsp_ms;
+        cursor += rtsp_ms;
+    }
+    if (s->has_ipc) {
+        double d = ev_clamp0(s->ipc_e - s->ipc_s);
+        ev_trace_span(s->frame, "cpu_post", "Mailbox IPC", s->ipc_s - s->t0_ms, d);
+        cpu_ms += d;
+        cursor = ev_clamp0(s->ipc_e - s->t0_ms);
+    } else if (has_ipc_async && ipc_async_ms > 0.0) {
+        ev_trace_span(s->frame, "cpu_post", "Mailbox IPC", cursor, ipc_async_ms);
+        cpu_ms += ipc_async_ms;
+        cursor += ipc_async_ms;
+    }
+
+    double frame_ms = ev_clamp0(frame_end_ms - s->t0_ms);
+    if (cursor > frame_ms) frame_ms = cursor;
+    ev_trace_summary(s->frame, frame_ms, cpu_ms);
+}
+
 static void force_hw_release_minimal(void) {
     MMF_CHN_S vi_s = { .enModId = CVI_ID_VI, .s32DevId = VI_DEV_ID, .s32ChnId = VI_CHN_ID };
     MMF_CHN_S vp_d = { .enModId = CVI_ID_VPSS, .s32DevId = 0, .s32ChnId = 0 };
@@ -1621,7 +1786,9 @@ static void *venc_feed_thread(void *arg) {
     printf("[INFO] VPSS Chn 1 -> YUV OSD -> VENC feeder thread started\\n");
     while (g_running) {
         VIDEO_FRAME_INFO_S vframe;
+        double ev_v1_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
         CVI_S32 ret = CVI_VPSS_GetChnFrame(0, 1, &vframe, 300);
+        double ev_v1_e = g_ev_trace_enabled ? ev_now_ms() : 0.0;
         if (ret != CVI_SUCCESS) {
             if (!get_err_logged) {
                 printf("[WARN] VPSS Chn 1 GetChnFrame failed: 0x%x\\n", (unsigned int)ret);
@@ -1630,9 +1797,22 @@ static void *venc_feed_thread(void *arg) {
             usleep(10000);
             continue;
         }
-${osdNode ? '        osd_apply_boxes_nv21(&vframe);' : ''}
+${osdNode ? `        double ev_osd_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
+        osd_apply_boxes_nv21(&vframe);
+        double ev_osd_e = g_ev_trace_enabled ? ev_now_ms() : 0.0;` : ''}
+        double ev_vs_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
         CVI_S32 sret = CVI_VENC_SendFrame(0, &vframe, 200);
+        double ev_vs_e = g_ev_trace_enabled ? ev_now_ms() : 0.0;
         CVI_VPSS_ReleaseChnFrame(0, 1, &vframe);
+        if (g_ev_trace_enabled && !g_ev_trace_emitted) {
+            pthread_mutex_lock(&g_ev_trace_mu);
+            g_ev_last_vpss1_ms = ev_clamp0(ev_v1_e - ev_v1_s);
+            g_ev_has_vpss1 = 1;
+${osdNode ? '            g_ev_last_osd_ms = ev_clamp0(ev_osd_e - ev_osd_s);\n            g_ev_has_osd = 1;' : ''}
+            g_ev_last_venc_send_ms = ev_clamp0(ev_vs_e - ev_vs_s);
+            g_ev_has_venc_send = 1;
+            pthread_mutex_unlock(&g_ev_trace_mu);
+        }
         if (sret == CVI_SUCCESS) {
             g_venc_send_ok++;
         } else {
@@ -1734,6 +1914,7 @@ static int send_mailbox_ipc(${structName} msg) {
     cmd.block = IPC_BLOCKING;
     cmd.resv.mstime = IPC_TIMEOUT_MS;
     cmd.param_ptr = msg.raw;
+    double ev_ipc_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
     if (ioctl(g_mailbox_fd, CMDQU_SEND, &cmd) < 0) {
         g_mailbox_ok = 0;
         if (!mailbox_err_logged) {
@@ -1741,6 +1922,13 @@ static int send_mailbox_ipc(${structName} msg) {
             mailbox_err_logged = 1;
         }
         return -1;
+    }
+    if (g_ev_trace_enabled && !g_ev_trace_emitted) {
+        double ev_ipc_d = ev_clamp0(ev_now_ms() - ev_ipc_s);
+        pthread_mutex_lock(&g_ev_trace_mu);
+        g_ev_last_ipc_ms = ev_ipc_d;
+        g_ev_has_ipc = 1;
+        pthread_mutex_unlock(&g_ev_trace_mu);
     }
     g_mailbox_ok = 1;
     g_rtos_util_est = 15.0f;
@@ -2308,13 +2496,16 @@ ${codec !== 'H.264' && rtspNode ? '    printf("[WARN] Built-in RFC-6184 RTP pack
             }
             /* SG2000/CVI SDK requires u32PackCount to specify the allocated capacity of pstPack */
             stStream.u32PackCount = stStat.u32CurPacks;
+            double ev_vg_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
             last_gret = CVI_VENC_GetStream(0, &stStream, 200);
+            double ev_vg_e = g_ev_trace_enabled ? ev_now_ms() : 0.0;
             if (last_gret == CVI_SUCCESS) {
                 total_frames++;
                 size_t frame_bytes = 0;
 ${
   rtspNode && codec === 'H.264'
     ? `                uint32_t ts = rtsp_rtp_ts_90khz();
+                double ev_rtsp_s = g_ev_trace_enabled ? ev_now_ms() : 0.0;
                 for (uint32_t i = 0; i < stStream.u32PackCount; i++) {
                     if (stStream.pstPack[i].u32Len > stStream.pstPack[i].u32Offset) {
                         const uint8_t *p = stStream.pstPack[i].pu8Addr + stStream.pstPack[i].u32Offset;
@@ -2322,11 +2513,26 @@ ${
                         frame_bytes += (size_t)l;
                         rtsp_push_h264_annexb(p, (size_t)l, ts, (i + 1 == stStream.u32PackCount) ? 1 : 0);
                     }
+                }
+                double ev_rtsp_e = g_ev_trace_enabled ? ev_now_ms() : 0.0;
+                if (g_ev_trace_enabled && !g_ev_trace_emitted) {
+                    pthread_mutex_lock(&g_ev_trace_mu);
+                    g_ev_last_venc_get_ms = ev_clamp0(ev_vg_e - ev_vg_s);
+                    g_ev_has_venc_get = 1;
+                    g_ev_last_rtsp_ms = ev_clamp0(ev_rtsp_e - ev_rtsp_s);
+                    g_ev_has_rtsp = 1;
+                    pthread_mutex_unlock(&g_ev_trace_mu);
                 }`
     : `                for (uint32_t i = 0; i < stStream.u32PackCount; i++) {
                     if (stStream.pstPack[i].u32Len > stStream.pstPack[i].u32Offset) {
                         frame_bytes += (size_t)(stStream.pstPack[i].u32Len - stStream.pstPack[i].u32Offset);
                     }
+                }
+                if (g_ev_trace_enabled && !g_ev_trace_emitted) {
+                    pthread_mutex_lock(&g_ev_trace_mu);
+                    g_ev_last_venc_get_ms = ev_clamp0(ev_vg_e - ev_vg_s);
+                    g_ev_has_venc_get = 1;
+                    pthread_mutex_unlock(&g_ev_trace_mu);
                 }`
 }
                 total_bytes_all += frame_bytes;
@@ -3252,6 +3458,7 @@ ${storageNode ? '    pthread_t rec_tid = 0;\n    int rec_started = 0;' : ''}
     atexit(cleanup_pipeline);
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    ev_trace_init();
 
     printf("[INFO] Starting DuoS Vision Studio app: %s (pid=%d)\\n", "${safeProjectName}", (int)getpid());
     if (init_vb_and_sys() != 0) goto out;
@@ -3370,7 +3577,21 @@ ${
 
     while (g_running) {
         VIDEO_FRAME_INFO_S frame;
+        ev_trace_snap_t ev_snap;
+        memset(&ev_snap, 0, sizeof(ev_snap));
+        int ev_this_frame = (g_ev_trace_enabled && !g_ev_trace_emitted &&
+                             (int)(g_vpss_chn0_frames + 1) == g_ev_trace_target_frame);
+        if (ev_this_frame) {
+            ev_snap.active = 1;
+            ev_snap.frame = g_ev_trace_target_frame;
+            ev_snap.t0_ms = ev_now_ms();
+            ev_snap.vpss0_s = ev_snap.t0_ms;
+        }
         CVI_S32 vpss_ret = CVI_VPSS_GetChnFrame(0, 0, &frame, 1000);
+        if (ev_this_frame) {
+            ev_snap.vpss0_e = ev_now_ms();
+            ev_snap.has_vpss0 = 1;
+        }
         if (vpss_ret == CVI_SUCCESS) {
             g_vpss_chn0_frames++;
             if (g_vpss_chn0_frames == 1 || g_vpss_chn0_frames == 30) {
@@ -3412,6 +3633,9 @@ ${
     ? isScrfd
       ? `            static time_t last_ai_log = 0;
             static struct timespec last_det_pub = { 0, 0 };
+            if (ev_this_frame) {
+                ev_snap.pre_s = ev_now_ms();
+            }
             if (g_ai_params_dirty && g_tdl_handle) {
                 g_ai_params_dirty = 0;
                 CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
@@ -3420,12 +3644,22 @@ ${
             }
             struct timespec t_ai0, t_ai1;
             clock_gettime(CLOCK_MONOTONIC, &t_ai0);
+            if (ev_this_frame) {
+                ev_snap.pre_e = ev_now_ms();
+                ev_snap.has_pre = 1;
+                ev_snap.tpu_s = ev_snap.pre_e;
+            }
             cvtdl_face_t face_meta;
             memset(&face_meta, 0, sizeof(face_meta));
             CVI_S32 ai_ret = g_tdl_handle
                 ? CVI_TDL_FaceDetection(g_tdl_handle, &frame, ${tdlModelEnum}, &face_meta)
                 : CVI_FAILURE;
             clock_gettime(CLOCK_MONOTONIC, &t_ai1);
+            if (ev_this_frame) {
+                ev_snap.tpu_e = ev_now_ms();
+                ev_snap.has_tpu = 1;
+                ev_snap.post_s = ev_snap.tpu_e;
+            }
             float infer_ms = (float)((t_ai1.tv_sec - t_ai0.tv_sec) * 1000.0 + (t_ai1.tv_nsec - t_ai0.tv_nsec) / 1000000.0);
             g_last_infer_ms = infer_ms;
             if (g_measured_fps > 0.5f) {
@@ -3500,7 +3734,9 @@ ${storageNode && recTriggerConnected ? '                if (face_meta.size > 0) 
                     msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
                     msg.fields.y_norm   = (uint8_t)((cy / fh) * 255.0f);
                     msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
+                    if (ev_this_frame) { ev_snap.ipc_s = ev_now_ms(); }
                     send_mailbox_ipc(msg);
+                    if (ev_this_frame) { ev_snap.ipc_e = ev_now_ms(); ev_snap.has_ipc = 1; }
                 }
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
@@ -3517,7 +3753,9 @@ ${storageNode && recTriggerConnected ? '                if (face_meta.size > 0) 
                     }
                 }
                 CVI_TDL_Free(&face_meta);
+                if (ev_this_frame) { ev_snap.post_e = ev_now_ms(); ev_snap.has_post = 1; }
             } else {
+                if (ev_this_frame) { ev_snap.post_e = ev_now_ms(); ev_snap.has_post = 1; }
                 g_last_det_count = 0;
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
@@ -3528,6 +3766,9 @@ ${storageNode && recTriggerConnected ? '                if (face_meta.size > 0) 
             }`
       : `            static time_t last_ai_log = 0;
             static struct timespec last_det_pub = { 0, 0 };
+            if (ev_this_frame) {
+                ev_snap.pre_s = ev_now_ms();
+            }
             if (g_ai_params_dirty && g_tdl_handle) {
                 g_ai_params_dirty = 0;
                 CVI_TDL_SetModelThreshold(g_tdl_handle, ${tdlModelEnum}, g_conf_threshold);
@@ -3536,12 +3777,22 @@ ${storageNode && recTriggerConnected ? '                if (face_meta.size > 0) 
             }
             struct timespec t_ai0, t_ai1;
             clock_gettime(CLOCK_MONOTONIC, &t_ai0);
+            if (ev_this_frame) {
+                ev_snap.pre_e = ev_now_ms();
+                ev_snap.has_pre = 1;
+                ev_snap.tpu_s = ev_snap.pre_e;
+            }
             cvtdl_object_t obj_meta;
             memset(&obj_meta, 0, sizeof(obj_meta));
             CVI_S32 ai_ret = g_tdl_handle
                 ? CVI_TDL_Detection(g_tdl_handle, &frame, ${tdlModelEnum}, &obj_meta)
                 : CVI_FAILURE;
             clock_gettime(CLOCK_MONOTONIC, &t_ai1);
+            if (ev_this_frame) {
+                ev_snap.tpu_e = ev_now_ms();
+                ev_snap.has_tpu = 1;
+                ev_snap.post_s = ev_snap.tpu_e;
+            }
             float infer_ms = (float)((t_ai1.tv_sec - t_ai0.tv_sec) * 1000.0 + (t_ai1.tv_nsec - t_ai0.tv_nsec) / 1000000.0);
             g_last_infer_ms = infer_ms;
             if (g_measured_fps > 0.5f) {
@@ -3619,7 +3870,9 @@ ${hasClassFilter ? '                            if (!is_class_enabled(obj_meta.i
                     msg.fields.x_norm   = (uint8_t)((cx / fw) * 255.0f);
                     msg.fields.y_norm   = (uint8_t)((cy / fh) * 255.0f);
                     msg.fields.conf_pct = (uint8_t)(best->bbox.score * 100.0f);
+                    if (ev_this_frame) { ev_snap.ipc_s = ev_now_ms(); }
                     send_mailbox_ipc(msg);
+                    if (ev_this_frame) { ev_snap.ipc_e = ev_now_ms(); ev_snap.has_ipc = 1; }
                 }
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
@@ -3636,7 +3889,9 @@ ${hasClassFilter ? '                            if (!is_class_enabled(obj_meta.i
                     }
                 }
                 CVI_TDL_Free(&obj_meta);
+                if (ev_this_frame) { ev_snap.post_e = ev_now_ms(); ev_snap.has_post = 1; }
             } else {
+                if (ev_this_frame) { ev_snap.post_e = ev_now_ms(); ev_snap.has_post = 1; }
                 g_last_det_count = 0;
                 time_t now_ai = time(NULL);
                 if (now_ai - last_ai_log >= 1) {
@@ -3648,6 +3903,11 @@ ${hasClassFilter ? '                            if (!is_class_enabled(obj_meta.i
     : ''
 }
             CVI_VPSS_ReleaseChnFrame(0, 0, &frame);
+            if (ev_this_frame) {
+                double ev_frame_end = ev_now_ms();
+                g_ev_trace_emitted = 1;
+                ev_trace_flush_snapshot(&ev_snap, ev_frame_end, g_tpu_util_pct);
+            }
         } else {
             g_last_vpss_err = vpss_ret;
             usleep(10000);
@@ -3695,6 +3955,7 @@ ${
     : ''
 }
         unlink(DUOS_PID_FILE);
+        fflush(stdout);
         _exit(0);
     }
 ${vencNode && osdNode ? '    if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}

@@ -429,6 +429,38 @@ export function deleteProject(slug: string): void {
   deleteProjectIndex(safeSlug);
 }
 
+export function renameProject(slug: string, newNameRaw: string): ProjectMetadata {
+  const safeSlug = sanitizeSlug(slug);
+  const newName = String(newNameRaw || '').trim().slice(0, 120);
+  if (!newName) {
+    throw new Error('Project name cannot be empty.');
+  }
+  const dir = resolveProjectDir(safeSlug);
+  const metaPath = path.join(dir, 'project.json');
+  if (!fs.existsSync(metaPath)) {
+    throw new Error(`Project "${safeSlug}" not found.`);
+  }
+  const current = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ProjectMetadata;
+  const updated: ProjectMetadata = {
+    ...current,
+    name: newName,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileAtomic(metaPath, JSON.stringify(updated, null, 2));
+  upsertProjectIndex({
+    slug: safeSlug,
+    name: updated.name,
+    description: updated.description || '',
+    folderPath: `./projects/${safeSlug}`,
+    targetOs: updated.targetOs || 'buildroot',
+    board: updated.board || 'Milk-V Duo S (SG2000)',
+    activeMode: updated.activeMode || 'big_core',
+    boardIp: updated.boardIp || '192.168.42.1',
+    updatedAt: updated.updatedAt,
+  });
+  return updated;
+}
+
 export function writeSingleProjectFile(
   slug: string,
   relPath: string,

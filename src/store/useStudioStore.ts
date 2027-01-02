@@ -887,6 +887,11 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
 
   hydrateProject: (bundle) => {
+    try {
+      window.localStorage.setItem('duos:lastProjectSlug', bundle.project.slug);
+    } catch {
+      // ignore storage errors
+    }
     const cur = get();
     const migrated = migrateLegacyVpssPorts(bundle.graph.nodes, bundle.graph.edges);
     const restored = restorePortMetadata(migrated.nodes);

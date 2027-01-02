@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowSyncRegular, DeleteRegular, DismissRegular, FolderOpenRegular } from '@fluentui/react-icons';
+import {
+  ArrowSyncRegular,
+  CheckmarkRegular,
+  DeleteRegular,
+  DismissRegular,
+  EditRegular,
+  FolderOpenRegular,
+} from '@fluentui/react-icons';
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { J3_PINS, J4_PINS, PIN_CATEGORY_META } from '../shared/pinout.ts';
 import { PinDefinition } from '../shared/types.ts';
@@ -225,6 +232,11 @@ function ProjectsModalBody() {
   const [newSlug, setNewSlug] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [creating, setCreating] = useState(false);
+  const [editingSlug, setEditingSlug] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{ slug: string; name: string } | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const activeSlug = useStudioStore((s) => s.project.slug);
   const hydrateProject = useStudioStore((s) => s.hydrateProject);
@@ -279,18 +291,75 @@ function ProjectsModalBody() {
     setActiveModal(null);
   };
 
-  const handleDelete = async (slug: string) => {
-    if (slug === activeSlug) {
-      setError('Cannot delete the currently active project. Open another project first.');
+  const startRename = (slug: string, currentName: string) => {
+    setEditingSlug(slug);
+    setEditingName(currentName);
+    setError(null);
+  };
+
+  const commitRename = async (slug: string) => {
+    const trimmed = editingName.trim();
+    if (!trimmed) {
+      setError('Project name cannot be empty.');
       return;
     }
+    setRenaming(true);
     setError(null);
     try {
-      const resp = await fetch(`/api/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const resp = await fetch(`/api/projects/${encodeURIComponent(slug)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setEditingSlug(null);
+      setEditingName('');
+      if (slug === activeSlug) {
+        useStudioStore.setState((s) => ({
+          project: { ...s.project, name: trimmed, updatedAt: data.project?.updatedAt || s.project.updatedAt },
+        }));
+      }
       await fetchProjects();
     } catch (err) {
-      setError(`Failed to delete "${slug}": ${(err as Error).message}`);
+      setError(`Failed to rename "${slug}": ${(err as Error).message}`);
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const confirmDeleteProject = async () => {
+    if (!pendingDelete) return;
+    const targetSlug = pendingDelete.slug;
+    setDeleting(true);
+    setError(null);
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(targetSlug)}`, { method: 'DELETE' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setPendingDelete(null);
+      try {
+        if (window.localStorage.getItem('duos:lastProjectSlug') === targetSlug) {
+          window.localStorage.removeItem('duos:lastProjectSlug');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      const listResp = await fetch('/api/projects');
+      const listData = listResp.ok ? await listResp.json() : { projects: [] };
+      const remaining = (listData.projects ?? []) as typeof projects;
+      setProjects(remaining);
+      if (targetSlug === activeSlug && remaining.length > 0) {
+        const nextResp = await fetch(`/api/projects/${encodeURIComponent(remaining[0].slug)}`);
+        if (nextResp.ok) {
+          const nextBundle = await nextResp.json();
+          hydrateProject(nextBundle);
+        }
+      }
+    } catch (err) {
+      setError(`Failed to delete "${targetSlug}": ${(err as Error).message}`);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -347,63 +416,172 @@ function ProjectsModalBody() {
         ) : projects.length === 0 ? (
           <div className="p-4 text-slate-500 text-center">No projects indexed yet.</div>
         ) : (
-          projects.map((p) => (
-            <div key={p.slug} className="p-3 flex items-center justify-between gap-3 hover:bg-[#F0FDF4]">
-              <div className="flex items-center gap-2 min-w-0">
-                <FolderOpenRegular className="w-4 h-4 text-[#107C41] shrink-0" />
-                <div className="min-w-0">
-                  <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5 flex-wrap">
-                    <span>{p.name}</span>
-                    {p.slug === activeSlug && (
-                      <span className="text-[10px] font-mono text-[#107C41]">(active)</span>
-                    )}
-                    {p.buildStatus?.hasArtifacts ? (
-                      <span
-                        title={
-                          p.buildStatus.isOutdated
-                            ? `Previously built${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''} — modified since last build`
-                            : `Built & ready${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''}`
-                        }
-                        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${
-                          p.buildStatus.isOutdated
-                            ? 'bg-amber-50 border-amber-300 text-amber-800'
-                            : 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                        }`}
+          projects.map((p) => {
+            const isEditing = editingSlug === p.slug;
+            return (
+              <div
+                key={p.slug}
+                onClick={() => {
+                  if (!isEditing) void openProject(p.slug);
+                }}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (!isEditing && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    void openProject(p.slug);
+                  }
+                }}
+                className={`p-3 flex items-center justify-between gap-3 transition-colors ${
+                  isEditing ? 'bg-slate-50 cursor-default' : 'hover:bg-[#F0FDF4] cursor-pointer'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <FolderOpenRegular className="w-4 h-4 text-[#107C41] shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    {isEditing ? (
+                      <div
+                        className="flex items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        {p.buildStatus.isOutdated ? 'Built · Outdated' : 'Built'}
-                      </span>
+                        <input
+                          type="text"
+                          value={editingName}
+                          onChange={(e) => setEditingName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void commitRename(p.slug);
+                            } else if (e.key === 'Escape') {
+                              setEditingSlug(null);
+                              setEditingName('');
+                            }
+                          }}
+                          autoFocus
+                          disabled={renaming}
+                          className="h-7 flex-1 min-w-0 px-2 text-xs border border-[#107C41] bg-white rounded focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={renaming}
+                          onClick={() => void commitRename(p.slug)}
+                          title="Save name"
+                          className="h-7 w-7 inline-flex items-center justify-center rounded bg-[#107C41] text-white hover:bg-[#0C5E31] disabled:opacity-50"
+                        >
+                          <CheckmarkRegular className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={renaming}
+                          onClick={() => {
+                            setEditingSlug(null);
+                            setEditingName('');
+                          }}
+                          title="Cancel"
+                          className="h-7 w-7 inline-flex items-center justify-center rounded border border-slate-300 bg-white text-slate-600 hover:bg-slate-100"
+                        >
+                          <DismissRegular className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     ) : (
-                      <span className="px-1.5 py-0.5 rounded border bg-slate-50 border-slate-200 text-slate-500 text-[9.5px] font-medium">
-                        Not built
-                      </span>
+                      <div className="font-semibold text-slate-900 truncate flex items-center gap-1.5 flex-wrap">
+                        <span>{p.name}</span>
+                        {p.slug === activeSlug && (
+                          <span className="text-[10px] font-mono text-[#107C41]">(active)</span>
+                        )}
+                        {p.buildStatus?.hasArtifacts ? (
+                          <span
+                            title={
+                              p.buildStatus.isOutdated
+                                ? `Previously built${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''} — modified since last build`
+                                : `Built & ready${p.buildStatus.lastBuiltAt ? ` (${new Date(p.buildStatus.lastBuiltAt).toLocaleString()})` : ''}`
+                            }
+                            className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold ${
+                              p.buildStatus.isOutdated
+                                ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                            }`}
+                          >
+                            {p.buildStatus.isOutdated ? 'Built · Outdated' : 'Built'}
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded border bg-slate-50 border-slate-200 text-slate-500 text-[9.5px] font-medium">
+                            Not built
+                          </span>
+                        )}
+                      </div>
                     )}
+                    <div className="font-mono text-[10.5px] text-slate-500 mt-0.5">{p.folderPath}</div>
                   </div>
-                  <div className="font-mono text-[10.5px] text-slate-500">{p.folderPath}</div>
                 </div>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void openProject(p.slug)}
-                  className="px-2.5 py-1 border border-emerald-300 bg-white text-[#0C5E31] font-medium hover:bg-[#DCFCE7]"
-                >
-                  Open
-                </button>
-                {p.slug !== activeSlug && (
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(p.slug)}
-                    title="Delete project"
-                    className="p-1 text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200"
+                {!isEditing && (
+                  <div
+                    className="flex items-center gap-1.5 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    <DeleteRegular className="w-4 h-4" />
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => startRename(p.slug, p.name)}
+                      title="Rename project"
+                      className="p-1.5 text-slate-600 hover:text-[#107C41] hover:bg-emerald-50 border border-slate-200 rounded"
+                    >
+                      <EditRegular className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDelete({ slug: p.slug, name: p.name })}
+                      title="Remove project"
+                      className="p-1.5 text-red-600 hover:bg-red-50 border border-slate-200 hover:border-red-200 rounded"
+                    >
+                      <DeleteRegular className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
+
+      {pendingDelete && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deleting) setPendingDelete(null);
+          }}
+        >
+          <div
+            className="w-full max-w-sm rounded-lg border border-slate-200 bg-white shadow-2xl p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-semibold text-slate-900">Remove Project?</h3>
+            <p className="text-xs leading-relaxed text-slate-600">
+              Are you sure you want to remove{' '}
+              <span className="font-semibold text-slate-900">&ldquo;{pendingDelete.name}&rdquo;</span>?
+              This will permanently delete{' '}
+              <code className="font-mono bg-slate-100 px-1 rounded">./projects/{pendingDelete.slug}/</code>.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setPendingDelete(null)}
+                className="h-8 px-3 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void confirmDeleteProject()}
+                className="h-8 px-3 rounded bg-red-600 hover:bg-red-700 text-white text-xs font-semibold disabled:opacity-60"
+              >
+                {deleting ? 'Removing...' : 'Remove'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

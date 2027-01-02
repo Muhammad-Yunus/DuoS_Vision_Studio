@@ -16,6 +16,7 @@ import {
   projectExists,
   readProjectBuildStatus,
   readProjectBundle,
+  renameProject,
   resolveProjectDir,
   resolveSafeProjectFile,
   sanitizeSlug,
@@ -59,6 +60,7 @@ import {
   deleteBoardFile,
   detectToolchains,
   downloadBoardFile,
+  downloadBoardFolderZip,
   fetchBoardLogs,
   rebootBoard,
   generateLocalSshKey,
@@ -268,6 +270,17 @@ async function startServer() {
       res.json(saved);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/projects/:slug', (req, res) => {
+    try {
+      const { name } = req.body as { name?: string };
+      const updated = renameProject(req.params.slug, String(name || ''));
+      res.json({ ok: true, project: updated });
+    } catch (err) {
+      const msg = (err as Error).message;
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
   });
 
@@ -908,6 +921,34 @@ async function startServer() {
         return;
       }
       res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${result.fileName.replace(/["\r\n]/g, '_')}"`
+      );
+      res.send(result.data);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/files/download-folder', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, folderPath } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        folderPath?: string;
+      };
+      const result = await downloadBoardFolderZip(String(boardIp || ''), String(folderPath || ''), {
+        sshUser,
+        sshPort,
+      });
+      if (!result.ok || !result.data) {
+        res.status(422).json({ ok: false, error: result.error || 'Failed to zip and download folder.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/zip');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader(
         'Content-Disposition',

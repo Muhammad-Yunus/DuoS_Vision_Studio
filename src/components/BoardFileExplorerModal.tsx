@@ -133,28 +133,42 @@ export function BoardFileExplorerModal({
     if (!sshOk || busyPath) return;
     setBusyPath(entry.path);
     setError(null);
+    const isDir = entry.type === 'dir';
+    if (isDir) {
+      setNotice(`Zipping folder ${entry.name}...`);
+    }
     try {
-      const resp = await fetch('/api/board/files/download', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ boardIp, sshUser, sshPort, filePath: entry.path }),
-      });
+      const resp = await fetch(
+        isDir ? '/api/board/files/download-folder' : '/api/board/files/download',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            isDir
+              ? { boardIp, sshUser, sshPort, folderPath: entry.path }
+              : { boardIp, sshUser, sshPort, filePath: entry.path }
+          ),
+        }
+      );
       if (!resp.ok) {
         const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+        setNotice(null);
         setError(errData.error || `Failed to download ${entry.name} (HTTP ${resp.status})`);
         return;
       }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
+      const downloadName = isDir ? `${entry.name}.zip` : entry.name;
       const a = document.createElement('a');
       a.href = url;
-      a.download = entry.name;
+      a.download = downloadName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setNotice(`Downloaded ${entry.name}`);
+      setNotice(`Downloaded ${downloadName}`);
     } catch (err) {
+      setNotice(null);
       setError((err as Error).message);
     } finally {
       setBusyPath(null);
@@ -391,17 +405,20 @@ export function BoardFileExplorerModal({
                           </div>
                         ) : (
                           <div className="inline-flex items-center gap-1">
-                            {!isDir && (
-                              <button
-                                type="button"
-                                disabled={isBusy || busyPath !== null}
-                                onClick={() => void handleDownload(entry)}
-                                title={`Download ${entry.name}`}
-                                className="h-6 w-6 inline-flex items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-[#ECFDF5] hover:border-[#107C41]/40 hover:text-[#107C41] disabled:opacity-40"
-                              >
+                            <button
+                              type="button"
+                              disabled={isBusy || busyPath !== null}
+                              onClick={() => void handleDownload(entry)}
+                              title={isDir ? `Download ${entry.name} as .zip` : `Download ${entry.name}`}
+                              className="h-6 px-1.5 inline-flex items-center justify-center gap-1 rounded border border-slate-200 bg-white text-slate-600 hover:bg-[#ECFDF5] hover:border-[#107C41]/40 hover:text-[#107C41] disabled:opacity-40"
+                            >
+                              {isBusy ? (
+                                <ArrowSyncRegular className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
                                 <ArrowDownloadRegular className="w-3.5 h-3.5" />
-                              </button>
-                            )}
+                              )}
+                              {isDir && <span className="text-[9.5px] font-mono">.zip</span>}
+                            </button>
                             {!isDir && (
                               <button
                                 type="button"
