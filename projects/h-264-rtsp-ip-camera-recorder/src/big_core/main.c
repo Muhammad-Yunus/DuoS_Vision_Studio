@@ -94,7 +94,7 @@ extern ISP_SNS_OBJ_S stSnsOv5647_Obj;
 #define REC_ENABLED         1
 #define REC_MODE            "VIDEO"
 #define REC_DIR             "/mnt/data/recordings"
-#define REC_TRIGGER         "ON_DETECTION"
+#define REC_TRIGGER         "INTERVAL"
 #define REC_INTERVAL_SEC    5
 #define REC_DURATION_SEC    10
 #define REC_MAX_FILES       1
