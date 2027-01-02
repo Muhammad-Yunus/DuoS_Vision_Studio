@@ -56,13 +56,16 @@ import {
   CameraSetupAction,
   checkBoardConnection,
   controlBoardApp,
+  deleteBoardFile,
   detectToolchains,
+  downloadBoardFile,
   fetchBoardLogs,
   rebootBoard,
   generateLocalSshKey,
   getCachedToolchains,
   installBoardRunnerAndMqtt,
   installSshKeyToBoard,
+  listBoardFiles,
   listRemoteBoardDir,
   listRemoteBoardModels,
   probeRtspEndpoint,
@@ -861,6 +864,76 @@ async function startServer() {
       res.status(result.ok ? 200 : 422).json(result);
     } catch (err) {
       res.status(500).json({ ok: false, currentPath: '/', parentPath: null, entries: [], error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/files/list', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, dir } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        dir?: string;
+      };
+      const result = await listBoardFiles(String(boardIp || ''), String(dir || '/mnt/data/'), {
+        sshUser,
+        sshPort,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        currentPath: '/mnt/data',
+        parentPath: '/mnt',
+        entries: [],
+        error: (err as Error).message,
+      });
+    }
+  });
+
+  app.post('/api/board/files/download', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, filePath } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        filePath?: string;
+      };
+      const result = await downloadBoardFile(String(boardIp || ''), String(filePath || ''), {
+        sshUser,
+        sshPort,
+      });
+      if (!result.ok || !result.data) {
+        res.status(422).json({ ok: false, error: result.error || 'Failed to download file.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${result.fileName.replace(/["\r\n]/g, '_')}"`
+      );
+      res.send(result.data);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/board/files/delete', async (req, res) => {
+    try {
+      const { boardIp, sshPort, sshUser, filePath } = req.body as {
+        boardIp?: string;
+        sshPort?: number;
+        sshUser?: string;
+        filePath?: string;
+      };
+      const result = await deleteBoardFile(String(boardIp || ''), String(filePath || ''), {
+        sshUser,
+        sshPort,
+      });
+      res.status(result.ok ? 200 : 422).json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, error: (err as Error).message });
     }
   });
 

@@ -2534,3 +2534,322 @@ export async function setupBoardCameraOv5647(
     };
   }
 }
+
+export interface BoardFileEntry {
+  name: string;
+  path: string;
+  type: 'dir' | 'file' | 'symlink';
+  sizeBytes: number;
+  permissions: string;
+  mtime: string;
+  symlinkTarget?: string;
+}
+
+const PROTECTED_REMOTE_PATHS = new Set([
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/lib',
+  '/mnt',
+  '/mnt/cfg',
+  '/mnt/data',
+  '/proc',
+  '/root',
+  '/run',
+  '/sbin',
+  '/sys',
+  '/tmp',
+  '/usr',
+  '/var',
+]);
+
+function normalizeRemoteAbsPath(raw: string): { ok: true; path: string } | { ok: false; error: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.includes('\0') || /[\r\n]/.test(trimmed)) {
+    return { ok: false, error: 'Invalid remote path.' };
+  }
+  if (!trimmed.startsWith('/')) {
+    return { ok: false, error: 'Remote path must be an absolute path starting with /.' };
+  }
+  let normalized = path.posix.normalize(trimmed);
+  if (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  if (!normalized.startsWith('/')) {
+    return { ok: false, error: 'Normalized remote path is invalid.' };
+  }
+  return { ok: true, path: normalized };
+}
+
+function buildSshBaseArgs(port: number): string[] {
+  return [
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=5',
+    '-o', 'ServerAliveInterval=3',
+    '-o', 'ServerAliveCountMax=2',
+    '-o', 'StrictHostKeyChecking=accept-new',
+    '-p', String(port),
+  ];
+}
+
+export async function listBoardFiles(
+  rawBoardIp: string,
+  rawDir: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  currentPath: string;
+  parentPath: string | null;
+  entries: BoardFileEntry[];
+  fallbackNote?: string;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, currentPath: '/mnt/data', parentPath: '/mnt', entries: [], error: target.error };
+  }
+
+  const parsed = normalizeRemoteAbsPath(rawDir || '/mnt/data');
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      currentPath: '/mnt/data',
+      parentPath: '/mnt',
+      entries: [],
+      error: parsed.error,
+    };
+  }
+  const requested = parsed.path;
+  const quotedReq = shellSingleQuote(requested);
+
+  const remoteCmd = [
+    `REQ=${quotedReq}`,
+    'CUR="$REQ"',
+    'FALLBACK=""',
+    'if [ ! -d "$CUR" ]; then',
+    '  TRY="$CUR"',
+    '  while [ "$TRY" != "/" ] && [ ! -d "$TRY" ]; do TRY=$(dirname "$TRY"); done',
+    '  [ -d "$TRY" ] || TRY="/"',
+    '  FALLBACK="Directory $REQ does not exist on board; showing $TRY"',
+    '  CUR="$TRY"',
+    'fi',
+    'printf "__DUOS_CUR__\\t%s\\n" "$CUR"',
+    '[ -n "$FALLBACK" ] && printf "__DUOS_NOTE__\\t%s\\n" "$FALLBACK"',
+    'for entry in "$CUR"/* "$CUR"/.[!.]* "$CUR"/..?*; do',
+    '  [ -L "$entry" ] || [ -e "$entry" ] || continue',
+    '  base=$(basename "$entry")',
+    '  meta=$(ls -ld -- "$entry" 2>/dev/null || true)',
+    '  perm=$(printf "%s" "$meta" | awk \'{print $1}\')',
+    '  mtime=$(printf "%s" "$meta" | awk \'{print $6" "$7" "$8}\')',
+    '  if [ -L "$entry" ]; then',
+    '    tgt=$(readlink -- "$entry" 2>/dev/null || true)',
+    '    printf "L\\t0\\t%s\\t%s\\t%s\\t%s\\n" "$perm" "$mtime" "$tgt" "$base"',
+    '  elif [ -d "$entry" ]; then',
+    '    printf "D\\t0\\t%s\\t%s\\t\\t%s\\n" "$perm" "$mtime" "$base"',
+    '  elif [ -f "$entry" ]; then',
+    '    sz=$(wc -c < "$entry" 2>/dev/null | tr -d " " || echo 0)',
+    '    printf "F\\t%s\\t%s\\t%s\\t\\t%s\\n" "$sz" "$perm" "$mtime" "$base"',
+    '  fi',
+    'done',
+  ].join('; ');
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [...buildSshBaseArgs(target.port), `${sshUser}@${target.ip}`, remoteCmd],
+      { timeout: 12_000, maxBuffer: 4 * 1024 * 1024 }
+    );
+
+    let currentPath = requested;
+    let fallbackNote: string | undefined;
+    const dirs: BoardFileEntry[] = [];
+    const others: BoardFileEntry[] = [];
+
+    for (const line of stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line.startsWith('__DUOS_CUR__\t')) {
+        const cur = line.slice('__DUOS_CUR__\t'.length).trim() || '/';
+        currentPath = path.posix.normalize(cur);
+        continue;
+      }
+      if (line.startsWith('__DUOS_NOTE__\t')) {
+        fallbackNote = line.slice('__DUOS_NOTE__\t'.length).trim();
+        continue;
+      }
+      const parts = line.split('\t');
+      if (parts.length < 6) continue;
+      const [kind, rawSize, permissions, mtime, symlinkTarget, ...nameParts] = parts;
+      const name = nameParts.join('\t');
+      if (!name || name === '.' || name === '..' || name.includes('/')) continue;
+      const fullPath = currentPath === '/' ? `/${name}` : `${currentPath}/${name}`;
+      if (kind === 'D') {
+        dirs.push({
+          name,
+          path: fullPath,
+          type: 'dir',
+          sizeBytes: 0,
+          permissions: permissions || '',
+          mtime: mtime || '',
+        });
+      } else if (kind === 'L') {
+        others.push({
+          name,
+          path: fullPath,
+          type: 'symlink',
+          sizeBytes: 0,
+          permissions: permissions || '',
+          mtime: mtime || '',
+          symlinkTarget: symlinkTarget || undefined,
+        });
+      } else if (kind === 'F') {
+        others.push({
+          name,
+          path: fullPath,
+          type: 'file',
+          sizeBytes: Math.max(0, Number(rawSize) || 0),
+          permissions: permissions || '',
+          mtime: mtime || '',
+        });
+      }
+    }
+
+    dirs.sort((a, b) => a.name.localeCompare(b.name));
+    others.sort((a, b) => a.name.localeCompare(b.name));
+    const parentPath = currentPath === '/' ? null : path.posix.dirname(currentPath);
+
+    return {
+      ok: true,
+      currentPath,
+      parentPath,
+      entries: [...dirs, ...others],
+      fallbackNote,
+    };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    return {
+      ok: false,
+      currentPath: requested,
+      parentPath: requested === '/' ? null : path.posix.dirname(requested),
+      entries: [],
+      error: (e.stderr || e.message || 'Failed to browse directory on board').trim(),
+    };
+  }
+}
+
+export async function downloadBoardFile(
+  rawBoardIp: string,
+  rawFilePath: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  fileName: string;
+  data?: Buffer;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, fileName: 'download', error: target.error };
+  }
+
+  const parsed = normalizeRemoteAbsPath(rawFilePath);
+  if (!parsed.ok) {
+    return { ok: false, fileName: 'download', error: parsed.error };
+  }
+  const safePath = parsed.path;
+  const safeName =
+    path.posix.basename(safePath).replace(/["\r\n\\]/g, '_') || 'download';
+  const quotedPath = shellSingleQuote(safePath);
+
+  const remoteCmd = [
+    `F=${quotedPath}`,
+    'if [ ! -f "$F" ]; then echo "__DUOS_ERR__:NOT_FILE" >&2; exit 3; fi',
+    'exec cat -- "$F"',
+  ].join('; ');
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ssh',
+      [...buildSshBaseArgs(target.port), `${sshUser}@${target.ip}`, remoteCmd],
+      {
+        timeout: 30_000,
+        maxBuffer: 64 * 1024 * 1024,
+        encoding: 'buffer',
+      }
+    );
+    return {
+      ok: true,
+      fileName: safeName,
+      data: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout),
+    };
+  } catch (err) {
+    const e = err as { stderr?: Buffer | string; message?: string };
+    const stderrText = Buffer.isBuffer(e.stderr)
+      ? e.stderr.toString('utf8')
+      : String(e.stderr || '');
+    const error = stderrText.includes('__DUOS_ERR__:NOT_FILE')
+      ? `Target is not a readable regular file: ${safePath}`
+      : (stderrText || e.message || 'Failed to download file from board').trim();
+    return { ok: false, fileName: safeName, error };
+  }
+}
+
+export async function deleteBoardFile(
+  rawBoardIp: string,
+  rawFilePath: string,
+  options: { sshUser?: string; sshPort?: number } = {}
+): Promise<{
+  ok: boolean;
+  deletedPath: string;
+  error?: string;
+}> {
+  const sshUser = String(options.sshUser || 'root').replace(/[^a-zA-Z0-9._-]/g, '') || 'root';
+  const sshPort = Number(options.sshPort || 22);
+  const target = validateBoardTarget(rawBoardIp, sshPort, { allowPrivateLan: true });
+  if (!target.ok) {
+    return { ok: false, deletedPath: '', error: target.error };
+  }
+
+  const parsed = normalizeRemoteAbsPath(rawFilePath);
+  if (!parsed.ok) {
+    return { ok: false, deletedPath: '', error: parsed.error };
+  }
+  const safePath = parsed.path;
+  if (PROTECTED_REMOTE_PATHS.has(safePath)) {
+    return { ok: false, deletedPath: safePath, error: `Refusing to delete protected path: ${safePath}` };
+  }
+
+  const quotedPath = shellSingleQuote(safePath);
+  const remoteCmd = [
+    `F=${quotedPath}`,
+    'if [ -d "$F" ] && [ ! -L "$F" ]; then echo "__DUOS_ERR__:IS_DIR" >&2; exit 4; fi',
+    'if [ ! -e "$F" ] && [ ! -L "$F" ]; then echo "__DUOS_ERR__:MISSING" >&2; exit 5; fi',
+    'rm -f -- "$F"',
+    'sync',
+  ].join('; ');
+
+  try {
+    await execFileAsync(
+      'ssh',
+      [...buildSshBaseArgs(target.port), `${sshUser}@${target.ip}`, remoteCmd],
+      { timeout: 10_000, maxBuffer: 256 * 1024 }
+    );
+    return { ok: true, deletedPath: safePath };
+  } catch (err) {
+    const e = err as { stderr?: string; message?: string };
+    const stderrText = String(e.stderr || '');
+    let error = (stderrText || e.message || 'Failed to delete file on board').trim();
+    if (stderrText.includes('__DUOS_ERR__:IS_DIR')) {
+      error = 'Only files and symlinks can be deleted here (directories are protected).';
+    } else if (stderrText.includes('__DUOS_ERR__:MISSING')) {
+      error = `File not found on board: ${safePath}`;
+    }
+    return { ok: false, deletedPath: safePath, error };
+  }
+}
+

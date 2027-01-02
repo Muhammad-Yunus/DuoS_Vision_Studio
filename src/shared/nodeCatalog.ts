@@ -405,7 +405,6 @@ export const NODE_TEMPLATES: NodeTemplate[] = [
     defaultConfig: {
       recordMode: 'SNAPSHOT',
       recordDir: '/mnt/data/recordings',
-      recordTrigger: 'ON_DETECTION',
       recordIntervalSec: 5,
       recordDurationSec: 30,
       maxFiles: 200,

@@ -551,13 +551,19 @@ export function runDrc(
     }
   }
 
-  // 11. Resolution Consistency: VPSS Chn1 -> (optional OSD) -> VENC
+  // 11. Resolution Consistency: VPSS Chn1 / Chn2 -> (optional OSD) -> VENC
   for (const vpssEdge of edges) {
     const vpss = nodeById.get(vpssEdge.source);
     const nextNode = nodeById.get(vpssEdge.target);
     if (!vpss || !nextNode) continue;
-    if (vpss.data.typeId !== 'vpss_proc' || vpssEdge.sourceHandle !== 'chn1') continue;
+    if (
+      vpss.data.typeId !== 'vpss_proc' ||
+      (vpssEdge.sourceHandle !== 'chn1' && vpssEdge.sourceHandle !== 'chn2')
+    ) {
+      continue;
+    }
 
+    const chn = vpssEdge.sourceHandle;
     const targetVencEdges: Array<{ venc: StudioNode; edgeId: string }> = [];
     if (nextNode.data.typeId === 'venc_enc') {
       targetVencEdges.push({ venc: nextNode, edgeId: vpssEdge.id });
@@ -572,12 +578,16 @@ export function runDrc(
       }
     }
 
-    const vpssChn1 = parseResPair(vpss.data.config.chn1Resolution ?? '1920x1080');
-    if (!vpssChn1) continue;
+    const vpssRes = parseResPair(
+      chn === 'chn2'
+        ? (vpss.data.config.chn2Resolution ?? '640x360')
+        : (vpss.data.config.chn1Resolution ?? '1920x1080')
+    );
+    if (!vpssRes) continue;
     for (const { venc, edgeId } of targetVencEdges) {
       const vencRes = parseResPair(venc.data.config.resolution ?? '1920x1080');
-      if (vencRes && (vpssChn1.w !== vencRes.w || vpssChn1.h !== vencRes.h)) {
-        const msg = `Resolution mismatch: ${vpss.data.instanceName}.chn1 outputs ${vpssChn1.label}, but ${venc.data.instanceName} is configured for ${vencRes.label}.`;
+      if (vencRes && (vpssRes.w !== vencRes.w || vpssRes.h !== vencRes.h)) {
+        const msg = `Resolution mismatch: ${vpss.data.instanceName}.${chn} outputs ${vpssRes.label}, but ${venc.data.instanceName} is configured for ${vencRes.label}.`;
         issues.push({
           id: `drc-res-${vpssEdge.id}-${venc.id}`,
           severity: 'warning',
@@ -588,6 +598,147 @@ export function runDrc(
         });
         markEdge(edgeId, 'warning', msg);
       }
+    }
+  }
+
+  // 11b. Codec Compatibility: VENC -> RTSP (H.264 only) and VENC -> Recorder (VIDEO=H.264, SNAPSHOT=MJPEG)
+  for (const edge of edges) {
+    const src = nodeById.get(edge.source);
+    const dst = nodeById.get(edge.target);
+    if (!src || !dst || src.data.typeId !== 'venc_enc') continue;
+
+    const codec = String(src.data.config.codec ?? 'H.264');
+    if (dst.data.typeId === 'rtsp_server') {
+      if (codec !== 'H.264') {
+        const msg = `Codec mismatch: ${src.data.instanceName} uses ${codec}, but ${dst.data.instanceName} built-in RFC-6184 RTSP server only supports H.264. Set ${src.data.instanceName} Codec to H.264.`;
+        issues.push({
+          id: `drc-codec-rtsp-${edge.id}`,
+          severity: 'error',
+          code: 'DRC_CODEC_MISMATCH',
+          message: msg,
+          edgeId: edge.id,
+          nodeId: src.id,
+        });
+        markEdge(edge.id, 'error', msg);
+      }
+    } else if (dst.data.typeId === 'storage_recorder' && edge.targetHandle === 'stream_in') {
+      const recMode = String(dst.data.config.recordMode ?? 'SNAPSHOT').toUpperCase();
+      if (recMode === 'VIDEO' && codec !== 'H.264') {
+        const msg = `Codec mismatch: ${dst.data.instanceName} is in VIDEO (.mp4) mode, which requires ${src.data.instanceName} Codec = H.264 (currently ${codec}).`;
+        issues.push({
+          id: `drc-codec-rec-${edge.id}`,
+          severity: 'error',
+          code: 'DRC_CODEC_MISMATCH',
+          message: msg,
+          edgeId: edge.id,
+          nodeId: dst.id,
+        });
+        markEdge(edge.id, 'error', msg);
+      } else if (recMode === 'SNAPSHOT' && codec !== 'MJPEG') {
+        const msg = `Codec mismatch: ${dst.data.instanceName} is in SNAPSHOT (.jpg) mode, which requires ${src.data.instanceName} Codec = MJPEG (currently ${codec}).`;
+        issues.push({
+          id: `drc-codec-rec-${edge.id}`,
+          severity: 'error',
+          code: 'DRC_CODEC_MISMATCH',
+          message: msg,
+          edgeId: edge.id,
+          nodeId: dst.id,
+        });
+        markEdge(edge.id, 'error', msg);
+      } else if (recMode !== 'VIDEO' && recMode !== 'SNAPSHOT') {
+        const msg = `Unsupported recorder mode "${recMode}" on ${dst.data.instanceName}. Choose SNAPSHOT (.jpg) or VIDEO (.mp4).`;
+        issues.push({
+          id: `drc-recmode-${dst.id}`,
+          severity: 'error',
+          code: 'DRC_CODEC_MISMATCH',
+          message: msg,
+          edgeId: edge.id,
+          nodeId: dst.id,
+        });
+        markEdge(edge.id, 'error', msg);
+      }
+    }
+  }
+
+  // 11c. Encoder / VPSS / Recorder Configuration Advisory Warnings
+  for (const n of nodes) {
+    if (n.data.typeId === 'venc_enc') {
+      const codec = String(n.data.config.codec ?? 'H.264');
+      const rcMode = String(n.data.config.rcMode ?? 'CBR');
+      const gop = Number(n.data.config.gop ?? 30);
+      const bitrateKbps = Number(n.data.config.bitrateKbps ?? 2048);
+      const res = parseResPair(n.data.config.resolution ?? '1920x1080');
+
+      if ((codec === 'H.264' || codec === 'H.265') && Number.isFinite(gop) && gop <= 1) {
+        issues.push({
+          id: `drc-venc-gop-${n.id}`,
+          severity: 'warning',
+          code: 'DRC_VENC_GOP_LOW',
+          message: `${n.data.instanceName} uses GOP = ${gop} (All-I), which produces very large frames and bitrate spikes. Increase GOP to 30 unless All-I encoding is required.`,
+          nodeId: n.id,
+        });
+      }
+      if (codec === 'MJPEG' && rcMode === 'AVBR') {
+        issues.push({
+          id: `drc-venc-rc-${n.id}`,
+          severity: 'warning',
+          code: 'DRC_VENC_RC_UNSUPPORTED',
+          message: `${n.data.instanceName} has Rate Control = AVBR with MJPEG, which is unsupported and falls back to CBR/FIXQP. Select CBR or VBR.`,
+          nodeId: n.id,
+        });
+      }
+      if (
+        (codec === 'H.264' || codec === 'H.265') &&
+        res &&
+        res.w * res.h <= 640 * 480 &&
+        Number.isFinite(bitrateKbps) &&
+        bitrateKbps >= 6144
+      ) {
+        issues.push({
+          id: `drc-venc-br-${n.id}`,
+          severity: 'warning',
+          code: 'DRC_VENC_BITRATE_HIGH',
+          message: `${n.data.instanceName} bitrate (${bitrateKbps} kbps) is very high for ${res.label} ${codec}. Consider 1024–2048 kbps to save storage and bandwidth.`,
+          nodeId: n.id,
+        });
+      }
+    } else if (n.data.typeId === 'storage_recorder') {
+      const hasStreamIn = edges.some(
+        (e) => e.target === n.id && e.targetHandle === 'stream_in' && nodeById.has(e.source)
+      );
+      const hasTriggerIn = edges.some(
+        (e) => e.target === n.id && e.targetHandle === 'trigger_in' && nodeById.has(e.source)
+      );
+      if (!hasStreamIn && hasTriggerIn) {
+        issues.push({
+          id: `drc-rec-nostream-${n.id}`,
+          severity: 'warning',
+          code: 'DRC_REC_NO_STREAM',
+          message: `${n.data.instanceName} has a Trigger wired but no Stream In connected from VENC.`,
+          nodeId: n.id,
+        });
+      }
+    }
+  }
+  for (const edge of edges) {
+    const src = nodeById.get(edge.source);
+    const dst = nodeById.get(edge.target);
+    if (!src || !dst) continue;
+    if (
+      src.data.typeId === 'vpss_proc' &&
+      edge.sourceHandle === 'chn2' &&
+      !Boolean(src.data.config.chn2Enabled)
+    ) {
+      const msg = `${src.data.instanceName}.chn2 is wired to ${dst.data.instanceName}, but Chn2 Substream is disabled in ${src.data.instanceName}.`;
+      issues.push({
+        id: `drc-chn2-off-${edge.id}`,
+        severity: 'warning',
+        code: 'DRC_CHN_DISABLED',
+        message: msg,
+        edgeId: edge.id,
+        nodeId: src.id,
+      });
+      markEdge(edge.id, 'warning', msg);
     }
   }
 

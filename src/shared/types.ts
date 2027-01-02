@@ -161,15 +161,15 @@ export interface NodeConfig {
   rcMode?: 'CBR' | 'VBR' | 'AVBR';
   bitrateKbps?: number;
   gop?: number;
+  jpegQuality?: number;
   rtspPort?: number;
   rtspPath?: string;
   maxClients?: number;
   streamProtocol?: 'MJPEG' | 'WebRTC' | 'BOTH';
   mjpegQuality?: number;
   mjpegFps?: number;
-  recordMode?: 'SNAPSHOT' | 'VIDEO' | 'BOTH';
+  recordMode?: 'SNAPSHOT' | 'VIDEO';
   recordDir?: string;
-  recordTrigger?: 'CONTINUOUS' | 'ON_DETECTION' | 'INTERVAL';
   recordIntervalSec?: number;
   recordDurationSec?: number;
   maxFiles?: number;

@@ -197,9 +197,18 @@ ${
   const nmsNode = sorted.find((n) => n.data.typeId === 'nms_postproc');
   const trackerNode = sorted.find((n) => n.data.typeId === 'object_tracker');
   const osdNode = sorted.find((n) => n.data.typeId === 'osd_overlay');
+  const storageNode = sorted.find((n) => n.data.typeId === 'storage_recorder');
+  const recStreamEdge = storageNode
+    ? edges.find((e) => e.target === storageNode.id && e.targetHandle === 'stream_in')
+    : undefined;
+  const recTriggerConnected = storageNode
+    ? edges.some((e) => e.target === storageNode.id && e.targetHandle === 'trigger_in')
+    : false;
   const vencNodes = sorted.filter((n) => n.data.typeId === 'venc_enc');
   const vencNode0 = vencNodes.find((n) => n.data.instanceName === 'VENC_0');
-  const vencNode1 = vencNodes.find((n) => n.data.instanceName === 'VENC_1');
+  const vencNode1 =
+    (recStreamEdge ? vencNodes.find((n) => n.id === recStreamEdge.source) : undefined) ??
+    vencNodes.find((n) => n.data.instanceName === 'VENC_1');
   const vencNode2 = vencNodes.find((n) => n.data.instanceName === 'VENC_2');
   const vencNode = vencNode0; // Backward compatibility
   const rtspNode = sorted.find((n) => n.data.typeId === 'rtsp_server');
@@ -215,7 +224,6 @@ ${
   const periphNodes = sorted.filter((n) => n.data.category === 'peripherals');
   const mqttNode = sorted.find((n) => n.data.typeId === 'mqtt_publisher');
   const counterNode = sorted.find((n) => n.data.typeId === 'object_counter');
-  const storageNode = sorted.find((n) => n.data.typeId === 'storage_recorder');
   const i2sNode = sorted.find((n) => n.data.typeId === 'i2s_audio');
   const customFnNodes = sorted.filter((n) => n.data.typeId === 'bigcore_custom_fn');
   const rtosTasks = sorted.filter((n) => n.data.typeId === 'freertos_task');
@@ -374,69 +382,97 @@ ${
     .map((n) => `${n.data.instanceName} (${n.data.title})`)
     .join(' -> ');
 
-  const buildVencRcConfig = () => {
-    if (codec === 'H.265') {
-      if (rcMode === 'VBR') {
-        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265VBR;
-    venc_attr.stRcAttr.stH265Vbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH265Vbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH265Vbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265Vbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265Vbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+  const buildVencRcConfigFor = (
+    targetCodec: string,
+    targetRcMode: string,
+    gopExpr: string,
+    fpsExpr: string,
+    bitrateExpr: string,
+    attrVar: string,
+    indent: string
+  ) => {
+    if (targetCodec === 'H.265') {
+      if (targetRcMode === 'VBR') {
+        return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H265VBR;
+${indent}${attrVar}.stRcAttr.stH265Vbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH265Vbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH265Vbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265Vbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265Vbr.u32MaxBitRate = ${bitrateExpr};`;
       }
-      if (rcMode === 'AVBR') {
-        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265AVBR;
-    venc_attr.stRcAttr.stH265AVbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH265AVbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH265AVbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265AVbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265AVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+      if (targetRcMode === 'AVBR') {
+        return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H265AVBR;
+${indent}${attrVar}.stRcAttr.stH265AVbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH265AVbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH265AVbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265AVbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265AVbr.u32MaxBitRate = ${bitrateExpr};`;
       }
-      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H265CBR;
-    venc_attr.stRcAttr.stH265Cbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH265Cbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH265Cbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265Cbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH265Cbr.u32BitRate = VENC_BITRATE_KBPS;`;
+      return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H265CBR;
+${indent}${attrVar}.stRcAttr.stH265Cbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH265Cbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH265Cbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265Cbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH265Cbr.u32BitRate = ${bitrateExpr};`;
     }
-    if (codec === 'MJPEG') {
-      if (rcMode === 'VBR') {
-        return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGVBR;
-    venc_attr.stRcAttr.stMjpegVbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stMjpegVbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stMjpegVbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stMjpegVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+    if (targetCodec === 'MJPEG') {
+      if (targetRcMode === 'VBR') {
+        return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGVBR;
+${indent}${attrVar}.stRcAttr.stMjpegVbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stMjpegVbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stMjpegVbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stMjpegVbr.u32MaxBitRate = ${bitrateExpr};`;
       }
-      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
-    venc_attr.stRcAttr.stMjpegCbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stMjpegCbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stMjpegCbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stMjpegCbr.u32BitRate = VENC_BITRATE_KBPS;`;
+      return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
+${indent}${attrVar}.stRcAttr.stMjpegCbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stMjpegCbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stMjpegCbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stMjpegCbr.u32BitRate = ${bitrateExpr};`;
     }
-    if (rcMode === 'VBR') {
-      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264VBR;
-    venc_attr.stRcAttr.stH264Vbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH264Vbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH264Vbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264Vbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264Vbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+    if (targetRcMode === 'VBR') {
+      return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H264VBR;
+${indent}${attrVar}.stRcAttr.stH264Vbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH264Vbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH264Vbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264Vbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264Vbr.u32MaxBitRate = ${bitrateExpr};`;
     }
-    if (rcMode === 'AVBR') {
-      return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264AVBR;
-    venc_attr.stRcAttr.stH264AVbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH264AVbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH264AVbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264AVbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264AVbr.u32MaxBitRate = VENC_BITRATE_KBPS;`;
+    if (targetRcMode === 'AVBR') {
+      return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H264AVBR;
+${indent}${attrVar}.stRcAttr.stH264AVbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH264AVbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH264AVbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264AVbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264AVbr.u32MaxBitRate = ${bitrateExpr};`;
     }
-    return `    venc_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
-    venc_attr.stRcAttr.stH264Cbr.u32Gop = VENC_GOP;
-    venc_attr.stRcAttr.stH264Cbr.u32StatTime = 2;
-    venc_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = VENC_FPS;
-    venc_attr.stRcAttr.stH264Cbr.u32BitRate = VENC_BITRATE_KBPS;`;
+    return `${indent}${attrVar}.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
+${indent}${attrVar}.stRcAttr.stH264Cbr.u32Gop = ${gopExpr};
+${indent}${attrVar}.stRcAttr.stH264Cbr.u32StatTime = 2;
+${indent}${attrVar}.stRcAttr.stH264Cbr.u32SrcFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264Cbr.fr32DstFrameRate = ${fpsExpr};
+${indent}${attrVar}.stRcAttr.stH264Cbr.u32BitRate = ${bitrateExpr};`;
   };
-  const vencRcConfig = buildVencRcConfig();
+  const vencRcConfig = buildVencRcConfigFor(
+    codec,
+    rcMode,
+    'VENC_GOP',
+    'VENC_FPS',
+    'VENC_BITRATE_KBPS',
+    'venc_attr',
+    '    '
+  );
+  const venc1RcConfig =
+    vencNode1 && vencNode1.data.config.codec === 'H.264'
+      ? buildVencRcConfigFor(
+          'H.264',
+          String(vencNode1.data.config.rcMode ?? 'CBR'),
+          String(Math.max(1, Math.min(300, Number(vencNode1.data.config.gop ?? 30)))),
+          String(Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 26)))),
+          String(Math.max(128, Math.min(16384, Number(vencNode1.data.config.bitrateKbps ?? 1024)))),
+          'venc_chn_attr',
+          '        '
+        )
+      : '';
 
   const mainC = `/*
  * DuoS Vision Studio — Generated SG2000 Big Core Application
@@ -512,9 +548,9 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 #define VI_RAW_BIT_WIDTH    ${viBitWidth}
 #define ISP_WDR_MODE        ${ispWdrModeC}
 #define ISP_ENABLE_3A       ${ispEnable3A ? 1 : 0}
-  #define ISP_ENABLE_3DNR     ${ispEnable3DNR ? 1 : 0}
-  #define ISP_ENABLE_DEHAZE   ${ispEnableDehaze ? 1 : 0}
-  #define VPSS_CHN0_W         ${chn0Res.w}
+#define ISP_ENABLE_3DNR     ${ispEnable3DNR ? 1 : 0}
+#define ISP_ENABLE_DEHAZE   ${ispEnableDehaze ? 1 : 0}
+#define VPSS_CHN0_W         ${chn0Res.w}
 #define VPSS_CHN0_H         ${chn0Res.h}
 #define VPSS_CHN1_W         ${chn1Res.w}
 #define VPSS_CHN1_H         ${chn1Res.h}
@@ -538,9 +574,9 @@ ${tpuNode ? '#include "cvi_tdl.h"' : '/* TPU/TDL node not present — cvi_tdl.h 
 ${
   storageNode
     ? `#define REC_ENABLED         1
-#define REC_MODE            "${escapeCString(String(storageNode.data.config.recordMode ?? 'BOTH'))}"
+#define REC_MODE            "${escapeCString(String(storageNode.data.config.recordMode ?? 'SNAPSHOT'))}"
 #define REC_DIR             "${escapeCString(String(storageNode.data.config.recordDir ?? '/mnt/data/recordings'))}"
-#define REC_TRIGGER         "${escapeCString(String(storageNode.data.config.recordTrigger ?? 'ON_DETECTION'))}"
+#define REC_TRIGGER_CONNECTED ${recTriggerConnected ? 1 : 0}
 #define REC_INTERVAL_SEC    ${Math.max(1, Number(storageNode.data.config.recordIntervalSec ?? 5))}
 #define REC_DURATION_SEC    ${Math.max(1, Math.min(3600, Number(storageNode.data.config.recordDurationSec ?? 30)))}
 #define REC_MAX_FILES       ${Math.max(1, Number(storageNode.data.config.maxFiles ?? 200))}`
@@ -679,6 +715,12 @@ static int g_vpss_bound_venc = 0;
 static int g_vpss_started = 0;
 static int g_vpss_chn_enabled[3] = { 0, 0, 0 };
 static int g_venc_created = 0;
+static int g_venc1_created = 0;
+${
+  storageNode
+    ? 'static volatile int g_rec_trigger_active = REC_TRIGGER_CONNECTED ? 0 : 1;'
+    : ''
+}
 static volatile uint64_t g_vpss_chn0_frames = 0;
 static volatile CVI_S32 g_last_vpss_err = 0;
 
@@ -829,15 +871,15 @@ static int init_vb_and_sys(void) {
     vb_cfg.u32MaxPoolCnt = 3;
 
     vb_cfg.astCommPool[0].u32BlkSize = COMMON_GetPicBufferSize(
-        VI_WIDTH, VI_HEIGHT, PIXEL_FORMAT_NV21, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
+        VI_WIDTH, VI_HEIGHT, ${viChnPixFmt}, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
     vb_cfg.astCommPool[0].u32BlkCnt = 6;
 
     vb_cfg.astCommPool[1].u32BlkSize = COMMON_GetPicBufferSize(
-        VPSS_CHN0_W, VPSS_CHN0_H, PIXEL_FORMAT_RGB_888_PLANAR, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
+        VPSS_CHN0_W, VPSS_CHN0_H, ${chn0PixFmt}, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
     vb_cfg.astCommPool[1].u32BlkCnt = 6;
 
     vb_cfg.astCommPool[2].u32BlkSize = COMMON_GetPicBufferSize(
-        VPSS_CHN1_W, VPSS_CHN1_H, PIXEL_FORMAT_NV21, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
+        VPSS_CHN1_W, VPSS_CHN1_H, ${chn1PixFmt}, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, 0);
     vb_cfg.astCommPool[2].u32BlkCnt = 6;
 
     preflight_reset_media();
@@ -1381,6 +1423,7 @@ static int init_vpss_and_bind(void) {
             (void)CVI_SYS_UnBind(&s2, &d2);
             CVI_VENC_StopRecvFrame(0);
             (void)CVI_VENC_DestroyChn(0);
+            ${vencNode1 ? 'CVI_VENC_StopRecvFrame(1);\n            (void)CVI_VENC_DestroyChn(1);' : ''}
             CVI_VPSS_StopGrp(0);
             for (int c = 0; c < 3; c++) {
                 CVI_VPSS_DisableChn(0, c);
@@ -1413,7 +1456,7 @@ static int init_vpss_and_bind(void) {
         return -1;
     }
     g_vpss_chn_enabled[0] = 1;
-    printf("[OK] VPSS Chn 0 enabled (%dx%d)\\n", VPSS_CHN0_W, VPSS_CHN0_H);
+    printf("[OK] VPSS Chn 0 enabled (%dx%d fmt=${chn0FormatRaw})\\n", VPSS_CHN0_W, VPSS_CHN0_H);
 
     chn_attr.u32Width = VPSS_CHN1_W;
     chn_attr.u32Height = VPSS_CHN1_H;
@@ -1429,7 +1472,7 @@ static int init_vpss_and_bind(void) {
         return -1;
     }
     g_vpss_chn_enabled[1] = 1;
-    printf("[OK] VPSS Chn 1 enabled (%dx%d)\\n", VPSS_CHN1_W, VPSS_CHN1_H);
+    printf("[OK] VPSS Chn 1 enabled (%dx%d fmt=${chn1FormatRaw})\\n", VPSS_CHN1_W, VPSS_CHN1_H);
 ${
   chn2Enabled
     ? `
@@ -1469,7 +1512,7 @@ ${
         return -1;
     }
     g_vpss_chn_enabled[2] = 1;
-    printf("[OK] VPSS Chn 2 enabled (%dx%d)\\n", VPSS_CHN2_W, VPSS_CHN2_H);`
+    printf("[OK] VPSS Chn 2 enabled (%dx%d fmt=${chn2FormatRaw})\\n", VPSS_CHN2_W, VPSS_CHN2_H);`
     : ''
 }
 
@@ -1482,7 +1525,7 @@ ${
 ${
   chn2Enabled && vencNode1
     ? `
-    /* Setup VENC Chn 1 for JPEG snapshot encoding (VENC_1) — after VPSS started */
+    /* Setup VENC Chn 1 for recorder encoding (${vencNode1.data.instanceName}) — non-bind manual mode */
     {
         VENC_CHN_ATTR_S venc_chn_attr;
         memset(&venc_chn_attr, 0, sizeof(venc_chn_attr));
@@ -1494,12 +1537,7 @@ ${vencNode1.data.config.codec === 'H.264' ? `        venc_chn_attr.stVencAttr.en
         venc_chn_attr.stVencAttr.u32BufSize = (((CVI_U32)VPSS_CHN2_W * (CVI_U32)VPSS_CHN2_H * 3U / 4U) + 4095U) & ~4095U;
         venc_chn_attr.stVencAttr.u32Profile = 0;
         venc_chn_attr.stVencAttr.bByFrame = CVI_TRUE;
-        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_H264CBR;
-        venc_chn_attr.stRcAttr.stH264Cbr.u32Gop = ${Math.max(1, Math.min(300, Number(vencNode1.data.config.gop ?? 30)))};
-        venc_chn_attr.stRcAttr.stH264Cbr.u32StatTime = 2;
-        venc_chn_attr.stRcAttr.stH264Cbr.u32SrcFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 26)))};
-        venc_chn_attr.stRcAttr.stH264Cbr.fr32DstFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 26)))};
-        venc_chn_attr.stRcAttr.stH264Cbr.u32BitRate = ${Math.max(128, Math.min(16384, Number(vencNode1.data.config.bitrateKbps ?? 1024)))};
+${venc1RcConfig}
         venc_chn_attr.stGopAttr.enGopMode = VENC_GOPMODE_NORMALP;
         venc_chn_attr.stGopAttr.stNormalP.s32IPQpDelta = 3;
 ` : `        venc_chn_attr.stVencAttr.enType = ${vencNode1.data.config.codec === 'MJPEG' ? 'PT_MJPEG' : 'PT_JPEG'};
@@ -1514,21 +1552,31 @@ ${vencNode1.data.config.codec === 'H.264' ? `        venc_chn_attr.stVencAttr.en
         venc_chn_attr.stVencAttr.stAttrJpege.stMPFCfg.u8LargeThumbNailNum = 0;
         venc_chn_attr.stVencAttr.stAttrJpege.enReceiveMode = VENC_PIC_RECEIVE_SINGLE;
         ${vencNode1.data.config.codec === 'MJPEG' ? `        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGFIXQP;
-        venc_chn_attr.stRcAttr.stMjpegFixQp.u32Qfactor = ${vencNode1.data.config.jpegQuality ?? 80};
-        venc_chn_attr.stRcAttr.stMjpegFixQp.u32SrcFrameRate = ${vencNode1.data.config.fps ?? 30};
-        venc_chn_attr.stRcAttr.stMjpegFixQp.fr32DstFrameRate = ${vencNode1.data.config.fps ?? 30};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.u32Qfactor = ${Math.max(1, Math.min(99, Number(vencNode1.data.config.jpegQuality ?? 80)))};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.u32SrcFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
+        venc_chn_attr.stRcAttr.stMjpegFixQp.fr32DstFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
         venc_chn_attr.stRcAttr.stMjpegFixQp.bVariFpsEn = CVI_FALSE;` : `        venc_chn_attr.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGCBR;
         venc_chn_attr.stRcAttr.stMjpegCbr.u32StatTime = 2;
         venc_chn_attr.stRcAttr.stMjpegCbr.u32SrcFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
         venc_chn_attr.stRcAttr.stMjpegCbr.fr32DstFrameRate = ${Math.max(1, Math.min(120, Number(vencNode1.data.config.fps ?? 30)))};
         venc_chn_attr.stRcAttr.stMjpegCbr.u32BitRate = ${Math.max(128, Math.min(16384, Number(vencNode1.data.config.bitrateKbps ?? 1024)))};`}
 `}
-        if ((s32Ret = CVI_VENC_CreateChn(1, &venc_chn_attr)) != CVI_SUCCESS) {
+        s32Ret = CVI_VENC_CreateChn(1, &venc_chn_attr);
+        if (s32Ret != CVI_SUCCESS) {
+            printf("[WARN] CVI_VENC_CreateChn(1) failed 0x%x - clearing stale VENC chn 1 and retrying...\\n", s32Ret);
+            (void)CVI_VENC_StopRecvFrame(1);
+            (void)CVI_VENC_ResetChn(1);
+            (void)CVI_VENC_DestroyChn(1);
+            usleep(100000);
+            s32Ret = CVI_VENC_CreateChn(1, &venc_chn_attr);
+        }
+        if (s32Ret != CVI_SUCCESS) {
             fprintf(stderr, "[WARN] CVI_VENC_CreateChn(1) failed: 0x%x (Recorder disabled)\\n", s32Ret);
         } else {
+            g_venc1_created = 1;
 ${vencNode1.data.config.codec !== 'H.264' && vencNode1.data.config.codec !== 'MJPEG' ? `            VENC_JPEG_PARAM_S jpg_param;
             memset(&jpg_param, 0, sizeof(jpg_param));
-            jpg_param.u32Qfactor = ${vencNode1.data.config.jpegQuality ?? 80};
+            jpg_param.u32Qfactor = ${Math.max(1, Math.min(99, Number(vencNode1.data.config.jpegQuality ?? 80)))};
             if ((s32Ret = CVI_VENC_SetJpegParam(1, &jpg_param)) != CVI_SUCCESS) {
                 fprintf(stderr, "[WARN] CVI_VENC_SetJpegParam(1) failed: 0x%x\\n", s32Ret);
             }` : ''}
@@ -1537,7 +1585,7 @@ ${vencNode1.data.config.codec !== 'H.264' && vencNode1.data.config.codec !== 'MJ
             if ((s32Ret = CVI_VENC_StartRecvFrame(1, &jpg_recv)) != CVI_SUCCESS) {
                 fprintf(stderr, "[WARN] CVI_VENC_StartRecvFrame(1) failed: 0x%x\\n", s32Ret);
             } else {
-                printf("[OK] VENC Chn 1 (${vencNode1.data.config.codec}) started in non-bind manual mode (VPSS Chn2 -> SendFrame -> GetStream)\\n");
+                printf("[OK] VENC Chn 1 (${vencNode1.data.config.codec}) started in non-bind manual mode (VPSS Chn2 %dx%d -> SendFrame -> GetStream)\\n", VPSS_CHN2_W, VPSS_CHN2_H);
             }
         }
     }`
@@ -2767,15 +2815,16 @@ static int mp4_finalize(mp4_writer_t *w) {
 
 static void *recording_thread(void *arg) {
     (void)arg;
-    printf("[INFO] Recording thread started (mode=%s, trigger=%s, dir=%s)\\n",
-           REC_MODE, REC_TRIGGER, REC_DIR);
-    printf("[INFO] VENC_1 codec=%s, duration=%d s, interval=%d s, max_files=%u\\n",
+    printf("[INFO] Recording thread started (mode=%s, trigger=%s, dir=%s, src=VPSS_CHN2_ONLY)\\n",
+           REC_MODE, REC_TRIGGER_CONNECTED ? "PORT_EVENT" : "AUTO", REC_DIR);
+    printf("[INFO] VENC_1 codec=%s, rc=%s, duration=%d s, interval=%d s, max_files=%u\\n",
            "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}",
+           "${vencNode1 ? (vencNode1.data.config.codec === 'MJPEG' ? 'FIXQP' : (vencNode1.data.config.rcMode ?? 'CBR')) : 'N/A'}",
            REC_DURATION_SEC, REC_INTERVAL_SEC, REC_MAX_FILES);
 
     int recording_mode = -1; /* 0=SNAPSHOT (.jpg), 2=VIDEO (.mp4 H.264 single clip) */
     int venc_channel = 1;
-    const int venc1_is_jpeg = ${(vencNode1 && (vencNode1.data.config.codec === 'MJPEG' || vencNode1.data.config.codec === 'JPEG')) ? '1' : '0'};
+    const int venc1_is_jpeg = ${(vencNode1 && vencNode1.data.config.codec === 'MJPEG') ? '1' : '0'};
     const int venc1_is_h264 = ${(vencNode1 && vencNode1.data.config.codec === 'H.264') ? '1' : '0'};
     if (strcmp(REC_MODE, "SNAPSHOT") == 0 && venc1_is_jpeg) {
         recording_mode = 0;
@@ -2820,19 +2869,22 @@ static void *recording_thread(void *arg) {
     while (g_running) {
         time_t now = time(NULL);
 
-        /* 1. Decide whether this frame should be encoded & saved (MP4 VIDEO is continuous) */
+        /* 1. Decide whether this frame should be encoded & saved.
+         * Trigger port unconnected -> auto-capture after warmup (VIDEO continuous, SNAPSHOT per interval).
+         * Trigger port connected   -> wait until g_rec_trigger_active is signaled by event/detector. */
         int should_capture = 1;
-        if (recording_mode == 0 && warmup_done) {
-            should_capture = 0;
-            if (strcmp(REC_TRIGGER, "CONTINUOUS") == 0) {
-                should_capture = 1;
-            } else if (strcmp(REC_TRIGGER, "INTERVAL") == 0) {
+        if (warmup_done) {
+            if (recording_mode == 0) {
+                should_capture = 0;
                 if (now - last_trigger_time >= REC_INTERVAL_SEC) {
-                    should_capture = 1;
-                    last_trigger_time = now;
+                    if (!REC_TRIGGER_CONNECTED || g_rec_trigger_active) {
+                        should_capture = 1;
+                        last_trigger_time = now;
+                        if (REC_TRIGGER_CONNECTED) g_rec_trigger_active = 0;
+                    }
                 }
-            } else if (strcmp(REC_TRIGGER, "ON_DETECTION") == 0) {
-                should_capture = 1;
+            } else if (recording_mode == 2 && !mp4_started && REC_TRIGGER_CONNECTED && !g_rec_trigger_active) {
+                should_capture = 0;
             }
         }
 
@@ -3091,6 +3143,11 @@ ${tpuNode ? '    if (g_tdl_handle) { CVI_TDL_DestroyHandle(g_tdl_handle); g_tdl_
         CVI_SYS_UnBind(&s, &d);
         g_vpss_bound_venc = 0;
     }
+    if (g_venc1_created) {
+        CVI_VENC_StopRecvFrame(1);
+        CVI_VENC_DestroyChn(1);
+        g_venc1_created = 0;
+    }
     if (g_venc_created) {
         CVI_VENC_StopRecvFrame(0);
         CVI_VENC_DestroyChn(0);
@@ -3217,8 +3274,8 @@ ${
     if (strcmp(REC_MODE, "VIDEO") == 0 && !${(vencNode1 && vencNode1.data.config.codec === 'H.264') ? '1' : '0'}) {
         fprintf(stderr, "[ERROR] REC_MODE=VIDEO requires VENC_1 codec=H.264, but VENC_1 codec is %s. Set VENC_1 Codec to H.264, then Regenerate, Build firmware, Flash.\\n", "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
         goto out;
-    } else if (strcmp(REC_MODE, "SNAPSHOT") == 0 && !${(vencNode1 && (vencNode1.data.config.codec === 'MJPEG' || vencNode1.data.config.codec === 'JPEG')) ? '1' : '0'}) {
-        fprintf(stderr, "[ERROR] REC_MODE=SNAPSHOT requires VENC_1 codec=MJPEG or JPEG, but VENC_1 codec is %s. Set VENC_1 Codec to MJPEG, then Regenerate, Build firmware, Flash.\\n", "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
+    } else if (strcmp(REC_MODE, "SNAPSHOT") == 0 && !${(vencNode1 && vencNode1.data.config.codec === 'MJPEG') ? '1' : '0'}) {
+        fprintf(stderr, "[ERROR] REC_MODE=SNAPSHOT requires VENC_1 codec=MJPEG, but VENC_1 codec is %s. Set VENC_1 Codec to MJPEG, then Regenerate, Build firmware, Flash.\\n", "${vencNode1 ? vencNode1.data.config.codec : 'N/A'}");
         goto out;
     }
 
@@ -3333,7 +3390,7 @@ ${
                             sum += v;
                             samples++;
                         }
-                        printf("[INFO] VPSS Chn0 frame #%llu: %ux%u fmt=%d phy=0x%llx len=%u min=%u max=%u avg=%u nonzero=%u/%u\\n",
+                        printf("[INFO] Main loop VPSS Chn0 frame #%llu: %ux%u fmt=%d phy=0x%llx len=%u min=%u max=%u avg=%u nonzero=%u/%u\\n",
                                (unsigned long long)g_vpss_chn0_frames,
                                frame.stVFrame.u32Width, frame.stVFrame.u32Height,
                                (int)frame.stVFrame.enPixelFormat,
@@ -3342,11 +3399,11 @@ ${
                                nonzero, samples);
                         CVI_SYS_Munmap(buf, len);
                     } else {
-                        printf("[WARN] VPSS Chn0 frame #%llu mmap failed (phy=0x%llx, len=%u)\\n",
+                        printf("[WARN] Main loop VPSS Chn0 frame #%llu mmap failed (phy=0x%llx, len=%u)\\n",
                                (unsigned long long)g_vpss_chn0_frames, (unsigned long long)phy, len);
                     }
                 } else {
-                    printf("[WARN] VPSS Chn0 frame #%llu empty buffer (phy=0x%llx, len=%u)\\n",
+                    printf("[WARN] Main loop VPSS Chn0 frame #%llu empty buffer (phy=0x%llx, len=%u)\\n",
                            (unsigned long long)g_vpss_chn0_frames, (unsigned long long)phy, len);
                 }
             }
@@ -3386,7 +3443,7 @@ ${
                 int draw_n = (int)face_meta.size;
                 if (draw_n > 16) draw_n = 16;
                 g_last_det_count = (int)face_meta.size;
-${
+${storageNode && recTriggerConnected ? '                if (face_meta.size > 0) { g_rec_trigger_active = 1; }\n' : ''}${
   osdNode
     ? `                osd_rect_t rects[OSD_MAX_RECTS];
                 memset(rects, 0, sizeof(rects));
@@ -3517,11 +3574,12 @@ ${hasClassFilter ? '                    if (!is_class_enabled(obj_meta.info[i].c
                     kept_n++;
                 }
                 g_last_det_count = kept_n;
-                osd_draw_boxes(rects, kept_n);`
+${storageNode && recTriggerConnected ? '                if (kept_n > 0) { g_rec_trigger_active = 1; }\n' : ''}                osd_draw_boxes(rects, kept_n);`
     : `                for (int i = 0; i < draw_n; i++) {
 ${hasClassFilter ? '                    if (!is_class_enabled(obj_meta.info[i].classes)) continue;\n' : ''}                    kept_n++;
                 }
-                g_last_det_count = kept_n;`
+                g_last_det_count = kept_n;
+${storageNode && recTriggerConnected ? '                if (kept_n > 0) { g_rec_trigger_active = 1; }\n' : ''}`
 }
                 if (g_mqtt_connected) {
                     int64_t since_pub = (int64_t)(t_ai1.tv_sec - last_det_pub.tv_sec) * 1000LL +
@@ -3605,6 +3663,7 @@ out:
 ${vencNode && osdNode ? '        if (venc_feed_started) pthread_join(venc_feed_tid, NULL);' : ''}
 ${vencNode ? '        if (venc_started) pthread_join(venc_tid, NULL);' : ''}
 ${vencNode && rtspNode ? '        if (rtsp_started) pthread_join(rtsp_tid, NULL);' : ''}
+${storageNode ? '        if (rec_started) pthread_join(rec_tid, NULL);' : ''}
 ${
   vencNode
     ? `        if (g_vpss_bound_venc) {
@@ -3620,6 +3679,18 @@ ${
             (void)CVI_VENC_DestroyChn(0);
             g_venc_created = 0;
             printf("[OK] VENC Chn 0 released; exiting cleanly.\\n");
+        }`
+    : ''
+}
+${
+  vencNode1
+    ? `        if (g_venc1_created) {
+            printf("[INFO] SIGUSR1: releasing VENC Chn 1...\\n");
+            (void)CVI_VENC_StopRecvFrame(1);
+            (void)CVI_VENC_ResetChn(1);
+            (void)CVI_VENC_DestroyChn(1);
+            g_venc1_created = 0;
+            printf("[OK] VENC Chn 1 released.\\n");
         }`
     : ''
 }

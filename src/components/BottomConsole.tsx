@@ -94,6 +94,8 @@ export function BottomConsole() {
   const visibleLogs = consoleLogs.filter((l) =>
     consoleTab === 'uart' ? l.channel === 'uart' : l.channel !== 'uart'
   );
+  const lastVisibleLog = visibleLogs.length > 0 ? visibleLogs[visibleLogs.length - 1] : null;
+  const lastVisibleLogKey = lastVisibleLog ? `${lastVisibleLog.id}:${lastVisibleLog.text.length}` : '';
 
   const refreshBoardLogs = useCallback(
     async (srcOverride?: 'runtime' | 'app' | 'dmesg' | 'syslog' | 'mqtt' | 'ps') => {
@@ -174,10 +176,17 @@ export function BottomConsole() {
   };
 
   useEffect(() => {
-    if (autoScroll && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [visibleLogs.length, boardLogText, autoScroll, consoleTab]);
+    if (!autoScroll || consoleCollapsed) return;
+    const scrollToBottom = () => {
+      const el = scrollRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    };
+    scrollToBottom();
+    const rafId = window.requestAnimationFrame(scrollToBottom);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [lastVisibleLogKey, visibleLogs.length, boardLogText, autoScroll, consoleTab, consoleCollapsed, isBuilding, isDeploying]);
 
   useEffect(() => {
     const serial = (navigator as unknown as { serial?: SerialApi }).serial;
@@ -642,7 +651,7 @@ export function BottomConsole() {
           )}
           <div
             ref={scrollRef}
-            className="flex-1 overflow-y-auto px-3 py-2 font-mono text-[11px] leading-[1.6] bg-white"
+            className="flex-1 overflow-y-auto [overflow-anchor:none] px-3 py-2 font-mono text-[11px] leading-[1.6] bg-white"
           >
             {consoleTab === 'uart' && (
               <div className="mb-2 px-2.5 py-1.5 rounded border border-sky-200 bg-sky-50 text-sky-900 text-[10.5px] font-sans leading-snug flex flex-wrap items-center gap-x-2 gap-y-0.5">

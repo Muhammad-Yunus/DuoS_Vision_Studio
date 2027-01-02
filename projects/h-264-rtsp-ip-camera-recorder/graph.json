@@ -390,7 +390,6 @@
         "config": {
           "recordMode": "VIDEO",
           "recordDir": "/mnt/data/recordings",
-          "recordTrigger": "INTERVAL",
           "recordIntervalSec": 5,
           "recordDurationSec": 10,
           "maxFiles": 1

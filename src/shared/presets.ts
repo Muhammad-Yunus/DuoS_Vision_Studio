@@ -831,7 +831,7 @@ export const STUDIO_PRESETS: PresetDefinition[] = [
       createNodeFromTemplate('vpss_proc', 'VPSS_0', pos(C3, R0), { chn1Resolution: '1280x720' }),
       createNodeFromTemplate('venc_enc', 'VENC_0', pos(C1, R1), { codec: 'H.264', resolution: '1280x720', bitrateKbps: 2048 }),
       createNodeFromTemplate('rtsp_server', 'RTSP_0', pos(C2, R1), { rtspPort: 554, rtspPath: '/live' }),
-      createNodeFromTemplate('storage_recorder', 'REC_0', pos(C3, R1), { recordMode: 'BOTH', recordTrigger: 'INTERVAL', recordIntervalSec: 10 }),
+      createNodeFromTemplate('storage_recorder', 'REC_0', pos(C3, R1), { recordMode: 'VIDEO', recordDurationSec: 30 }),
     ],
     edges: [
       edge('ex-rec-1', 'Cam_1', 'mipi_out', 'VI_0', 'mipi_in', 'MIPI_RAW', 'HW_BIND'),

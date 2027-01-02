@@ -3,7 +3,6 @@ import {
   ArrowSyncRegular,
   BrainCircuitRegular,
   BranchRegular,
-  CameraRegular,
   CheckmarkCircleRegular,
   CodeRegular,
   CopyRegular,
@@ -17,12 +16,10 @@ import {
   KeyRegular,
   OrganizationRegular,
   PanelLeftContractRegular,
-  PlayRegular,
   PlugConnectedRegular,
   QuestionCircleRegular,
   SaveRegular,
   SparkleRegular,
-  StopRegular,
   TableRegular,
   WarningRegular,
   WrenchRegular,
@@ -30,6 +27,7 @@ import {
 import { BoardCheckApiResponse, useStudioStore } from '../store/useStudioStore.ts';
 import { STUDIO_PRESETS } from '../shared/presets.ts';
 import { EditorMode, ViewMode } from '../shared/types.ts';
+import { BoardFileExplorerModal } from './BoardFileExplorerModal.tsx';
 
 type MenuKey = 'file' | 'edit' | 'board' | 'tools' | 'help' | 'device' | null;
 
@@ -62,18 +60,7 @@ export function TopToolbar() {
   const [deviceNotice, setDeviceNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [confirmReboot, setConfirmReboot] = useState(false);
-  const [camConnector, setCamConnector] = useState<'J2' | 'J1'>('J2');
-  const [camBusy, setCamBusy] = useState<null | 'detect' | 'configure' | 'test_start' | 'test_stop'>(null);
-  const [camStatus, setCamStatus] = useState<{
-    detected?: boolean;
-    sensorCfgLink?: string;
-    ispBinLink?: string;
-    demoModelExists?: boolean;
-    demoRunning?: boolean;
-    demoPid?: number;
-    rtspUrl?: string;
-  } | null>(null);
-  const [copiedRtsp, setCopiedRtsp] = useState(false);
+  const [fileExplorerOpen, setFileExplorerOpen] = useState(false);
 
   const setEditorMode = useStudioStore((s) => s.setEditorMode);
   const setViewMode = useStudioStore((s) => s.setViewMode);
@@ -239,70 +226,6 @@ export function TopToolbar() {
     }
   };
 
-  const runCameraSetup = async (action: 'detect' | 'configure' | 'test_start' | 'test_stop') => {
-    setCamBusy(action);
-    setDeviceNotice(null);
-    try {
-      const resp = await fetch('/api/board/camera/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          boardIp: draftIp.trim() || boardIp,
-          sshUser: draftUser.trim() || sshUser || 'root',
-          sshPort: parsedDraftPort(),
-          action,
-          connector: camConnector,
-        }),
-      });
-      const data = (await resp.json().catch(() => ({}))) as {
-        ok?: boolean;
-        detected?: boolean;
-        sensorCfgLink?: string;
-        ispBinLink?: string;
-        demoModelExists?: boolean;
-        demoRunning?: boolean;
-        demoPid?: number;
-        rtspUrl?: string;
-        error?: string;
-      };
-      setCamStatus((prev) => ({
-        detected: data.detected !== undefined ? data.detected : prev?.detected,
-        sensorCfgLink: data.sensorCfgLink !== undefined ? data.sensorCfgLink : prev?.sensorCfgLink,
-        ispBinLink: data.ispBinLink !== undefined ? data.ispBinLink : prev?.ispBinLink,
-        demoModelExists: data.demoModelExists !== undefined ? data.demoModelExists : prev?.demoModelExists,
-        demoRunning: data.demoRunning !== undefined ? data.demoRunning : prev?.demoRunning,
-        demoPid: data.demoPid !== undefined ? data.demoPid : prev?.demoPid,
-        rtspUrl: data.rtspUrl !== undefined ? data.rtspUrl : prev?.rtspUrl,
-      }));
-      if (!resp.ok || !data.ok) {
-        setDeviceNotice({ kind: 'err', text: data.error || `Camera ${action} failed.` });
-      } else if (action === 'detect') {
-        setDeviceNotice({
-          kind: data.detected ? 'ok' : 'err',
-          text: data.detected
-            ? `OV5647 detected on I2C2 (0x36).`
-            : 'OV5647 (0x36) not detected on I2C bus 2.',
-        });
-      } else if (action === 'configure') {
-        setDeviceNotice({
-          kind: 'ok',
-          text: `OV5647 (${camConnector}) & ISP calibration saved persistently.`,
-        });
-      } else if (action === 'test_start') {
-        setDeviceNotice({
-          kind: 'ok',
-          text: `SCRFD face demo running${data.demoPid ? ` (pid=${data.demoPid})` : ''}.`,
-        });
-      } else {
-        setDeviceNotice({ kind: 'ok', text: 'SCRFD face demo stopped.' });
-      }
-    } catch (err) {
-      setDeviceNotice({ kind: 'err', text: (err as Error).message });
-    } finally {
-      setCamBusy(null);
-    }
-  };
-
   const drcErrorCount = drcIssues.filter((i) => i.severity === 'error').length;
   const hasDrcError = drcErrorCount > 0;
   const hasBuildArtifacts = buildStatus.hasArtifacts;
@@ -423,6 +346,7 @@ export function TopToolbar() {
   ];
 
   return (
+    <>
     <header
       ref={menuContainerRef}
       className="shrink-0 bg-gradient-to-b from-[#EDFBF2] to-[#F3FBF6] border-b border-[#D1E8DA] select-none z-40"
@@ -1107,133 +1031,27 @@ export function TopToolbar() {
                     </div>
                   )}
 
-                  {/* OV5647 Camera Setup & Built-in SCRFD Face Demo */}
+                  {/* Milk-V Duo S File Explorer */}
                   {boardStatus.sshOk && (
                     <div className="p-2.5 rounded border border-slate-200 bg-slate-50/70 space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-800">
-                          <CameraRegular className="w-3.5 h-3.5 text-[#107C41]" />
-                          <span>Camera Setup (OV5647)</span>
+                          <FolderOpenRegular className="w-3.5 h-3.5 text-[#107C41]" />
+                          <span>Board File Explorer</span>
                         </span>
-                        <div className="flex items-center border border-slate-300 rounded overflow-hidden bg-white text-[9.5px] font-mono">
-                          {(['J2', 'J1'] as const).map((port) => (
-                            <button
-                              key={port}
-                              type="button"
-                              onClick={() => setCamConnector(port)}
-                              disabled={camBusy !== null}
-                              className={`px-1.5 py-0.5 transition-colors ${
-                                camConnector === port
-                                  ? 'bg-[#107C41] text-white font-semibold'
-                                  : 'text-slate-600 hover:bg-slate-100'
-                              }`}
-                            >
-                              {port}
-                            </button>
-                          ))}
-                        </div>
+                        <span className="font-mono text-[9.5px] text-slate-500">/mnt/data/</span>
                       </div>
-
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          disabled={boardActionBusy || camBusy !== null}
-                          onClick={() => void runCameraSetup('detect')}
-                          className="h-7 px-2 text-[10.5px] font-medium bg-white border border-slate-300 text-slate-800 hover:bg-slate-100 disabled:opacity-55 disabled:cursor-not-allowed rounded flex items-center justify-center gap-1"
-                        >
-                          <ArrowSyncRegular className={`w-3 h-3 ${camBusy === 'detect' ? 'animate-spin' : ''}`} />
-                          <span>{camBusy === 'detect' ? 'Scanning...' : 'Detect I2C'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={boardActionBusy || camBusy !== null}
-                          onClick={() => void runCameraSetup('configure')}
-                          className="h-7 px-2 text-[10.5px] font-semibold bg-[#107C41] hover:bg-[#0D6835] disabled:opacity-55 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1"
-                        >
-                          <CameraRegular className="w-3 h-3" />
-                          <span>{camBusy === 'configure' ? 'Applying...' : `Set ${camConnector} + ISP`}</span>
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <button
-                          type="button"
-                          disabled={boardActionBusy || camBusy !== null}
-                          onClick={() => void runCameraSetup('test_start')}
-                          className="h-7 px-2 text-[10.5px] font-semibold bg-[#0F172A] hover:bg-slate-800 disabled:opacity-55 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1"
-                        >
-                          <PlayRegular className="w-3 h-3" />
-                          <span>{camBusy === 'test_start' ? 'Starting...' : 'Test SCRFD Demo'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={boardActionBusy || camBusy !== null}
-                          onClick={() => void runCameraSetup('test_stop')}
-                          className="h-7 px-2 text-[10.5px] font-medium bg-white border border-slate-300 text-slate-700 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 disabled:opacity-55 disabled:cursor-not-allowed rounded flex items-center justify-center gap-1"
-                        >
-                          <StopRegular className="w-3 h-3" />
-                          <span>{camBusy === 'test_stop' ? 'Stopping...' : 'Stop Demo'}</span>
-                        </button>
-                      </div>
-
-                      {camStatus && (
-                        <div className="rounded border border-slate-200 bg-white px-2 py-1.5 space-y-1 text-[10px] font-mono">
-                          {camStatus.detected !== undefined && (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-slate-500">I2C2 (0x36)</span>
-                              <span className={camStatus.detected ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                                {camStatus.detected ? 'DETECTED' : 'NOT FOUND'}
-                              </span>
-                            </div>
-                          )}
-                          {camStatus.sensorCfgLink && (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-slate-500 shrink-0">sensor_cfg</span>
-                              <span className="text-slate-800 truncate" title={camStatus.sensorCfgLink}>
-                                {camStatus.sensorCfgLink}
-                              </span>
-                            </div>
-                          )}
-                          {camStatus.ispBinLink && (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-slate-500 shrink-0">cvi_sdr_bin</span>
-                              <span className="text-slate-800 truncate" title={camStatus.ispBinLink}>
-                                {camStatus.ispBinLink}
-                              </span>
-                            </div>
-                          )}
-                          {camStatus.demoRunning !== undefined && (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-slate-500">sample_vi_fd</span>
-                              <span className={camStatus.demoRunning ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
-                                {camStatus.demoRunning ? `RUNNING${camStatus.demoPid ? ` (${camStatus.demoPid})` : ''}` : 'STOPPED'}
-                              </span>
-                            </div>
-                          )}
-                          {camStatus.demoRunning && camStatus.rtspUrl && (
-                            <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-100">
-                              <span className="text-emerald-800 truncate" title={camStatus.rtspUrl}>
-                                {camStatus.rtspUrl}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  try {
-                                    await navigator.clipboard.writeText(camStatus.rtspUrl || '');
-                                    setCopiedRtsp(true);
-                                    window.setTimeout(() => setCopiedRtsp(false), 1600);
-                                  } catch {
-                                    // ignore
-                                  }
-                                }}
-                                className="shrink-0 text-[#107C41] hover:underline font-sans text-[9.5px] font-medium"
-                              >
-                                {copiedRtsp ? 'Copied!' : 'Copy'}
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          setFileExplorerOpen(true);
+                        }}
+                        className="w-full h-7 px-2 text-[10.5px] font-semibold bg-[#107C41] hover:bg-[#0D6835] text-white rounded flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <FolderOpenRegular className="w-3.5 h-3.5" />
+                        <span>Open File Explorer</span>
+                      </button>
                     </div>
                   )}
 
@@ -1319,6 +1137,16 @@ export function TopToolbar() {
         </div>
       </div>
     </header>
+    <BoardFileExplorerModal
+      open={fileExplorerOpen}
+      initialDir="/mnt/data/"
+      boardIp={draftIp.trim() || boardIp}
+      sshUser={draftUser.trim() || sshUser || 'root'}
+      sshPort={parsedDraftPort()}
+      sshOk={boardStatus.sshOk}
+      onClose={() => setFileExplorerOpen(false)}
+    />
+    </>
   );
 }
 

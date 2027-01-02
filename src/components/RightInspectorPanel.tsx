@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowSyncRegular,
   CameraOffRegular,
   CameraRegular,
   ChevronLeftRegular,
@@ -16,6 +17,7 @@ import {
 import { useStudioStore } from '../store/useStudioStore.ts';
 import { getPinsForPeripheral, isPinAccessibleBy8051, PIN_BY_ID } from '../shared/pinout.ts';
 import { OsdDesignerModal } from './OsdDesignerModal.tsx';
+import { CameraSetupModal } from './CameraSetupModal.tsx';
 import { ClassLabelsEditor } from './ClassLabelsEditor.tsx';
 import { RemoteModelBrowserModal } from './RemoteModelBrowserModal.tsx';
 import { ScopedCodeEditor } from './ScopedCodeEditor.tsx';
@@ -1186,6 +1188,53 @@ function NodePropertiesTab() {
   const setViewMode = useStudioStore((s) => s.setViewMode);
   const [remoteBrowserOpen, setRemoteBrowserOpen] = useState(false);
   const [remoteHint, setRemoteHint] = useState<string | null>(null);
+  const [camCheckBusy, setCamCheckBusy] = useState(false);
+  const [camSetupOpen, setCamSetupOpen] = useState(false);
+  const [camCheckError, setCamCheckError] = useState<string | null>(null);
+  const [camCheckResult, setCamCheckResult] = useState<{
+    detected?: boolean;
+    sensorCfgLink?: string;
+    ispBinLink?: string;
+  } | null>(null);
+
+  const runCameraCheck = useCallback(async () => {
+    if (!boardStatus.sshOk || camCheckBusy) return;
+    setCamCheckBusy(true);
+    setCamCheckError(null);
+    try {
+      const resp = await fetch('/api/board/camera/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          boardIp: project.boardIp || '192.168.42.1',
+          sshUser: project.sshUser || 'root',
+          sshPort: project.sshPort || 22,
+          action: 'detect',
+          connector: 'J2',
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        detected?: boolean;
+        sensorCfgLink?: string;
+        ispBinLink?: string;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setCamCheckError(data.error || `Camera check failed (HTTP ${resp.status})`);
+        return;
+      }
+      setCamCheckResult({
+        detected: data.detected,
+        sensorCfgLink: data.sensorCfgLink,
+        ispBinLink: data.ispBinLink,
+      });
+    } catch (err) {
+      setCamCheckError((err as Error).message || 'Camera check failed.');
+    } finally {
+      setCamCheckBusy(false);
+    }
+  }, [boardStatus.sshOk, camCheckBusy, project.boardIp, project.sshPort, project.sshUser]);
 
   const node = nodes.find((n) => n.id === selectedNodeId);
   const isTpuNode =
@@ -1293,6 +1342,101 @@ function NodePropertiesTab() {
           <p className="mt-1 text-[10px] leading-tight text-slate-400">
             Defaults shown; the device loads the live values from /mnt/data/sensor_cfg.ini at boot.
           </p>
+
+          <SectionTitle label="Board Camera Tools (J2)" />
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={!boardStatus.sshOk || camCheckBusy}
+                onClick={() => void runCameraCheck()}
+                className="h-7 px-2 text-[10.5px] font-medium bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed rounded flex items-center justify-center gap-1"
+              >
+                <ArrowSyncRegular className={`w-3.5 h-3.5 ${camCheckBusy ? 'animate-spin' : ''}`} />
+                <span>{camCheckBusy ? 'Checking...' : 'Check Camera'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!boardStatus.sshOk}
+                onClick={() => setCamSetupOpen(true)}
+                className="h-7 px-2 text-[10.5px] font-semibold bg-[#107C41] hover:bg-[#0C5E31] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded flex items-center justify-center gap-1"
+              >
+                <CameraRegular className="w-3.5 h-3.5" />
+                <span>Camera Setup</span>
+              </button>
+            </div>
+
+            {!boardStatus.sshOk && (
+              <p className="text-[10px] leading-tight text-amber-700">
+                Connect SSH to your Milk-V Duo S in the top Device menu to check or configure the camera.
+              </p>
+            )}
+
+            {camCheckError && (
+              <div className="rounded border border-rose-200 bg-rose-50 px-2 py-1.5 text-[10px] text-rose-700">
+                {camCheckError}
+              </div>
+            )}
+
+            {camCheckResult && (
+              <div className="rounded border border-slate-200 bg-slate-50 px-2 py-1.5 space-y-1 text-[10px] font-mono">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500">I2C2 (0x36)</span>
+                  <span
+                    className={
+                      camCheckResult.detected
+                        ? 'text-emerald-700 font-semibold'
+                        : 'text-amber-700 font-semibold'
+                    }
+                  >
+                    {camCheckResult.detected ? 'DETECTED' : 'NOT FOUND'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">sensor_cfg.ini</span>
+                  <span
+                    className={`truncate ${
+                      camCheckResult.sensorCfgLink?.includes('OV5647_J2')
+                        ? 'text-emerald-700 font-semibold'
+                        : 'text-amber-700 font-semibold'
+                    }`}
+                    title={camCheckResult.sensorCfgLink || '(missing)'}
+                  >
+                    {camCheckResult.sensorCfgLink || '(missing)'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 shrink-0">cvi_sdr_bin</span>
+                  <span
+                    className={`truncate ${
+                      camCheckResult.ispBinLink?.includes('cvi_sdr_bin_OV5647.bin')
+                        ? 'text-emerald-700 font-semibold'
+                        : 'text-amber-700 font-semibold'
+                    }`}
+                    title={camCheckResult.ispBinLink || '(missing)'}
+                  >
+                    {camCheckResult.ispBinLink || '(missing)'}
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <CameraSetupModal
+            open={camSetupOpen}
+            boardIp={project.boardIp || '192.168.42.1'}
+            sshUser={project.sshUser || 'root'}
+            sshPort={project.sshPort || 22}
+            sshOk={boardStatus.sshOk}
+            onClose={() => setCamSetupOpen(false)}
+            onConfigured={({ sensorCfgLink, ispBinLink }) => {
+              setCamCheckResult((prev) => ({
+                detected: prev?.detected,
+                sensorCfgLink: sensorCfgLink ?? prev?.sensorCfgLink,
+                ispBinLink: ispBinLink ?? prev?.ispBinLink,
+              }));
+            }}
+          />
         </>
       )}
 
@@ -1569,33 +1713,52 @@ function NodePropertiesTab() {
         );
       })()}
 
-      {node.data.typeId === 'venc_enc' && (
+      {node.data.typeId === 'venc_enc' && (() => {
+        const vencCodec = String(cfg.codec ?? 'H.264');
+        const isMjpeg = vencCodec === 'MJPEG';
+        const isVenc1 = node.data.instanceName === 'VENC_1';
+        const rcValue = String(cfg.rcMode ?? 'CBR');
+        return (
         <>
           <SectionTitle label="Hardware Video Encoder" />
-          <div className="grid grid-cols-2 gap-2">
+          <div className={isMjpeg && isVenc1 ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
             <Field label="Codec">
               <select
-                value={String(cfg.codec ?? 'H.264')}
-                onChange={(e) => updateNodeConfig(node.id, { codec: e.target.value as 'H.264' | 'H.265' | 'MJPEG' })}
+                value={vencCodec}
+                onChange={(e) => {
+                  const nextCodec = e.target.value as 'H.264' | 'H.265' | 'MJPEG';
+                  const patch: Partial<typeof cfg> = { codec: nextCodec };
+                  if (nextCodec === 'MJPEG' && rcValue === 'AVBR') {
+                    patch.rcMode = 'CBR';
+                  }
+                  updateNodeConfig(node.id, patch);
+                }}
                 className={SELECT_CLS}
               >
-                <option value="H.264">H.264 (AVC)</option>
-                <option value="H.265">H.265 (HEVC)</option>
-                <option value="MJPEG">MJPEG</option>
+                <option value="H.264">H.264 (AVC) — RTSP / MP4</option>
+                <option value="MJPEG">MJPEG — JPEG Snapshot</option>
+                <option value="H.265">H.265 (HEVC) — Encode only</option>
               </select>
             </Field>
-            <Field label="Rate Control">
-              <select
-                value={String(cfg.rcMode ?? 'CBR')}
-                onChange={(e) => updateNodeConfig(node.id, { rcMode: e.target.value as 'CBR' | 'VBR' | 'AVBR' })}
-                className={SELECT_CLS}
-              >
-                <option value="CBR">CBR (Constant)</option>
-                <option value="VBR">VBR (Variable)</option>
-                <option value="AVBR">AVBR (Adaptive)</option>
-              </select>
-            </Field>
+            {!(isMjpeg && isVenc1) && (
+              <Field label="Rate Control">
+                <select
+                  value={isMjpeg && rcValue === 'AVBR' ? 'CBR' : rcValue}
+                  onChange={(e) => updateNodeConfig(node.id, { rcMode: e.target.value as 'CBR' | 'VBR' | 'AVBR' })}
+                  className={SELECT_CLS}
+                >
+                  <option value="CBR">CBR (Constant)</option>
+                  <option value="VBR">VBR (Variable)</option>
+                  {!isMjpeg && <option value="AVBR">AVBR (Adaptive)</option>}
+                </select>
+              </Field>
+            )}
           </div>
+          {vencCodec === 'H.265' && (
+            <p className="text-[10px] leading-tight text-amber-700 bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+              Built-in RTSP (RFC-6184) and MP4 muxer support <code className="font-mono">H.264</code> only; Snapshot supports <code className="font-mono">MJPEG</code> only. H.265 triggers a DRC error when wired to RTSP or Recorder.
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-2">
             <Field label="Resolution">
               <select
@@ -1618,39 +1781,64 @@ function NodePropertiesTab() {
               </select>
             </Field>
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Bitrate (kbps)">
-              <select
-                value={Number(cfg.bitrateKbps ?? 2048)}
-                onChange={(e) => updateNodeConfig(node.id, { bitrateKbps: Number(e.target.value) })}
-                className={SELECT_CLS}
-              >
-                <option value={512}>512 kbps</option>
-                <option value={1024}>1024 kbps</option>
-                <option value={1536}>1536 kbps</option>
-                <option value={2048}>2048 kbps</option>
-                <option value={3072}>3072 kbps</option>
-                <option value={4096}>4096 kbps</option>
-                <option value={6144}>6144 kbps</option>
-                <option value={8192}>8192 kbps</option>
-              </select>
-            </Field>
-            <Field label="GOP (frames)">
-              <select
-                value={Number(cfg.gop ?? 30)}
-                onChange={(e) => updateNodeConfig(node.id, { gop: Number(e.target.value) })}
-                className={SELECT_CLS}
-              >
-                <option value={1}>1 (All-I)</option>
-                <option value={15}>15</option>
-                <option value={30}>30</option>
-                <option value={60}>60</option>
-                <option value={90}>90</option>
-              </select>
-            </Field>
-          </div>
+          {isMjpeg && isVenc1 ? (
+            <>
+              <Field label="JPEG Quality (Qfactor 1–99)">
+                <input
+                  type="number"
+                  min={1}
+                  max={99}
+                  value={Number(cfg.jpegQuality ?? 80)}
+                  onChange={(e) =>
+                    updateNodeConfig(node.id, {
+                      jpegQuality: Math.max(1, Math.min(99, Number(e.target.value) || 80)),
+                    })
+                  }
+                  className={INPUT_CLS}
+                />
+              </Field>
+              <p className="text-[10px] leading-tight text-slate-500">
+                VENC_1 MJPEG uses hardware <code className="font-mono">FIXQP</code> mode (Qfactor) for JPEG snapshots. Rate control, bitrate, and GOP do not apply to MJPEG on VENC_1.
+              </p>
+            </>
+          ) : (
+            <div className={isMjpeg ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
+              <Field label="Bitrate (kbps)">
+                <select
+                  value={Number(cfg.bitrateKbps ?? 2048)}
+                  onChange={(e) => updateNodeConfig(node.id, { bitrateKbps: Number(e.target.value) })}
+                  className={SELECT_CLS}
+                >
+                  <option value={512}>512 kbps</option>
+                  <option value={1024}>1024 kbps</option>
+                  <option value={1536}>1536 kbps</option>
+                  <option value={2048}>2048 kbps</option>
+                  <option value={3072}>3072 kbps</option>
+                  <option value={4096}>4096 kbps</option>
+                  <option value={6144}>6144 kbps</option>
+                  <option value={8192}>8192 kbps</option>
+                </select>
+              </Field>
+              {!isMjpeg && (
+                <Field label="GOP (frames)">
+                  <select
+                    value={Number(cfg.gop ?? 30)}
+                    onChange={(e) => updateNodeConfig(node.id, { gop: Number(e.target.value) })}
+                    className={SELECT_CLS}
+                  >
+                    <option value={1}>1 (All-I)</option>
+                    <option value={15}>15</option>
+                    <option value={30}>30</option>
+                    <option value={60}>60</option>
+                    <option value={90}>90</option>
+                  </select>
+                </Field>
+              )}
+            </div>
+          )}
         </>
-      )}
+        );
+      })()}
 
       {node.data.typeId === 'rtsp_server' && (
         <>
@@ -2394,38 +2582,23 @@ function NodePropertiesTab() {
       {node.data.typeId === 'storage_recorder' && (
         <>
           <SectionTitle label="Snapshot / Video Recorder" />
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Mode">
-              <select
-                value={String(cfg.recordMode ?? 'SNAPSHOT')}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, {
-                    recordMode: e.target.value as 'SNAPSHOT' | 'VIDEO' | 'BOTH',
-                  })
-                }
-                className={SELECT_CLS}
-              >
-                <option value="SNAPSHOT">JPEG Snapshot</option>
-                <option value="VIDEO">Video Segment</option>
-                <option value="BOTH">Snapshot + Video</option>
-              </select>
-            </Field>
-            <Field label="Trigger">
-              <select
-                value={String(cfg.recordTrigger ?? 'ON_DETECTION')}
-                onChange={(e) =>
-                  updateNodeConfig(node.id, {
-                    recordTrigger: e.target.value as 'CONTINUOUS' | 'ON_DETECTION' | 'INTERVAL',
-                  })
-                }
-                className={SELECT_CLS}
-              >
-                <option value="ON_DETECTION">On Detection</option>
-                <option value="INTERVAL">Periodic Interval</option>
-                <option value="CONTINUOUS">Continuous</option>
-              </select>
-            </Field>
-          </div>
+          <Field label="Mode">
+            <select
+              value={String(cfg.recordMode ?? 'SNAPSHOT') === 'VIDEO' ? 'VIDEO' : 'SNAPSHOT'}
+              onChange={(e) =>
+                updateNodeConfig(node.id, {
+                  recordMode: e.target.value as 'SNAPSHOT' | 'VIDEO',
+                })
+              }
+              className={SELECT_CLS}
+            >
+              <option value="SNAPSHOT">JPEG Snapshot (.jpg)</option>
+              <option value="VIDEO">Video Segment (.mp4)</option>
+            </select>
+          </Field>
+          <p className="text-[10px] leading-tight text-slate-500">
+            Trigger is controlled by the <code className="font-mono">Trigger</code> input port: when unconnected, recording starts automatically after warmup; when wired to a detector/event, it waits for a trigger event.
+          </p>
           <Field label="Target Board Folder">
             <input
               type="text"
