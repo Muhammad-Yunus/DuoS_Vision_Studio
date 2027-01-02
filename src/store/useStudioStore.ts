@@ -19,6 +19,11 @@ import {
 } from '../shared/types.ts';
 import { DEFAULT_PRESET, STUDIO_PRESETS } from '../shared/presets.ts';
 import {
+  initBoardSoundUnlock,
+  playBoardConnectedSound,
+  playBoardDisconnectedSound,
+} from '../utils/sound.ts';
+import {
   calculateIonBudget,
   checkEdgeConnection,
   computePinAllocations,
@@ -77,6 +82,8 @@ export interface BoardCheckApiResponse {
 }
 
 let boardCheckSeq = 0;
+let lastKnownBoardConnected: boolean | null = null;
+initBoardSoundUnlock();
 
 interface StudioState {
   // Project metadata & files
@@ -1194,6 +1201,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         hostOs: data.hostOs ?? prev.boardStatus.hostOs,
         checkedAt: data.checkedAt ?? new Date().toISOString(),
       };
+      const prevConnected = lastKnownBoardConnected;
+      const nextConnected = next.sshOk;
+      lastKnownBoardConnected = nextConnected;
+      if (prevConnected === null) {
+        if (nextConnected) {
+          playBoardConnectedSound();
+        }
+      } else if (!prevConnected && nextConnected) {
+        playBoardConnectedSound();
+      } else if (prevConnected && !nextConnected) {
+        playBoardDisconnectedSound();
+      }
       return {
         boardStatus: next,
         telemetry: {
