@@ -102,120 +102,128 @@ export function RightInspectorPanel() {
     };
   }, [isResizing]);
 
-  if (collapsed) {
-    return (
-      <aside className="w-8 shrink-0 bg-white border-l border-slate-200 flex flex-col items-center h-full">
-        <button
-          type="button"
-          onClick={() => {
-            setRightTab('preview');
-            setCollapsed(false);
-          }}
-          title="Expand Camera Preview"
-          aria-label="Expand Camera Preview"
-          className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
-            rightTab === 'preview'
-              ? 'text-[#107C41] bg-[#F0FDF4]'
-              : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
-          }`}
-        >
-          <CameraRegular className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setRightTab('properties');
-            setCollapsed(false);
-          }}
-          title="Expand Node Properties"
-          aria-label="Expand Node Properties"
-          className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
-            rightTab === 'properties'
-              ? 'text-[#107C41] bg-[#F0FDF4]'
-              : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
-          }`}
-        >
-          <OptionsRegular className="w-3.5 h-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          title="Expand Camera Preview & Node Properties"
-          aria-label="Expand Camera Preview & Node Properties"
-          className="flex-1 w-full flex flex-col items-center justify-start gap-2.5 pt-3 pb-4 hover:bg-[#F0FDF4] text-[#0F172A] hover:text-[#107C41] transition-colors cursor-pointer select-none"
-        >
-          <ChevronLeftRegular className="w-3.5 h-3.5 shrink-0" />
-          <span
-            className="text-[10.5px] font-semibold tracking-wide whitespace-nowrap"
-            style={{ writingMode: 'vertical-rl' }}
-          >
-            Camera Preview &amp; Node Properties
-          </span>
-        </button>
-      </aside>
-    );
-  }
-
   return (
-    <aside
-      style={{ width: panelWidth }}
-      className="relative shrink-0 bg-white border-l border-slate-200 flex flex-col h-full overflow-hidden"
-    >
-      {/* Drag-resize handle on left border */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize right inspector panel"
-        title="Drag left/right to resize panel (double-click to reset)"
-        onMouseDown={handleResizeStart}
-        onDoubleClick={() => setPanelWidth(DEFAULT_PANEL_WIDTH)}
-        className={`absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 z-30 cursor-col-resize transition-colors hover:bg-[#107C41]/60 ${
-          isResizing ? 'bg-[#107C41]' : 'bg-transparent'
-        }`}
-      />
-      {/* Tabs matching mockup */}
-      <div className="h-10 shrink-0 px-2 border-b border-slate-200 bg-white flex items-center justify-between gap-1">
-        <div className="flex items-center gap-1 flex-1 min-w-0">
+    <>
+      {collapsed ? (
+        <aside className="w-8 shrink-0 bg-white border-l border-slate-200 flex flex-col items-center h-full">
           <button
             type="button"
-            onClick={() => setRightTab('preview')}
-            className={`flex-1 h-7 px-2 rounded-md flex items-center justify-center gap-1.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+            onClick={() => {
+              setRightTab('preview');
+              setCollapsed(false);
+            }}
+            title="Expand Camera Preview"
+            aria-label="Expand Camera Preview"
+            className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
               rightTab === 'preview'
-                ? 'bg-[#F1F5F9] text-[#0F172A] font-semibold border border-slate-200'
-                : 'text-slate-500 hover:text-slate-900 border border-transparent'
+                ? 'text-[#107C41] bg-[#F0FDF4]'
+                : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
             }`}
           >
             <CameraRegular className="w-3.5 h-3.5" />
-            <span>Camera Preview</span>
           </button>
           <button
             type="button"
-            onClick={() => setRightTab('properties')}
-            className={`flex-1 h-7 px-2 rounded-md flex items-center justify-center gap-1.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+            onClick={() => {
+              setRightTab('properties');
+              setCollapsed(false);
+            }}
+            title="Expand Node Properties"
+            aria-label="Expand Node Properties"
+            className={`w-8 h-8 shrink-0 flex items-center justify-center border-b border-slate-200 transition-colors ${
               rightTab === 'properties'
-                ? 'bg-[#F1F5F9] text-[#0F172A] font-semibold border border-slate-200'
-                : 'text-slate-500 hover:text-slate-900 border border-transparent'
+                ? 'text-[#107C41] bg-[#F0FDF4]'
+                : 'text-slate-500 hover:bg-[#F0FDF4] hover:text-[#107C41]'
             }`}
           >
             <OptionsRegular className="w-3.5 h-3.5" />
-            <span>Node Properties</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed(false)}
+            title="Expand Camera Preview & Node Properties"
+            aria-label="Expand Camera Preview & Node Properties"
+            className="flex-1 w-full flex flex-col items-center justify-start gap-2.5 pt-3 pb-4 hover:bg-[#F0FDF4] text-[#0F172A] hover:text-[#107C41] transition-colors cursor-pointer select-none"
+          >
+            <ChevronLeftRegular className="w-3.5 h-3.5 shrink-0" />
+            <span
+              className="text-[10.5px] font-semibold tracking-wide whitespace-nowrap"
+              style={{ writingMode: 'vertical-rl' }}
+            >
+              Camera Preview &amp; Node Properties
+            </span>
+          </button>
+        </aside>
+      ) : null}
+
+      <aside
+        style={collapsed ? undefined : { width: panelWidth }}
+        className={
+          collapsed
+            ? 'hidden'
+            : 'relative shrink-0 bg-white border-l border-slate-200 flex flex-col h-full overflow-hidden'
+        }
+      >
+        {/* Drag-resize handle on left border */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize right inspector panel"
+          title="Drag left/right to resize panel (double-click to reset)"
+          onMouseDown={handleResizeStart}
+          onDoubleClick={() => setPanelWidth(DEFAULT_PANEL_WIDTH)}
+          className={`absolute left-0 top-0 bottom-0 w-1.5 -translate-x-1/2 z-30 cursor-col-resize transition-colors hover:bg-[#107C41]/60 ${
+            isResizing ? 'bg-[#107C41]' : 'bg-transparent'
+          }`}
+        />
+        {/* Tabs matching mockup */}
+        <div className="h-10 shrink-0 px-2 border-b border-slate-200 bg-white flex items-center justify-between gap-1">
+          <div className="flex items-center gap-1 flex-1 min-w-0">
+            <button
+              type="button"
+              onClick={() => setRightTab('preview')}
+              className={`flex-1 h-7 px-2 rounded-md flex items-center justify-center gap-1.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+                rightTab === 'preview'
+                  ? 'bg-[#F1F5F9] text-[#0F172A] font-semibold border border-slate-200'
+                  : 'text-slate-500 hover:text-slate-900 border border-transparent'
+              }`}
+            >
+              <CameraRegular className="w-3.5 h-3.5" />
+              <span>Camera Preview</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('properties')}
+              className={`flex-1 h-7 px-2 rounded-md flex items-center justify-center gap-1.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+                rightTab === 'properties'
+                  ? 'bg-[#F1F5F9] text-[#0F172A] font-semibold border border-slate-200'
+                  : 'text-slate-500 hover:text-slate-900 border border-transparent'
+              }`}
+            >
+              <OptionsRegular className="w-3.5 h-3.5" />
+              <span>Node Properties</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            title="Collapse Camera Preview & Node Properties"
+            aria-label="Collapse Camera Preview & Node Properties"
+            className="p-1 text-slate-500 hover:text-[#107C41] shrink-0 rounded hover:bg-[#F0FDF4]"
+          >
+            <ChevronRightRegular className="w-3.5 h-3.5" />
           </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setCollapsed(true)}
-          title="Collapse Camera Preview & Node Properties"
-          aria-label="Collapse Camera Preview & Node Properties"
-          className="p-1 text-slate-500 hover:text-[#107C41] shrink-0 rounded hover:bg-[#F0FDF4]"
-        >
-          <ChevronRightRegular className="w-3.5 h-3.5" />
-        </button>
-      </div>
 
-      <div className="flex-1 overflow-y-auto">
-        {rightTab === 'preview' ? <CameraPreviewTab /> : <NodePropertiesTab />}
-      </div>
-    </aside>
+        <div className="flex-1 overflow-y-auto">
+          {/* Keep CameraPreviewTab mounted so live RTSP/WebRTC streaming is never disconnected when switching tabs or collapsing */}
+          <div className={rightTab === 'preview' ? 'block h-full' : 'hidden'}>
+            <CameraPreviewTab />
+          </div>
+          {rightTab === 'properties' && <NodePropertiesTab />}
+        </div>
+      </aside>
+    </>
   );
 }
 
@@ -2050,52 +2058,67 @@ function NodePropertiesTab() {
               );
             })()}
           </Field>
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Quantization">
-              <select
-                value={String(cfg.quantization ?? 'INT8')}
-                onChange={(e) => updateNodeConfig(node.id, { quantization: e.target.value as 'INT8' | 'BF16' | 'FP16' })}
-                className={SELECT_CLS}
-              >
-                <option value="INT8">INT8 (0.5 TOPS)</option>
-                <option value="BF16">BF16</option>
-                <option value="FP16">FP16</option>
-              </select>
-            </Field>
-            <Field label="Model Arch">
-              <select
-                value={String(cfg.modelArch ?? 'yolov8')}
-                onChange={(e) => updateNodeConfig(node.id, { modelArch: e.target.value })}
-                className={SELECT_CLS}
-              >
-                <option value="yolov8">YOLOv8 / custom YOLOv8</option>
-                <option value="yolov10">YOLOv10</option>
-                <option value="yolov11">YOLOv11</option>
-              </select>
-            </Field>
-            <Field label="Num Classes">
-              <input
-                type="number"
-                min={1}
-                value={String(cfg.numClasses ?? 1)}
-                onChange={(e) => updateNodeConfig(node.id, { numClasses: Math.max(1, parseInt(e.target.value, 10) || 1) })}
-                className={SELECT_CLS}
-              />
-            </Field>
+          {node.data.typeId === 'scrfd_detector' ? (
             <Field label="Input Tensor">
               <select
-                value={String(cfg.inputSize ?? (node.data.typeId === 'scrfd_detector' ? '768x432' : '640x640'))}
+                value={String(cfg.inputSize ?? '768x432')}
                 onChange={(e) => updateNodeConfig(node.id, { inputSize: e.target.value })}
                 className={SELECT_CLS}
               >
-                <option value="224x224">224×224</option>
-                <option value="320x320">320×320</option>
-                <option value="416x416">416×416</option>
-                <option value="640x640">640×640</option>
                 <option value="768x432">768×432 (SCRFD)</option>
+                <option value="640x640">640×640</option>
+                <option value="416x416">416×416</option>
+                <option value="320x320">320×320</option>
+                <option value="224x224">224×224</option>
               </select>
             </Field>
-          </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2">
+              <Field label="Quantization">
+                <select
+                  value={String(cfg.quantization ?? 'INT8')}
+                  onChange={(e) => updateNodeConfig(node.id, { quantization: e.target.value as 'INT8' | 'BF16' | 'FP16' })}
+                  className={SELECT_CLS}
+                >
+                  <option value="INT8">INT8 (0.5 TOPS)</option>
+                  <option value="BF16">BF16</option>
+                  <option value="FP16">FP16</option>
+                </select>
+              </Field>
+              <Field label="Model Arch">
+                <select
+                  value={String(cfg.modelArch ?? 'yolov8')}
+                  onChange={(e) => updateNodeConfig(node.id, { modelArch: e.target.value })}
+                  className={SELECT_CLS}
+                >
+                  <option value="yolov8">YOLOv8 / custom YOLOv8</option>
+                  <option value="yolov10">YOLOv10</option>
+                  <option value="yolov11">YOLOv11</option>
+                </select>
+              </Field>
+              <Field label="Num Classes">
+                <input
+                  type="number"
+                  min={1}
+                  value={String(cfg.numClasses ?? 1)}
+                  onChange={(e) => updateNodeConfig(node.id, { numClasses: Math.max(1, parseInt(e.target.value, 10) || 1) })}
+                  className={SELECT_CLS}
+                />
+              </Field>
+              <Field label="Input Tensor">
+                <select
+                  value={String(cfg.inputSize ?? '640x640')}
+                  onChange={(e) => updateNodeConfig(node.id, { inputSize: e.target.value })}
+                  className={SELECT_CLS}
+                >
+                  <option value="224x224">224×224</option>
+                  <option value="320x320">320×320</option>
+                  <option value="416x416">416×416</option>
+                  <option value="640x640">640×640</option>
+                </select>
+              </Field>
+            </div>
+          )}
           {(() => {
             const currentPath = String(cfg.modelPath ?? '').trim();
             if (!currentPath) return null;
@@ -2153,9 +2176,10 @@ function NodePropertiesTab() {
           </div>
           {node.data.typeId === 'scrfd_detector' ? (
             <div className="rounded border border-[#DDD6FE] bg-[#F5F3FF] px-2.5 py-2 text-[11px] leading-snug text-[#5B21B6]">
-              Generates <code className="font-mono">CVI_TDL_SUPPORTED_MODEL_SCRFDFACE</code> with{' '}
-              <code className="font-mono">CVI_TDL_FaceDetection()</code>. Set <strong>VPSS Chn0 Res</strong> to{' '}
-              <code className="font-mono">768x432</code> to match the model tensor.
+              Fixed architecture: <code className="font-mono">CVI_TDL_SUPPORTED_MODEL_SCRFDFACE</code> (1 class:{' '}
+              <code className="font-mono">face</code>) using <code className="font-mono">CVI_TDL_FaceDetection()</code>.
+              Precision follows the selected <code className="font-mono">.cvimodel</code> file. Set{' '}
+              <strong>VPSS Chn0 Res</strong> to match <strong>Input Tensor</strong>.
             </div>
           ) : (
             <ClassLabelsEditor
